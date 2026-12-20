@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use this software or protocol cookbook in research, please cite it as below."
+title: "imsg: Pure-Rust iMessage Protocol Client, CLI, and Protocol Cookbook"
+type: software
+authors:
+  - family-names: "Turek"
+    given-names: "Rasty"
+    alias: "synopsi"
+version: "0.1.0"
+date-released: "2026-12-22"
+repository-code: "https://github.com/ehmo/imsg"
+url: "https://x.com/synopsi"
+license: "NOASSERTION"
+keywords:
+  - imessage
+  - apns
+  - pq3
+  - tetra
+  - ids
+  - cloudkit
+  - rust
+  - protocol

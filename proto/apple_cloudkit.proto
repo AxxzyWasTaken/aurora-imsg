@@ -1,0 +1,798 @@
+syntax = "proto2";
+
+package apple_ckdp;
+
+// Clean-room Apple CloudKit (CKDP), DirectPCS, and Octagon/Cuttlefish wire schemas.
+// Field tags match Apple's CloudKitDaemon / TrustedPeersHelper protobuf wire encoding.
+
+message NamedHeader {
+  optional string name = 1;
+  optional string value = 2;
+}
+
+message Locale {
+  optional string languageCode = 1;
+  optional string regionCode = 2;
+}
+
+message Date {
+  optional double time = 1;
+}
+
+message DateStatistics {
+  optional Date creation = 1;
+  optional Date modification = 2;
+}
+
+message Location {
+  message Bound {
+    optional double radius = 1;
+  }
+  message Coordinate {
+    optional double latitude = 1;
+    optional double longitude = 2;
+    optional double horizontalAccuracy = 3;
+    optional double altitude = 4;
+    optional double verticalAccuracy = 5;
+    optional double course = 6;
+    optional double speed = 7;
+    optional Date timestamp = 8;
+  }
+  optional Coordinate coordinate = 1;
+  optional Bound bounds = 2;
+}
+
+message Identifier {
+  enum Type {
+    RECORD = 1;
+    USER = 2;
+    RECORD_ZONE = 6;
+    SHARE = 7;
+  }
+  optional string name = 1;
+  optional Type type = 2;
+}
+
+message RecordZoneIdentifier {
+  optional Identifier value = 1;
+  optional Identifier ownerIdentifier = 2;
+  optional RequestOperation.Header.ContainerEnvironment environment = 3;
+}
+
+message RecordIdentifier {
+  optional Identifier value = 1;
+  optional RecordZoneIdentifier zoneIdentifier = 2;
+}
+
+message ProtectionInfo {
+  optional bytes protectionInfo = 1;
+  optional string protectionInfoTag = 2;
+}
+
+message Zone {
+  optional RecordZoneIdentifier zoneIdentifier = 1;
+  optional string etag = 2;
+  optional ProtectionInfo protectionInfo = 3;
+  optional ProtectionInfo recordProtectionInfo = 6;
+}
+
+message Asset {
+  optional string owner = 1;
+  optional bytes signature = 2;
+  optional bytes header = 3;
+  optional uint64 size = 4;
+  optional string downloadToken = 5;
+  optional bytes downloadRequest = 6;
+  optional string derivedContentType = 7;
+  optional string contentBaseURL = 8;
+  optional string requestor = 9;
+  optional RecordIdentifier recordID = 10;
+  optional string uploadReceipt = 11;
+  optional bytes data = 12;
+  optional string downloadBaseURL = 13;
+  optional uint64 downloadURLExpiration = 14;
+  optional ProtectionInfo protectionInfo = 15;
+  optional bytes referenceSignature = 17;
+  optional uint64 downloadTokenExpiration = 18;
+  optional string bundledRequestId = 21;
+}
+
+message Package {
+  optional Asset manifest = 1;
+  repeated Asset sections = 2;
+}
+
+message Reference {
+  enum Type {
+    OWNING = 1;
+    WEAK = 2;
+    VALIDATING = 3;
+  }
+  optional Type type = 1;
+  optional RecordIdentifier recordIdentifier = 2;
+}
+
+message Record {
+  message Type {
+    optional string name = 1;
+  }
+
+  message Field {
+    message Identifier {
+      optional string name = 1;
+    }
+
+    message Value {
+      enum Type {
+        BYTES_TYPE = 1;
+        DATE_TYPE = 2;
+        STRING_TYPE = 3;
+        LOCATION_TYPE = 4;
+        REFERENCE_TYPE = 5;
+        ASSET_TYPE = 6;
+        INT64_TYPE = 7;
+        DOUBLE_TYPE = 8;
+        EMPTY_LIST = 9;
+        DATE_LIST_TYPE = 10;
+        BYTES_LIST_TYPE = 11;
+        LOCATION_LIST_TYPE = 12;
+        REFERENCE_LIST_TYPE = 13;
+        ASSET_LIST_TYPE = 14;
+        STRING_LIST_TYPE = 15;
+        LIST_TYPE = 16;
+        INT64_LIST_TYPE = 17;
+        DOUBLE_LIST_TYPE = 18;
+        PACKAGE_TYPE = 19;
+        ENCRYPTED_BYTES_TYPE = 20;
+        ENCRYPTED_BYTES_LIST_TYPE = 21;
+        UNKNOWN = 22;
+      }
+
+      optional Type type = 1;
+      optional bytes bytesValue = 2;
+      optional int64 signedValue = 4;
+      optional double doubleValue = 5;
+      optional Date dateValue = 6;
+      optional string stringValue = 7;
+      optional Location.Coordinate locationValue = 8;
+      optional Reference referenceValue = 9;
+      optional Asset assetValue = 10;
+      repeated Value listValues = 11;
+      optional Package packageValue = 12;
+      optional bool isEncrypted = 13;
+    }
+
+    optional Identifier identifier = 1;
+    optional Value value = 2;
+  }
+
+  optional string etag = 1;
+  optional RecordIdentifier recordIdentifier = 2;
+  optional Record.Type type = 3;
+  optional Identifier createdBy = 4;
+  optional DateStatistics timeStatistics = 5;
+  repeated Record.Field recordField = 7;
+  optional Identifier modifiedBy = 9;
+  repeated string conflictLoserEtag = 10;
+  optional string modifiedByDevice = 11;
+  repeated Record.Field pluginFields = 12;
+  optional ProtectionInfo protectionInfo = 13;
+  optional uint32 permission = 15;
+  optional bytes pcsKey = 24;
+}
+
+message RequestedFields {
+  repeated Record.Field.Identifier fields = 1;
+}
+
+message AssetsToDownload {
+  optional bool allAssets = 1;
+  optional RequestedFields assetFields = 2;
+}
+
+message Operation {
+  enum Type {
+    NONE_TYPE = 0;
+    ZONE_SAVE_TYPE = 200;
+    ZONE_RETRIEVE_TYPE = 201;
+    ZONE_DELETE_TYPE = 202;
+    ZONE_RETRIEVE_CHANGES_TYPE = 203;
+    RECORD_SAVE_TYPE = 210;
+    RECORD_RETRIEVE_TYPE = 211;
+    RECORD_RETRIEVE_VERSIONS_TYPE = 212;
+    RECORD_RETRIEVE_CHANGES_TYPE = 213;
+    RECORD_DELETE_TYPE = 214;
+    QUERY_RETRIEVE_TYPE = 220;
+    ASSET_UPLOAD_TOKEN_RETRIEVE_TYPE = 230;
+    USER_RETRIEVE_TYPE = 400;
+    FUNCTION_INVOKE_TYPE = 1101;
+  }
+  optional string operationUUID = 1;
+  optional Type type = 2;
+  optional bool synchronousMode = 3;
+  optional bool last = 4;
+}
+
+message ZoneSaveRequest {
+  optional Zone zone = 1;
+}
+
+message ZoneSaveResponse {
+  optional Zone zone = 1;
+}
+
+message ZoneRetrieveRequest {
+  optional RecordZoneIdentifier zoneIdentifier = 1;
+}
+
+message ZoneRetrieveResponse {
+  message ZoneSummary {
+    optional Zone targetZone = 1;
+    optional bytes currentServerContinuationToken = 2;
+    optional bytes clientChangeToken = 3;
+    optional int32 deviceCount = 4;
+    optional int64 assetQuotaUsage = 5;
+    optional int64 metadataQuotaUsage = 6;
+  }
+  repeated ZoneSummary zoneSummary = 1;
+}
+
+message ZoneDeleteRequest {
+  optional RecordZoneIdentifier zone = 1;
+  optional uint32 flags = 2;
+}
+
+message ZoneDeleteResponse {
+}
+
+message RetrieveZoneChangesRequest {
+  optional bytes syncContinuationToken = 1;
+  optional uint32 maxChangedZones = 2;
+}
+
+message RetrieveZoneChangesResponse {
+  message ChangedZone {
+    optional RecordZoneIdentifier identifier = 1;
+    optional int32 changeType = 2;
+    optional int32 deleteType = 3;
+    optional bytes capabilities = 4;
+    optional bool isAnonymous = 5;
+    optional bytes anonymousZoneInfo = 6;
+    optional RecordZoneIdentifier zoneParentIdentifier = 7;
+  }
+  repeated ChangedZone changes = 1;
+  optional bytes syncContinuationToken = 2;
+  optional int32 status = 3;
+}
+
+message RecordSaveRequest {
+  optional Record record = 1;
+  optional bool merge = 2;
+  optional uint32 saveSemantics = 6;
+  optional string zoneProtectionInfoTag = 7;
+  optional string recordProtectionInfoTag = 8;
+}
+
+message RecordSaveResponse {
+  optional Record serverFields = 4;
+}
+
+message RecordRetrieveRequest {
+  message RetrieveAssetURL {
+    enum Type {
+      PUBLISHED_URL = 1;
+      STREAMING_URL = 2;
+    }
+    optional RequestedFields assetFields = 1;
+    optional int64 requestedTTL = 2;
+    optional Type type = 3;
+  }
+  optional RecordIdentifier recordIdentifier = 1;
+  optional RequestedFields requestedFields = 2;
+  optional string versionETag = 3;
+  optional string clientVersionETag = 4;
+  optional RetrieveAssetURL getAssetURL = 5;
+  optional AssetsToDownload assetsToDownload = 6;
+}
+
+message RecordRetrieveResponse {
+  optional Record record = 1;
+  optional bool clientVersionETagMatch = 2;
+}
+
+message RecordDeleteRequest {
+  optional RecordIdentifier record = 1;
+}
+
+message RetrieveChangesRequest {
+  optional bytes syncContinuationToken = 1;
+  optional RecordZoneIdentifier zoneIdentifier = 2;
+  optional RequestedFields requestedFields = 3;
+  optional uint32 maxChanges = 4;
+  optional int32 requestedChangesTypes = 5;
+  optional AssetsToDownload assetsToDownload = 6;
+  optional bool newestFirst = 7;
+  optional bool ignoreCallingDeviceChanges = 8;
+  optional bool includeMergeableDeltas = 9;
+}
+
+message RetrieveChangesResponse {
+  message RecordChange {
+    optional RecordIdentifier identifier = 1;
+    optional string etag = 2;
+    optional Record.Type recordType = 3;
+    optional int32 type = 4;
+    optional Record record = 5;
+  }
+  repeated RecordChange change = 1;
+  optional bytes syncContinuationToken = 2;
+  optional bytes clientChangeToken = 3;
+  optional int32 status = 4;
+  repeated bytes changedShares = 5;
+  optional bool pendingArchivedRecords = 6;
+  repeated bytes changedDeltas = 7;
+  repeated bytes syncObligations = 8;
+  optional bytes zoneAttributesChanges = 12;
+}
+
+message Query {
+  message Filter {
+    enum Type {
+      EQUALS = 1;
+      NOT_EQUALS = 2;
+      IN = 3;
+      NOT_IN = 4;
+      LESS_THAN = 5;
+      LESS_THAN_OR_EQUALS = 6;
+      GREATER_THAN = 7;
+      GREATER_THAN_OR_EQUALS = 8;
+      NEAR = 9;
+      CONTAINS_ALL_TOKENS = 10;
+      CONTAINS_ANY_TOKENS = 11;
+      LIST_CONTAINS = 12;
+      LIST_NOT_CONTAINS = 13;
+      LIST_CONTAINS_ANY = 14;
+      LIST_NOT_CONTAINS_ANY = 15;
+      BEGINS_WITH = 16;
+      NOT_BEGINS_WITH = 17;
+      LIST_MEMBER_BEGINS_WITH = 18;
+      NOT_LIST_MEMBER_BEGINS_WITH = 19;
+      LIST_CONTAINS_ALL = 20;
+      LIST_NOT_CONTAINS_ALL = 21;
+      UNKNOWN = 22;
+    }
+    optional Record.Field.Identifier fieldName = 1;
+    optional Record.Field.Value fieldValue = 2;
+    optional Location.Bound bounds = 3;
+    optional Type type = 4;
+  }
+
+  message Sort {
+    enum Order {
+      ASCENDING = 1;
+      DESCENDING = 2;
+      UNKNOWN = 3;
+    }
+    optional Record.Field.Identifier fieldName = 1;
+    optional Order order = 2;
+    optional Location.Coordinate coordinate = 3;
+  }
+
+  enum QueryOperator {
+    AND = 1;
+    OR = 2;
+  }
+
+  repeated Record.Type types = 1;
+  repeated Filter filters = 2;
+  repeated Sort sorts = 3;
+  optional bool distinct = 4;
+  optional QueryOperator queryOperator = 5;
+}
+
+message QueryRetrieveRequest {
+  optional Query query = 1;
+  optional bytes continuationMarker = 2;
+  optional uint32 limit = 3;
+  optional RecordZoneIdentifier zoneIdentifier = 4;
+  optional RequestedFields requestedFields = 5;
+  optional AssetsToDownload assetsToDownload = 6;
+}
+
+message QueryRetrieveResponse {
+  message QueryResult {
+    enum Type {
+      ID_AND_ETAG = 1;
+      FULL_RECORD = 2;
+    }
+    optional RecordIdentifier identifier = 1;
+    optional string etag = 2;
+    optional Type type = 3;
+    optional Record record = 4;
+  }
+  repeated QueryResult queryResults = 1;
+  optional bytes continuationMarker = 2;
+}
+
+message AssetGetResponse {
+  optional string assetId = 1;
+  optional bytes body = 2;
+  repeated NamedHeader headers = 3;
+}
+
+message BundledRequests {
+  repeated AssetGetResponse requests = 1;
+}
+
+message FunctionInvokeRequest {
+  optional string service = 1;
+  optional string name = 2;
+  optional bytes parameters = 3;
+}
+
+message FunctionInvokeResponse {
+  optional bytes serializedResult = 1;
+}
+
+message RequestOperation {
+  message Header {
+    enum ContainerEnvironment {
+      PRODUCTION = 1;
+      SANDBOX = 2;
+    }
+    enum Database {
+      PRIVATE_DB = 1;
+      PUBLIC_DB = 2;
+      SHARED_DB = 3;
+    }
+    enum IsolationLevel {
+      ZONE = 1;
+      OPERATION = 2;
+    }
+    message MMCSHeaders {
+      repeated NamedHeader headers = 1;
+      optional int32 flags = 2;
+    }
+
+    optional string userToken = 1;
+    optional string applicationContainer = 2;
+    optional string applicationBundle = 3;
+    optional string applicationVersion = 4;
+    optional uint64 applicationConfigVersion = 5;
+    optional uint64 globalConfigVersion = 6;
+    optional Identifier deviceIdentifier = 7;
+    optional string deviceSoftwareVersion = 8;
+    optional string deviceHardwareVersion = 9;
+    optional string deviceLibraryName = 10;
+    optional string deviceLibraryVersion = 11;
+    optional string deviceFlowControlKey = 12;
+    optional uint64 deviceFlowControlBudget = 13;
+    optional uint64 deviceFlowControlBudgetCap = 14;
+    optional float deviceFlowControlRegeneration = 15;
+    optional uint64 deviceProtocolVersion = 16;
+    optional Locale locale = 17;
+    optional string mmcsProtocolVersion = 18;
+    optional ContainerEnvironment applicationContainerEnvironment = 19;
+    optional bytes clientChangeToken = 20;
+    optional string deviceAssignedName = 21;
+    optional string deviceHardwareID = 22;
+    optional Database targetDatabase = 23;
+    optional string userIDContainerID = 24;
+    optional IsolationLevel isolationLevel = 25;
+    optional string group = 26;
+    optional int32 operationFlags = 29;
+    optional MMCSHeaders mmcsHeaders = 30;
+    repeated string tags = 31;
+    optional string requestUuid = 32;
+    optional string deviceSerial = 33;
+  }
+
+  optional Header header = 1;
+  optional Operation request = 2;
+  optional ZoneSaveRequest zoneSaveRequest = 200;
+  optional ZoneRetrieveRequest zoneRetrieveRequest = 201;
+  optional ZoneDeleteRequest zoneDeleteRequest = 202;
+  optional RetrieveZoneChangesRequest retrieveZoneChangesRequest = 203;
+  optional RecordSaveRequest recordSaveRequest = 210;
+  optional RecordRetrieveRequest recordRetrieveRequest = 211;
+  optional RetrieveChangesRequest retrieveChangesRequest = 213;
+  optional RecordDeleteRequest recordDeleteRequest = 214;
+  optional QueryRetrieveRequest queryRetrieveRequest = 220;
+  optional FunctionInvokeRequest functionInvokeRequest = 1101;
+}
+
+message ResponseOperation {
+  message Result {
+    enum Code {
+      SUCCESS = 1;
+      ERROR = 2;
+    }
+    message Error {
+      message Client {
+        enum Code {
+          UNKNOWN = 1;
+          EXPIRED_APP_CONFIG = 2;
+          EXPIRED_GLOBAL_CONFIG = 3;
+          BAD_SYNTAX = 4;
+          FORBIDDEN = 5;
+          THROTTLED = 6;
+          REFUSED = 7;
+          NOT_SUPPORTED = 8;
+          EXISTS = 9;
+          REQUEST_ALREADY_PROCESSED = 10;
+          BAD_AUTH_TOKEN = 11;
+          NEEDS_AUTHENTICATION = 12;
+          MESCAL_SIGNATURE_MISSING = 13;
+          INVALID_MESCAL_SIGNATURE = 14;
+          OP_LOCK_FAILURE = 15;
+          ATOMIC_FAILURE = 16;
+          RESET_NEEDED = 17;
+          FIELDS_PER_TYPE_LIMIT_EXCEEDED = 18;
+          TYPE_BUSY = 19;
+          NUM_RECORD_TYPES_LIMIT_EXCEEDED = 20;
+          INVALID_CONTAINER = 21;
+          INVALID_RECORD_TYPE_NAME = 22;
+          INVALID_FIELD_NAME = 23;
+          INVALID_FIELD_VALUE = 24;
+          INVALID_IDENTIFIER = 25;
+          FIELD_NOT_QUERYABLE = 26;
+          FIELD_NOT_SORTABLE = 27;
+          QUERY_FILTER_LIMIT_EXCEEDED = 28;
+          QUERY_FILTER_VALUES_LIMIT_EXCEEDED = 29;
+          MEMBERSHIP_QUERY_LIMIT_EXCEEDED = 30;
+          NOTIFICATION_ADDITIONAL_FIELD_INVALID_TYPE = 31;
+          NOTIFICATION_ADDITIONAL_FIELD_LIMIT_EXCEEDED = 32;
+          NOTIFICATION_ADDITIONAL_FIELD_DUPLICATE = 33;
+          NOTIFICATION_ADDITIONAL_FIELD_TOO_BIG = 34;
+          NOT_FOUND = 35;
+          UNIQUE_FIELD_FAILURE = 36;
+          VALIDATING_REFERENCE_ERROR = 37;
+          FULL_RESET_NEEDED = 38;
+          ALREADY_SHARED = 39;
+          SYNC_CONFLICT = 40;
+          ACCOUNT_TEMPORARILY_UNAVAILABLE = 41;
+          USER_PURGED = 42;
+          SHARE_UI_TIMEOUT = 43;
+          BAD_REQUEST = 44;
+          PCS_CHANTING_FAILURE = 45;
+          ZONE_NOT_FOUND = 46;
+        }
+        optional Code type = 1;
+      }
+      optional Client clientError = 1;
+      optional int32 retryAfterSeconds = 3;
+      optional string errorDescription = 4;
+      optional string errorKey = 5;
+    }
+    optional Code code = 1;
+    optional Error error = 2;
+  }
+
+  optional uint32 operationCost = 1;
+  optional Operation response = 2;
+  optional Result result = 3;
+  optional BundledRequests bundled = 4;
+  optional ZoneSaveResponse zoneSaveResponse = 200;
+  optional ZoneRetrieveResponse zoneRetrieveResponse = 201;
+  optional ZoneDeleteResponse zoneDeleteResponse = 202;
+  optional RetrieveZoneChangesResponse retrieveZoneChangesResponse = 203;
+  optional RecordSaveResponse recordSaveResponse = 210;
+  optional RecordRetrieveResponse recordRetrieveResponse = 211;
+  optional RetrieveChangesResponse retrieveChangesResponse = 213;
+  optional QueryRetrieveResponse queryRetrieveResponse = 220;
+  optional FunctionInvokeResponse functionInvokeResponse = 1101;
+}
+
+// CloudKitCode / DirectPCS transport messages (disassembled from CloudKitCode).
+
+message CkcodeRecordTransport {
+  oneof contents {
+    bytes localSerialization = 1;
+    bytes wireSerialization = 2;
+  }
+  optional bytes encryptedMasterKey = 3;
+}
+
+message PCSService {
+  optional int32 serviceIdentifier = 1;
+  optional bytes publicKey = 2;
+  optional string zone = 3;
+}
+
+message DirectPCSIdentity {
+  optional CkcodeRecordTransport item = 1;
+  optional PCSService pcsService = 2;
+}
+
+message DirectPCSIdentityFetchResponse {
+  repeated DirectPCSIdentity items = 1;
+  repeated CkcodeRecordTransport synckeys = 2;
+}
+
+message Metrics {
+  optional string deviceSessionID = 1;
+  optional string flowID = 2;
+}
+
+message AccountInfo {
+  optional uint32 flags = 1;
+}
+
+message DirectPCSIdentityFetchRequest {
+  repeated PCSService pcsServices = 1;
+  optional Metrics metrics = 2;
+  optional AccountInfo accountInfo = 3;
+}
+
+// Octagon / Cuttlefish / TrustedPeersHelper protobufs.
+
+message PeerPermanentInfo {
+  optional uint64 epoch = 1;
+  optional bytes signingKey = 2;
+  optional bytes encryptionKey = 3;
+  optional string machineId = 4;
+  optional string modelId = 5;
+  optional uint64 creationTime = 6;
+}
+
+message PeerStableInfo {
+  optional uint64 clock = 1;
+  optional uint64 frozenPolicyVersion = 2;
+  optional string frozenPolicyHash = 3;
+  repeated bytes secrets = 4;
+  optional string osVersion = 5;
+  optional string deviceName = 6;
+  optional bytes recoverySigningPublicKey = 7;
+  optional bytes recoveryEncryptionPublicKey = 8;
+  optional string serialNumber = 9;
+  optional uint64 flexiblePolicyVersion = 10;
+  optional string flexiblePolicyHash = 11;
+  optional uint32 userControllableViewStatus = 12;
+  repeated bytes custodianRecoveryKeys = 13;
+  optional bytes secureElementIdentity = 14;
+  optional bytes walrus = 15;
+  optional bytes webAccess = 16;
+  optional bool isInheritedAccount = 18;
+}
+
+message PeerDisposition {
+  message DispositionType {
+    optional bytes ancientEpoch = 1;
+    optional bytes policyProhibits = 2;
+    optional bytes unknownMachineId = 3;
+    optional bytes duplicateMachineId = 4;
+    optional bytes disallowedMachineId = 5;
+    optional bytes evictedMachineId = 6;
+    optional bytes unknownReasonRemovalMachineId = 7;
+    optional bytes ghostedMachineId = 8;
+  }
+  optional string peerId = 1;
+  optional DispositionType type = 2;
+}
+
+message PeerDynamicInfo {
+  optional uint64 clock = 1;
+  repeated string includeds = 2;
+  repeated string excludeds = 3;
+  repeated PeerDisposition dispositions = 4;
+  repeated string preapprovals = 5;
+}
+
+message SignedInfo {
+  optional bytes info = 1;
+  optional bytes signature = 2;
+}
+
+message Voucher {
+  optional uint32 reason = 1;
+  optional string beneficiary = 2;
+  optional string sponsor = 3;
+}
+
+message CuttlefishPeer {
+  optional string hash = 1;
+  optional SignedInfo permanentInfo = 2;
+  optional SignedInfo stableInfo = 3;
+  optional SignedInfo dynamicInfo = 4;
+  optional SignedInfo voucher = 5;
+}
+
+message OTPrivateKey {
+  optional uint32 keyType = 1;
+  optional bytes keyData = 2;
+}
+
+message OTInternalBottle {
+  optional OTPrivateKey signingKey = 3;
+  optional OTPrivateKey encryptionKey = 4;
+}
+
+message OTBottle {
+  message OTAuthenticatedCiphertext {
+    optional bytes ciphertext = 1;
+    optional bytes authenticationCode = 2;
+    optional bytes initializationVector = 3;
+  }
+  optional string peerID = 1;
+  optional string bottleID = 2;
+  optional bytes escrowedSigningKey = 8;
+  optional bytes escrowedEncryptionKey = 9;
+  optional bytes peerSigningKey = 10;
+  optional bytes peerEncryptionKey = 11;
+  optional OTAuthenticatedCiphertext ciphertext = 12;
+}
+
+message Bottle {
+  optional bytes bottle = 2;
+  optional bytes escrowedSigningKey = 3;
+  optional bytes escrowedKeySignature = 4;
+  optional bytes peerKeySignature = 5;
+  optional string peerID = 6;
+  optional string bottleID = 7;
+}
+
+message ViewKeys {
+  message ViewKey {
+    optional string keyId = 1;
+    optional string topLevelKeyId = 2;
+    optional uint32 keyNumber = 3;
+    optional string key = 4;
+    optional string hardware = 5;
+  }
+  optional string service = 1;
+  optional ViewKey tlk = 2;
+  optional ViewKey classA = 3;
+  optional ViewKey classC = 4;
+}
+
+message TlkShare {
+  optional string service = 1;
+  optional uint64 curve = 2;
+  optional uint64 epoch = 3;
+  optional string keyId = 4;
+  optional uint32 poisoned = 5;
+  optional string receiver = 6;
+  optional string receiverPublicEncryptionKey = 7;
+  optional string sender = 8;
+  optional string signature = 9;
+  optional uint32 version = 10;
+  optional string wrappedKey = 11;
+}
+
+message CuttlefishEstablishRequest {
+  optional CuttlefishPeer peer = 1;
+  optional Bottle bottle = 2;
+  repeated ViewKeys keys = 3;
+  repeated TlkShare shares = 4;
+}
+
+message CuttlefishJoinWithVoucherRequest {
+  optional string restorePoint = 1;
+  optional CuttlefishPeer peer = 2;
+  optional Bottle bottle = 3;
+  repeated TlkShare shares = 4;
+  repeated ViewKeys keys = 5;
+}
+
+message CuttlefishRecord {
+  optional Record inner = 2;
+}
+
+message CuttlefishRecoverableViewKeys {
+  optional CuttlefishRecord tlk = 1;
+  optional CuttlefishRecord classA = 2;
+  optional CuttlefishRecord classC = 3;
+}
+
+message CuttlefishRecoverableTlkShare {
+  optional string service = 1;
+  optional CuttlefishRecoverableViewKeys viewkeys = 2;
+  optional CuttlefishRecord share = 3;
+}
+
+message CuttlefishSerializedKey {
+  optional string uuid = 1;
+  optional string zoneName = 2;
+  optional string keyclass = 3;
+  optional bytes key = 4;
+}

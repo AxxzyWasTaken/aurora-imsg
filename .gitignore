@@ -1,0 +1,30 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+
+# State directories, keys, certificates, and live captures
+.imsg-state/
+*.der
+*.pem
+!src/adi_apple_root.pem
+!src/escrow_certs/*.pem
+*.p12
+*.p8
+*.key
+*.jsonl
+pcs_*.bin
+direct-state.json
+client.json
+device.json
+ids_auth.json
+push_identity.json
+ngm_identity.json
+store.json
+config.json
+
+# Compiled helper binaries
+scripts/baa-signer/build-macos/
+scripts/baa-signer/build-ios/
+scripts/baa-signer/baa_signer
+scripts/baa-signer/identityservicesd

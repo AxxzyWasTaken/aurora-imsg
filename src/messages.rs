@@ -1,0 +1,3806 @@
+//! Madrid messaging envelope, Legacy Pair (`E = "pair"`), deterministic `bplist00`
+//! writer, inline P-256 arithmetic, and [`Messenger`] orchestration (`src/messages.rs`).
+//!
+//! # Responsibilities
+//!
+//! - [`p256`]: Pure-Rust `num-bigint` secp256r1 curve arithmetic, Apple compact
+//!   `y <= p - y` decompression, ECDH, RFC 6979 deterministic ECDSA signing, and
+//!   raw/DER signature verification.
+//! - [`BValue`] & [`write_bplist`]: Deterministic Apple `bplist00` binary plist
+//!   encoder supporting integers, floats, CoreData dates, ASCII/UTF-16 strings,
+//!   raw data, `NSKeyedArchiver` UIDs, arrays, and dictionaries.
+//! - [`gzip_compress`] & [`gzip_decompress`]: Zlib level-9 (`mtime = 0`) gzip
+//!   compression and size-bounded decompression (anti-gzip-bomb protection).
+//! - [`oaep_sha1_encode`] & [`oaep_sha1_decode`]: RFC 8017 EME-OAEP (SHA-1 /
+//!   MGF1-SHA1) used by Legacy Pair encryption and NAC validation requests.
+//! - [`IdsMessageIdentity`] & [`IdsPublicIdentity`]: 249-byte ASN.1 DER device
+//!   identity (P-256 signing + RSA-1280 encryption) and Legacy Pair seal/open.
+//! - [`IMMessage`], [`DeviceTarget`], [`PeerCapabilities`], [`MinEncryption`],
+//!   [`ReceivedEvent`], and [`Messenger`]: `c = 96` `id-query`, `c = 100..190`
+//!   dispatch, `c = 255` status `5032` retry, MMCS attachment upload/download,
+//!   and strict no-downgrade PQ3/Tetra -> NGM-EC -> Legacy Pair encryption.
+
+use crate::apns::{Courier, CourierLifecycle, RsaPrivateKey};
+use crate::error::{IMessageError, Result};
+use crate::message_ops::{
+    build_balloon, build_edit, build_group_photo, build_participant_change, build_reaction,
+    build_rename, build_typing, build_unsend, build_url_preview, parse_ati_blob,
+    parse_attachments_xml, parse_balloon_dict, parse_edit_or_unsend, parse_group_op,
+    parse_part_guid, parse_reaction_dict, parse_typing_dict, render_attachment_xml, AttachmentXml,
+    BalloonPayload, EditOrUnsend, EditPayload, GroupOp, GroupPhotoPayload, ParticipantChange,
+    ReactionPayload, RenamePayload, RichTextRun, TypingPayload, UnsendPayload, UrlPreviewPayload,
+};
+use crate::mmcs_upload::MmcsConfig;
+use crate::ngm::{
+    parse_classical_prekey_data, parse_kt_loggable_device_identity, parse_public_device_identity,
+    NgmIdentity,
+};
+use crate::ngm_ec::{open_ec, seal_ec, NgmOuterMessage, RecvCounterWindow};
+use crate::tetra::{SessionEntry, TetraPrekeyBundle, TetraSessionStore};
+use crate::tetra_session::{TetraConversationIds, TetraOutgoing, TetraSessionState};
+use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+use base64::Engine as _;
+use flate2::read::GzDecoder;
+use flate2::{Compression, GzBuilder};
+use hmac::{Hmac, Mac};
+use num_bigint::BigUint;
+use num_traits::{One, Zero};
+use rand::RngCore;
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// APNs topic for iMessage traffic (`com.apple.madrid`).
+pub const TOPIC_MADRID: &str = "com.apple.madrid";
+
+/// APNs topic for private IDS control notifications (`com.apple.private.ids`).
+pub const TOPIC_PRIVATE_IDS: &str = "com.apple.private.ids";
+
+/// Default Apple IDS `id-query` endpoint URL.
+pub const DEFAULT_ID_QUERY_URL: &str =
+    "https://query.ess.apple.com/WebObjects/QueryService.woa/wa/query";
+
+/// Upper bound on gzip-inflated payloads (16 MiB) to defend against zip bombs.
+const MAX_GZIP_INFLATED: u64 = 16 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// Constant-time equality, UUIDs, gzip, and RFC 8017 OAEP-SHA1
+// ---------------------------------------------------------------------------
+
+/// Constant-time byte-slice comparison.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Format a 16-byte UUID as uppercase `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`.
+pub fn uuid_string(bytes: &[u8]) -> String {
+    if bytes.len() == 16 {
+        format!(
+            "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        )
+    } else {
+        hex::encode_upper(bytes)
+    }
+}
+
+/// Parse a hyphenated or bare 32-hex-digit UUID string into 16 raw bytes.
+pub fn parse_uuid_bytes(s: &str) -> Result<[u8; 16]> {
+    let clean: String = s.chars().filter(|&c| c != '-').collect();
+    let raw = hex::decode(&clean)
+        .map_err(|e| IMessageError::Protocol(format!("invalid UUID '{s}': {e}")))?;
+    raw.try_into()
+        .map_err(|_| IMessageError::Protocol(format!("UUID '{s}' is not 16 bytes")))
+}
+
+/// Generate a random UUIDv4 as `(raw_16_bytes, uppercase_hyphenated_string)`.
+pub fn random_uuid() -> ([u8; 16], String) {
+    let mut b = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let s = uuid_string(&b);
+    (b, s)
+}
+
+/// Compress bytes with gzip level 9 and `mtime = 0` (matching Apple `imagent`).
+pub fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), Compression::best());
+    enc.write_all(data)
+        .map_err(|e| IMessageError::Protocol(format!("gzip compress write: {e}")))?;
+    enc.finish()
+        .map_err(|e| IMessageError::Protocol(format!("gzip compress finish: {e}")))
+}
+
+/// Decompress gzip bytes with a strict 16 MiB inflated size cap.
+pub fn gzip_decompress(data: &[u8]) -> Result<Vec<u8>> {
+    if !data.starts_with(&[0x1f, 0x8b]) {
+        return Err(IMessageError::Protocol("payload is not gzip".into()));
+    }
+    let mut out = Vec::new();
+    GzDecoder::new(data)
+        .take(MAX_GZIP_INFLATED + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| IMessageError::Protocol(format!("gzip decompress: {e}")))?;
+    if out.len() as u64 > MAX_GZIP_INFLATED {
+        return Err(IMessageError::Protocol(
+            "gzip payload exceeded 16 MiB inflated safety cap".into(),
+        ));
+    }
+    Ok(out)
+}
+
+fn mgf1_sha1(seed: &[u8], out_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(out_len);
+    let mut counter = 0u32;
+    while out.len() < out_len {
+        let mut h = Sha1::new();
+        h.update(seed);
+        h.update(counter.to_be_bytes());
+        out.extend_from_slice(&h.finalize());
+        counter += 1;
+    }
+    out.truncate(out_len);
+    out
+}
+
+/// RFC 8017 §7.1.1 EME-OAEP encoding using SHA-1 and MGF1-SHA1 (empty label `L = b""`).
+pub fn oaep_sha1_encode(message: &[u8], seed: &[u8], em_len: usize) -> Result<Vec<u8>> {
+    const HLEN: usize = 20;
+    if seed.len() != HLEN {
+        return Err(IMessageError::Crypto(format!(
+            "OAEP-SHA1 seed must be {HLEN} bytes (got {})",
+            seed.len()
+        )));
+    }
+    if em_len < 2 * HLEN + 2 {
+        return Err(IMessageError::Crypto("OAEP-SHA1 em_len too small".into()));
+    }
+    let max_msg = em_len - 2 * HLEN - 2;
+    if message.len() > max_msg {
+        return Err(IMessageError::Crypto(format!(
+            "OAEP-SHA1 message ({} B) exceeds max ({max_msg} B)",
+            message.len()
+        )));
+    }
+
+    let l_hash: [u8; HLEN] = Sha1::digest([]).into();
+    let db_len = em_len - HLEN - 1;
+    let ps_len = db_len - HLEN - 1 - message.len();
+
+    let mut db = Vec::with_capacity(db_len);
+    db.extend_from_slice(&l_hash);
+    db.resize(db.len() + ps_len, 0x00);
+    db.push(0x01);
+    db.extend_from_slice(message);
+
+    let db_mask = mgf1_sha1(seed, db_len);
+    let mut masked_db = vec![0u8; db_len];
+    for i in 0..db_len {
+        masked_db[i] = db[i] ^ db_mask[i];
+    }
+
+    let seed_mask = mgf1_sha1(&masked_db, HLEN);
+    let mut masked_seed = [0u8; HLEN];
+    for i in 0..HLEN {
+        masked_seed[i] = seed[i] ^ seed_mask[i];
+    }
+
+    let mut em = Vec::with_capacity(em_len);
+    em.push(0x00);
+    em.extend_from_slice(&masked_seed);
+    em.extend_from_slice(&masked_db);
+    Ok(em)
+}
+
+/// RFC 8017 §7.1.2 EME-OAEP decoding using SHA-1 and MGF1-SHA1 (empty label `L = b""`).
+pub fn oaep_sha1_decode(em: &[u8]) -> Result<Vec<u8>> {
+    const HLEN: usize = 20;
+    if em.len() < 2 * HLEN + 2 {
+        return Err(IMessageError::Crypto("OAEP-SHA1 block too short".into()));
+    }
+    let y = em[0];
+    let masked_seed = &em[1..1 + HLEN];
+    let masked_db = &em[1 + HLEN..];
+
+    let seed_mask = mgf1_sha1(masked_db, HLEN);
+    let mut seed = [0u8; HLEN];
+    for i in 0..HLEN {
+        seed[i] = masked_seed[i] ^ seed_mask[i];
+    }
+
+    let db_mask = mgf1_sha1(&seed, masked_db.len());
+    let mut db = vec![0u8; masked_db.len()];
+    for i in 0..masked_db.len() {
+        db[i] = masked_db[i] ^ db_mask[i];
+    }
+
+    let expected_lhash: [u8; HLEN] = Sha1::digest([]).into();
+    let lhash_ok = ct_eq(&db[..HLEN], &expected_lhash);
+
+    // Constant-time scan for 0x00* 0x01 separator after lHash.
+    let mut sep_idx = 0usize;
+    let mut found_one = 0u8;
+    let mut bad_pad = 0u8;
+    for (idx, &b) in db[HLEN..].iter().enumerate() {
+        let is_zero = u8::from(b == 0x00);
+        let is_one = u8::from(b == 0x01);
+        let first_one = is_one & (1 ^ found_one);
+        if first_one == 1 {
+            sep_idx = HLEN + idx;
+        }
+        bad_pad |= (1 ^ found_one) & (1 ^ is_zero) & (1 ^ is_one);
+        found_one |= is_one;
+    }
+
+    if y != 0 || !lhash_ok || found_one == 0 || bad_pad != 0 {
+        return Err(IMessageError::Crypto("OAEP-SHA1 decoding error".into()));
+    }
+    Ok(db[sep_idx + 1..].to_vec())
+}
+
+// ---------------------------------------------------------------------------
+// Inline P-256 (secp256r1) arithmetic for MessageProtection / Tetra / Pair
+// ---------------------------------------------------------------------------
+
+/// Pure-Rust `num-bigint` secp256r1 (NIST P-256) arithmetic used by
+/// `src/ngm.rs`, `src/ngm_ec.rs`, `src/tetra.rs`, `src/tetra_session.rs`,
+/// and Legacy Pair signing.
+pub mod p256 {
+    use super::*;
+
+    /// Field prime `p = 2^256 - 2^224 + 2^192 + 2^96 - 1`.
+    pub fn p() -> BigUint {
+        BigUint::parse_bytes(
+            b"ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+            16,
+        )
+        .unwrap()
+    }
+
+    /// Group order `n`.
+    pub fn n() -> BigUint {
+        BigUint::parse_bytes(
+            b"ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+            16,
+        )
+        .unwrap()
+    }
+
+    /// Curve parameter `a = -3 mod p`.
+    pub fn a() -> BigUint {
+        p() - BigUint::from(3u32)
+    }
+
+    /// Curve parameter `b`.
+    pub fn b() -> BigUint {
+        BigUint::parse_bytes(
+            b"5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+            16,
+        )
+        .unwrap()
+    }
+
+    /// Standard generator point `G = (Gx, Gy)`.
+    pub fn g() -> (BigUint, BigUint) {
+        let gx = BigUint::parse_bytes(
+            b"6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+            16,
+        )
+        .unwrap();
+        let gy = BigUint::parse_bytes(
+            b"4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+            16,
+        )
+        .unwrap();
+        (gx, gy)
+    }
+
+    /// Encode a `BigUint` into a fixed 32-byte big-endian array (left zero-padded).
+    pub fn to_be32(v: &BigUint) -> [u8; 32] {
+        let bytes = v.to_bytes_be();
+        let mut out = [0u8; 32];
+        let take = bytes.len().min(32);
+        out[32 - take..].copy_from_slice(&bytes[bytes.len() - take..]);
+        out
+    }
+
+    fn fe_mod(x: &BigUint, m: &BigUint) -> BigUint {
+        x % m
+    }
+
+    fn fe_sub(a: &BigUint, b: &BigUint, m: &BigUint) -> BigUint {
+        let a = a % m;
+        let b = b % m;
+        if a >= b {
+            a - b
+        } else {
+            m + a - b
+        }
+    }
+
+    fn fe_inv(x: &BigUint, m: &BigUint) -> Option<BigUint> {
+        let x = x % m;
+        if x.is_zero() {
+            return None;
+        }
+        Some(x.modpow(&(m - BigUint::from(2u32)), m))
+    }
+
+    /// Validate that `(x, y)` lies in `[0, p)^2` and satisfies `y^2 = x^3 - 3x + b (mod p)`.
+    pub fn is_on_curve(pt: &(BigUint, BigUint)) -> bool {
+        let p = p();
+        if pt.0 >= p || pt.1 >= p {
+            return false;
+        }
+        let lhs = (&pt.1 * &pt.1) % &p;
+        let x2 = (&pt.0 * &pt.0) % &p;
+        let x3 = (&x2 * &pt.0) % &p;
+        let rhs = (x3 + a() * &pt.0 + b()) % &p;
+        lhs == rhs
+    }
+
+    /// Recover a P-256 point `(x, y)` from its compact X coordinate using
+    /// Apple's canonical `y <= p - y` rule.
+    pub fn decompress_x(x: &BigUint) -> Option<(BigUint, BigUint)> {
+        let p = p();
+        if *x >= p {
+            return None;
+        }
+        let x2 = (x * x) % &p;
+        let x3 = (&x2 * x) % &p;
+        let y2 = (x3 + a() * x + b()) % &p;
+        let exp = (&p + BigUint::one()) >> 2usize;
+        let y = y2.modpow(&exp, &p);
+        if (&y * &y) % &p != y2 {
+            return None;
+        }
+        let y_neg = fe_sub(&p, &y, &p);
+        let chosen = if y <= y_neg { y } else { y_neg };
+        Some((x.clone(), chosen))
+    }
+
+    /// Compress an affine P-256 point to Apple's 32-byte compact X coordinate.
+    pub fn compress_point(pt: &(BigUint, BigUint)) -> [u8; 32] {
+        to_be32(&pt.0)
+    }
+
+    /// Parse a 65-byte uncompressed SEC-1 point (`0x04 || X || Y`) and validate it is on curve.
+    pub fn parse_uncompressed_point(sec1: &[u8]) -> Result<(BigUint, BigUint)> {
+        if sec1.len() != 65 || sec1[0] != 0x04 {
+            return Err(IMessageError::Crypto(
+                "P-256 public key must be 65-byte uncompressed SEC-1".into(),
+            ));
+        }
+        let pt = (
+            BigUint::from_bytes_be(&sec1[1..33]),
+            BigUint::from_bytes_be(&sec1[33..65]),
+        );
+        if !is_on_curve(&pt) {
+            return Err(IMessageError::Crypto("P-256 point not on curve".into()));
+        }
+        Ok(pt)
+    }
+
+    /// Encode an affine point as a 65-byte uncompressed SEC-1 point (`0x04 || X || Y`).
+    pub fn encode_uncompressed_point(pt: &(BigUint, BigUint)) -> Vec<u8> {
+        let mut out = Vec::with_capacity(65);
+        out.push(0x04);
+        out.extend_from_slice(&to_be32(&pt.0));
+        out.extend_from_slice(&to_be32(&pt.1));
+        out
+    }
+
+    fn point_double(pt: &Option<(BigUint, BigUint)>, p: &BigUint, a: &BigUint) -> Option<(BigUint, BigUint)> {
+        let (x, y) = pt.as_ref()?;
+        if y.is_zero() {
+            return None;
+        }
+        let num = (BigUint::from(3u32) * fe_mod(&(x * x), p) + a) % p;
+        let den = fe_inv(&((BigUint::from(2u32) * y) % p), p)?;
+        let lambda = (num * den) % p;
+        let x3 = fe_sub(&((&lambda * &lambda) % p), &((BigUint::from(2u32) * x) % p), p);
+        let y3 = fe_sub(&((&lambda * fe_sub(x, &x3, p)) % p), y, p);
+        Some((x3, y3))
+    }
+
+    fn point_add(
+        p1: &Option<(BigUint, BigUint)>,
+        p2: &Option<(BigUint, BigUint)>,
+        p: &BigUint,
+        a: &BigUint,
+    ) -> Option<(BigUint, BigUint)> {
+        let (x1, y1) = match p1 {
+            Some(v) => v,
+            None => return p2.clone(),
+        };
+        let (x2, y2) = match p2 {
+            Some(v) => v,
+            None => return p1.clone(),
+        };
+        if x1 == x2 {
+            if (y1 + y2) % p == BigUint::zero() {
+                return None;
+            }
+            return point_double(p1, p, a);
+        }
+        let num = fe_sub(y2, y1, p);
+        let den = fe_inv(&fe_sub(x2, x1, p), p)?;
+        let lambda = (num * den) % p;
+        let x3 = fe_sub(&fe_sub(&((&lambda * &lambda) % p), x1, p), x2, p);
+        let y3 = fe_sub(&((&lambda * fe_sub(x1, &x3, p)) % p), y1, p);
+        Some((x3, y3))
+    }
+
+    /// Scalar multiplication `k * pt` on secp256r1.
+    pub fn scalar_mul(k: &BigUint, pt: &(BigUint, BigUint)) -> Option<(BigUint, BigUint)> {
+        if k.is_zero() || !is_on_curve(pt) {
+            return None;
+        }
+        let p = p();
+        let a = a();
+        let mut res: Option<(BigUint, BigUint)> = None;
+        let addend = Some(pt.clone());
+        for byte in k.to_bytes_be() {
+            for bit in (0..8).rev() {
+                res = point_double(&res, &p, &a);
+                if (byte >> bit) & 1 == 1 {
+                    res = point_add(&res, &addend, &p, &a);
+                }
+            }
+        }
+        res
+    }
+
+    /// Base-point scalar multiplication `k * G`.
+    pub fn scalar_mul_base(k: &BigUint) -> Option<(BigUint, BigUint)> {
+        scalar_mul(k, &g())
+    }
+
+    /// Normalize a scalar `d in [1, n-1]` so that `d * G` has `y <= p - y`.
+    pub fn normalize_scalar(d: &BigUint) -> Option<(BigUint, (BigUint, BigUint))> {
+        let n = n();
+        if d.is_zero() || *d >= n {
+            return None;
+        }
+        let p = p();
+        let (x, y) = scalar_mul_base(d)?;
+        let y_neg = fe_sub(&p, &y, &p);
+        if y <= y_neg {
+            Some((d.clone(), (x, y)))
+        } else {
+            Some((n - d, (x, y_neg)))
+        }
+    }
+
+    /// Sample a uniformly random P-256 scalar in `[1, n-1]`.
+    pub fn random_scalar() -> [u8; 32] {
+        let n = n();
+        let mut buf = [0u8; 32];
+        loop {
+            rand::rngs::OsRng.fill_bytes(&mut buf);
+            let d = BigUint::from_bytes_be(&buf);
+            if !d.is_zero() && d < n {
+                return buf;
+            }
+        }
+    }
+
+    /// Compact P-256 ECDH: `shared_x = (priv_scalar * decompress_x(peer_compact_x)).x`.
+    pub fn ecdh(priv_scalar: &[u8; 32], peer_compact_x: &[u8; 32]) -> Result<[u8; 32]> {
+        let pt = decompress_x(&BigUint::from_bytes_be(peer_compact_x))
+            .ok_or_else(|| IMessageError::Crypto("P-256 compact peer key not on curve".into()))?;
+        let d = BigUint::from_bytes_be(priv_scalar);
+        let (sx, _) = scalar_mul(&d, &pt)
+            .ok_or_else(|| IMessageError::Crypto("P-256 ECDH produced point at infinity".into()))?;
+        Ok(to_be32(&sx))
+    }
+
+    /// RFC 6979 deterministic ECDSA nonce generation using HMAC-SHA256.
+    fn rfc6979_k(priv_scalar: &[u8; 32], digest_be32: &[u8; 32]) -> BigUint {
+        type Hmac256 = Hmac<Sha256>;
+        let n = n();
+        let h1_num = BigUint::from_bytes_be(digest_be32) % &n;
+        let h1 = to_be32(&h1_num);
+
+        let mut v = [0x01u8; 32];
+        let mut k = [0x00u8; 32];
+
+        let mut mac = <Hmac256 as Mac>::new_from_slice(&k).expect("hmac");
+        mac.update(&v);
+        mac.update(&[0x00]);
+        mac.update(priv_scalar);
+        mac.update(&h1);
+        k = mac.finalize().into_bytes().into();
+
+        let mut mac = <Hmac256 as Mac>::new_from_slice(&k).expect("hmac");
+        mac.update(&v);
+        v = mac.finalize().into_bytes().into();
+
+        let mut mac = <Hmac256 as Mac>::new_from_slice(&k).expect("hmac");
+        mac.update(&v);
+        mac.update(&[0x01]);
+        mac.update(priv_scalar);
+        mac.update(&h1);
+        k = mac.finalize().into_bytes().into();
+
+        let mut mac = <Hmac256 as Mac>::new_from_slice(&k).expect("hmac");
+        mac.update(&v);
+        v = mac.finalize().into_bytes().into();
+
+        loop {
+            let mut mac = <Hmac256 as Mac>::new_from_slice(&k).expect("hmac");
+            mac.update(&v);
+            v = mac.finalize().into_bytes().into();
+            let cand = BigUint::from_bytes_be(&v);
+            if !cand.is_zero() && cand < n {
+                k.zeroize();
+                v.zeroize();
+                return cand;
+            }
+            let mut mac = <Hmac256 as Mac>::new_from_slice(&k).expect("hmac");
+            mac.update(&v);
+            mac.update(&[0x00]);
+            k = mac.finalize().into_bytes().into();
+
+            let mut mac = <Hmac256 as Mac>::new_from_slice(&k).expect("hmac");
+            mac.update(&v);
+            v = mac.finalize().into_bytes().into();
+        }
+    }
+
+    fn sign_digest_rs(priv_scalar: &[u8; 32], digest: &[u8]) -> Result<(BigUint, BigUint)> {
+        let n = n();
+        let d = BigUint::from_bytes_be(priv_scalar);
+        if d.is_zero() || d >= n {
+            return Err(IMessageError::Crypto("ECDSA private scalar out of range".into()));
+        }
+        // FIPS 186-4: take leftmost 256 bits when digest > 32 bytes; zero-pad on left when < 32 bytes.
+        let z_bytes = if digest.len() > 32 {
+            &digest[..32]
+        } else {
+            digest
+        };
+        let z = BigUint::from_bytes_be(z_bytes) % &n;
+        let z_be32 = to_be32(&z);
+
+        let k = rfc6979_k(priv_scalar, &z_be32);
+        let (rx, _) = scalar_mul_base(&k)
+            .ok_or_else(|| IMessageError::Crypto("ECDSA nonce point at infinity".into()))?;
+        let r = rx % &n;
+        if r.is_zero() {
+            return Err(IMessageError::Crypto("ECDSA r == 0".into()));
+        }
+        let k_inv = fe_inv(&k, &n)
+            .ok_or_else(|| IMessageError::Crypto("ECDSA nonce not invertible".into()))?;
+        let s = (k_inv * ((z + &r * &d) % &n)) % &n;
+        if s.is_zero() {
+            return Err(IMessageError::Crypto("ECDSA s == 0".into()));
+        }
+        Ok((r, s))
+    }
+
+    /// Sign a 32-byte SHA-256 digest with ECDSA-P256, returning raw 64-byte `r || s`.
+    pub fn ecdsa_sign_raw(priv_scalar: &[u8; 32], digest: &[u8; 32]) -> Result<[u8; 64]> {
+        let (r, s) = sign_digest_rs(priv_scalar, digest)?;
+        let mut out = [0u8; 64];
+        out[..32].copy_from_slice(&to_be32(&r));
+        out[32..].copy_from_slice(&to_be32(&s));
+        Ok(out)
+    }
+
+    /// Verify a raw 64-byte `r || s` ECDSA-P256 signature against a 32-byte compact public key.
+    pub fn ecdsa_verify_raw(
+        pub_compact_x: &[u8; 32],
+        digest: &[u8; 32],
+        sig: &[u8; 64],
+    ) -> Result<bool> {
+        let pt = decompress_x(&BigUint::from_bytes_be(pub_compact_x))
+            .ok_or_else(|| IMessageError::Crypto("invalid compact P-256 signing key".into()))?;
+        let r = BigUint::from_bytes_be(&sig[..32]);
+        let s = BigUint::from_bytes_be(&sig[32..]);
+        Ok(verify_sha256(&pt, digest, &r, &s))
+    }
+
+    /// Verify an ECDSA-P256 signature `(r, s)` over a 32-byte SHA-256 digest
+    /// against an affine public point `point`.
+    pub fn verify_sha256(
+        point: &(BigUint, BigUint),
+        digest: &[u8; 32],
+        r: &BigUint,
+        s: &BigUint,
+    ) -> bool {
+        verify_digest(point, digest, r, s)
+    }
+
+    /// Verify an ECDSA-P256 signature `(r, s)` over an arbitrary-length hash
+    /// digest (e.g. 20-byte SHA-1 for Legacy Pair or 32-byte SHA-256 for NGM/Tetra).
+    pub fn verify_digest(
+        point: &(BigUint, BigUint),
+        digest: &[u8],
+        r: &BigUint,
+        s: &BigUint,
+    ) -> bool {
+        let n = n();
+        if r.is_zero() || *r >= n || s.is_zero() || *s >= n || !is_on_curve(point) {
+            return false;
+        }
+        let Some(w) = fe_inv(s, &n) else {
+            return false;
+        };
+        let z_slice = if digest.len() > 32 {
+            &digest[..32]
+        } else {
+            digest
+        };
+        let z = BigUint::from_bytes_be(z_slice) % &n;
+        let u1 = (z * &w) % &n;
+        let u2 = (r * &w) % &n;
+        let p = p();
+        let a = a();
+        let p1 = if u1.is_zero() {
+            None
+        } else {
+            scalar_mul_base(&u1)
+        };
+        let p2 = if u2.is_zero() {
+            None
+        } else {
+            scalar_mul(&u2, point)
+        };
+        let Some((x, _)) = point_add(&p1, &p2, &p, &a) else {
+            return false;
+        };
+        (x % &n) == *r
+    }
+
+    /// Sign a hash digest with ECDSA-P256 and encode as ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }`.
+    pub fn ecdsa_sign_der(priv_scalar: &[u8; 32], digest: &[u8]) -> Result<Vec<u8>> {
+        let (r, s) = sign_digest_rs(priv_scalar, digest)?;
+        let mut inner = Vec::new();
+        der_write_uint(&mut inner, &r);
+        der_write_uint(&mut inner, &s);
+        let mut out = Vec::with_capacity(inner.len() + 4);
+        der_write_tlv(&mut out, 0x30, &inner);
+        Ok(out)
+    }
+
+    /// Verify an ASN.1 DER ECDSA-P256 signature over `digest` against `point`.
+    pub fn ecdsa_verify_der(point: &(BigUint, BigUint), digest: &[u8], sig_der: &[u8]) -> bool {
+        let Ok((tag, (start, end), next)) = der_read_tlv(sig_der, 0) else {
+            return false;
+        };
+        if tag != 0x30 || next != sig_der.len() {
+            return false;
+        }
+        let Ok((t1, (r0, r1), p2)) = der_read_tlv(sig_der, start) else {
+            return false;
+        };
+        let Ok((t2, (s0, s1), p3)) = der_read_tlv(sig_der, p2) else {
+            return false;
+        };
+        if t1 != 0x02 || t2 != 0x02 || p3 != end || r0 >= r1 || s0 >= s1 {
+            return false;
+        }
+        // Reject negative DER integers.
+        if (sig_der[r0] & 0x80) != 0 || (sig_der[s0] & 0x80) != 0 {
+            return false;
+        }
+        let r = BigUint::from_bytes_be(&sig_der[r0..r1]);
+        let s = BigUint::from_bytes_be(&sig_der[s0..s1]);
+        verify_digest(point, digest, &r, &s)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Binary Plist Writer (`bplist00`)
+// ---------------------------------------------------------------------------
+
+/// Value tree for the deterministic Apple `bplist00` writer [`write_bplist`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum BValue {
+    Bool(bool),
+    UInt(u64),
+    Int(i64),
+    Real(f64),
+    /// Apple CoreData timestamp (seconds since 2001-01-01T00:00:00Z).
+    Date(f64),
+    Data(Vec<u8>),
+    Str(String),
+    /// `NSKeyedArchiver` `CF$UID` object reference.
+    Uid(u64),
+    Array(Vec<BValue>),
+    Dict(Vec<(String, BValue)>),
+}
+
+impl BValue {
+    /// Construct a [`BValue::Str`] from a string slice.
+    pub fn str(s: &str) -> Self {
+        Self::Str(s.to_owned())
+    }
+
+    /// Construct a [`BValue::Data`] from a byte slice.
+    pub fn data(b: &[u8]) -> Self {
+        Self::Data(b.to_vec())
+    }
+}
+
+enum FlatNode {
+    Bool(bool),
+    UInt(u64),
+    Int(i64),
+    Real(f64),
+    Date(f64),
+    Data(Vec<u8>),
+    Str(String),
+    Uid(u64),
+    Array(Vec<usize>),
+    Dict(Vec<(usize, usize)>),
+}
+
+fn flatten_bvalue(val: &BValue, nodes: &mut Vec<FlatNode>) -> usize {
+    let idx = nodes.len();
+    match val {
+        BValue::Bool(b) => {
+            nodes.push(FlatNode::Bool(*b));
+            idx
+        }
+        BValue::UInt(u) => {
+            nodes.push(FlatNode::UInt(*u));
+            idx
+        }
+        BValue::Int(i) => {
+            nodes.push(FlatNode::Int(*i));
+            idx
+        }
+        BValue::Real(f) => {
+            nodes.push(FlatNode::Real(*f));
+            idx
+        }
+        BValue::Date(d) => {
+            nodes.push(FlatNode::Date(*d));
+            idx
+        }
+        BValue::Data(b) => {
+            nodes.push(FlatNode::Data(b.clone()));
+            idx
+        }
+        BValue::Str(s) => {
+            nodes.push(FlatNode::Str(s.clone()));
+            idx
+        }
+        BValue::Uid(u) => {
+            nodes.push(FlatNode::Uid(*u));
+            idx
+        }
+        BValue::Array(items) => {
+            nodes.push(FlatNode::Array(Vec::new()));
+            let mut refs = Vec::with_capacity(items.len());
+            for item in items {
+                refs.push(flatten_bvalue(item, nodes));
+            }
+            nodes[idx] = FlatNode::Array(refs);
+            idx
+        }
+        BValue::Dict(entries) => {
+            nodes.push(FlatNode::Dict(Vec::new()));
+            let mut pairs = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let k_idx = nodes.len();
+                nodes.push(FlatNode::Str(k.clone()));
+                let v_idx = flatten_bvalue(v, nodes);
+                pairs.push((k_idx, v_idx));
+            }
+            nodes[idx] = FlatNode::Dict(pairs);
+            idx
+        }
+    }
+}
+
+fn write_bplist_uint(out: &mut Vec<u8>, v: u64) {
+    if v <= 0xff {
+        out.push(0x10);
+        out.push(v as u8);
+    } else if v <= 0xffff {
+        out.push(0x11);
+        out.extend_from_slice(&(v as u16).to_be_bytes());
+    } else if v <= 0xffff_ffff {
+        out.push(0x12);
+        out.extend_from_slice(&(v as u32).to_be_bytes());
+    } else if v <= i64::MAX as u64 {
+        out.push(0x13);
+        out.extend_from_slice(&v.to_be_bytes());
+    } else {
+        // Apple bplist00 stores unsigned values > i64::MAX as 16-byte integers.
+        out.push(0x14);
+        out.extend_from_slice(&[0u8; 8]);
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+fn write_bplist_count(out: &mut Vec<u8>, high_nibble: u8, count: usize) {
+    if count < 15 {
+        out.push(high_nibble | (count as u8));
+    } else {
+        out.push(high_nibble | 0x0f);
+        write_bplist_uint(out, count as u64);
+    }
+}
+
+fn write_be_sized(out: &mut Vec<u8>, val: u64, size: u8) {
+    match size {
+        1 => out.push(val as u8),
+        2 => out.extend_from_slice(&(val as u16).to_be_bytes()),
+        4 => out.extend_from_slice(&(val as u32).to_be_bytes()),
+        8 => out.extend_from_slice(&val.to_be_bytes()),
+        _ => unreachable!(),
+    }
+}
+
+/// Serialize `root` into a deterministic Apple `bplist00` binary property list.
+pub fn write_bplist(root: &BValue) -> Vec<u8> {
+    let mut nodes = Vec::new();
+    let top_idx = flatten_bvalue(root, &mut nodes);
+    let num_objects = nodes.len();
+    let ref_size: u8 = if num_objects <= 0xff {
+        1
+    } else if num_objects <= 0xffff {
+        2
+    } else {
+        4
+    };
+
+    let mut out = Vec::with_capacity(64 + num_objects * 16);
+    out.extend_from_slice(b"bplist00");
+
+    let mut offsets = Vec::with_capacity(num_objects);
+    for node in &nodes {
+        offsets.push(out.len() as u64);
+        match node {
+            FlatNode::Bool(false) => out.push(0x08),
+            FlatNode::Bool(true) => out.push(0x09),
+            FlatNode::UInt(u) => write_bplist_uint(&mut out, *u),
+            FlatNode::Int(i) => {
+                if *i >= 0 {
+                    write_bplist_uint(&mut out, *i as u64);
+                } else {
+                    // bplist00 requires negative integers to be 8 bytes (0x13).
+                    out.push(0x13);
+                    out.extend_from_slice(&i.to_be_bytes());
+                }
+            }
+            FlatNode::Real(f) => {
+                out.push(0x23);
+                out.extend_from_slice(&f.to_bits().to_be_bytes());
+            }
+            FlatNode::Date(d) => {
+                out.push(0x33);
+                out.extend_from_slice(&d.to_bits().to_be_bytes());
+            }
+            FlatNode::Data(b) => {
+                write_bplist_count(&mut out, 0x40, b.len());
+                out.extend_from_slice(b);
+            }
+            FlatNode::Str(s) => {
+                if s.is_ascii() {
+                    write_bplist_count(&mut out, 0x50, s.len());
+                    out.extend_from_slice(s.as_bytes());
+                } else {
+                    let units: Vec<u16> = s.encode_utf16().collect();
+                    write_bplist_count(&mut out, 0x60, units.len());
+                    for u in units {
+                        out.extend_from_slice(&u.to_be_bytes());
+                    }
+                }
+            }
+            FlatNode::Uid(u) => {
+                if *u <= 0xff {
+                    out.push(0x80);
+                    out.push(*u as u8);
+                } else if *u <= 0xffff {
+                    out.push(0x81);
+                    out.extend_from_slice(&(*u as u16).to_be_bytes());
+                } else if *u <= 0xffff_ffff {
+                    out.push(0x83);
+                    out.extend_from_slice(&(*u as u32).to_be_bytes());
+                } else {
+                    out.push(0x87);
+                    out.extend_from_slice(&u.to_be_bytes());
+                }
+            }
+            FlatNode::Array(items) => {
+                write_bplist_count(&mut out, 0xa0, items.len());
+                for &r in items {
+                    write_be_sized(&mut out, r as u64, ref_size);
+                }
+            }
+            FlatNode::Dict(pairs) => {
+                write_bplist_count(&mut out, 0xd0, pairs.len());
+                for &(k, _) in pairs {
+                    write_be_sized(&mut out, k as u64, ref_size);
+                }
+                for &(_, v) in pairs {
+                    write_be_sized(&mut out, v as u64, ref_size);
+                }
+            }
+        }
+    }
+
+    let offset_table_offset = out.len() as u64;
+    let offset_size: u8 = if offset_table_offset <= 0xff {
+        1
+    } else if offset_table_offset <= 0xffff {
+        2
+    } else if offset_table_offset <= 0xffff_ffff {
+        4
+    } else {
+        8
+    };
+    for off in offsets {
+        write_be_sized(&mut out, off, offset_size);
+    }
+
+    // 32-byte bplist00 trailer.
+    out.extend_from_slice(&[0u8; 6]);
+    out.push(offset_size);
+    out.push(ref_size);
+    out.extend_from_slice(&(num_objects as u64).to_be_bytes());
+    out.extend_from_slice(&(top_idx as u64).to_be_bytes());
+    out.extend_from_slice(&offset_table_offset.to_be_bytes());
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Minimal ASN.1 DER & RSA-1280 helpers for Legacy Pair (`E = "pair"`)
+// ---------------------------------------------------------------------------
+
+fn der_write_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else if len <= 0xffff {
+        out.push(0x82);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(0x84);
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+    }
+}
+
+fn der_write_tlv(out: &mut Vec<u8>, tag: u8, content: &[u8]) {
+    out.push(tag);
+    der_write_len(out, content.len());
+    out.extend_from_slice(content);
+}
+
+fn der_write_uint(out: &mut Vec<u8>, v: &BigUint) {
+    let bytes = v.to_bytes_be();
+    if bytes.is_empty() {
+        der_write_tlv(out, 0x02, &[0]);
+    } else if bytes[0] & 0x80 != 0 {
+        let mut padded = Vec::with_capacity(bytes.len() + 1);
+        padded.push(0x00);
+        padded.extend_from_slice(&bytes);
+        der_write_tlv(out, 0x02, &padded);
+    } else {
+        der_write_tlv(out, 0x02, &bytes);
+    }
+}
+
+fn der_read_tlv(der: &[u8], pos: usize) -> Result<(u8, (usize, usize), usize)> {
+    if pos + 2 > der.len() {
+        return Err(IMessageError::Crypto("DER truncated header".into()));
+    }
+    let tag = der[pos];
+    let first = der[pos + 1];
+    let (len, hdr) = if first < 0x80 {
+        (usize::from(first), 2)
+    } else if first == 0x81 {
+        if pos + 3 > der.len() {
+            return Err(IMessageError::Crypto("DER truncated 1-byte len".into()));
+        }
+        (usize::from(der[pos + 2]), 3)
+    } else if first == 0x82 {
+        if pos + 4 > der.len() {
+            return Err(IMessageError::Crypto("DER truncated 2-byte len".into()));
+        }
+        (usize::from(u16::from_be_bytes([der[pos + 2], der[pos + 3]])), 4)
+    } else {
+        return Err(IMessageError::Crypto("DER unsupported length".into()));
+    };
+    let start = pos + hdr;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| IMessageError::Crypto("DER length overflow".into()))?;
+    if end > der.len() {
+        return Err(IMessageError::Crypto("DER content exceeds buffer".into()));
+    }
+    Ok((tag, (start, end), end))
+}
+
+fn der_read_uint(der: &[u8], pos: usize) -> Result<(BigUint, usize)> {
+    let (tag, (s, e), next) = der_read_tlv(der, pos)?;
+    if tag != 0x02 || s >= e || (der[s] & 0x80) != 0 {
+        return Err(IMessageError::Crypto("DER expected non-negative INTEGER".into()));
+    }
+    Ok((BigUint::from_bytes_be(&der[s..e]), next))
+}
+
+/// Pure-Rust RSA-1280 keypair for Apple Legacy Pair (`public-message-identity-key`).
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+struct PairRsaKey {
+    #[zeroize(skip)]
+    n: BigUint,
+    #[zeroize(skip)]
+    e: BigUint,
+    #[zeroize(skip)]
+    d: BigUint,
+    #[zeroize(skip)]
+    p: BigUint,
+    #[zeroize(skip)]
+    q: BigUint,
+    #[zeroize(skip)]
+    dp: BigUint,
+    #[zeroize(skip)]
+    dq: BigUint,
+    #[zeroize(skip)]
+    qinv: BigUint,
+    pkcs1_der: Vec<u8>,
+}
+
+const SMALL_PRIMES: &[u32] = &[
+    3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+    101, 103, 107, 109, 113, 127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193,
+    197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293, 307,
+    311, 313, 317, 331, 337, 347, 349, 353, 359, 367, 373, 379, 383, 389, 397, 401, 409, 419, 421,
+    431, 433, 439, 443, 449, 457, 461, 463, 467, 479, 487, 491, 499, 503, 509, 521, 523, 541,
+];
+
+fn is_probable_prime(n: &BigUint) -> bool {
+    let one = BigUint::one();
+    let two = BigUint::from(2u32);
+    if *n < two {
+        return false;
+    }
+    for &sp in SMALL_PRIMES {
+        let sp_b = BigUint::from(sp);
+        if *n == sp_b {
+            return true;
+        }
+        if (n % &sp_b).is_zero() {
+            return false;
+        }
+    }
+    let n_minus_1 = n - &one;
+    let s = n_minus_1.trailing_zeros().unwrap_or(0);
+    let d = &n_minus_1 >> (s as usize);
+
+    // 16 rounds of Miller-Rabin with fixed + random bases.
+    let bases = [2u32, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53];
+    for &a_u32 in &bases {
+        let a = BigUint::from(a_u32);
+        if a >= *n {
+            continue;
+        }
+        let mut x = a.modpow(&d, n);
+        if x == one || x == n_minus_1 {
+            continue;
+        }
+        let mut composite = true;
+        for _ in 1..s {
+            x = (&x * &x) % n;
+            if x == n_minus_1 {
+                composite = false;
+                break;
+            }
+        }
+        if composite {
+            return false;
+        }
+    }
+    true
+}
+
+fn gen_prime(bits: usize) -> BigUint {
+    let byte_len = bits / 8;
+    let mut buf = vec![0u8; byte_len];
+    loop {
+        rand::rngs::OsRng.fill_bytes(&mut buf);
+        // Set top two bits so p*q always has exact target bit length (MSB = 1).
+        buf[0] |= 0xc0;
+        buf[byte_len - 1] |= 0x01;
+        let cand = BigUint::from_bytes_be(&buf);
+        if is_probable_prime(&cand) {
+            return cand;
+        }
+    }
+}
+
+fn modinv_big(a: &BigUint, m: &BigUint) -> Option<BigUint> {
+    use num_bigint::BigInt;
+    let mut t = BigInt::from(0);
+    let mut new_t = BigInt::from(1);
+    let mut r = BigInt::from(m.clone());
+    let mut new_r = BigInt::from(a.clone());
+
+    while !new_r.is_zero() {
+        let q = &r / &new_r;
+        let next_t = &t - &q * &new_t;
+        t = new_t;
+        new_t = next_t;
+        let next_r = &r - &q * &new_r;
+        r = new_r;
+        new_r = next_r;
+    }
+    if r != BigInt::from(1) {
+        return None;
+    }
+    if t < BigInt::from(0) {
+        t += BigInt::from(m.clone());
+    }
+    t.to_biguint()
+}
+
+impl PairRsaKey {
+    fn generate_1280() -> Result<Self> {
+        let e = BigUint::from(65_537u32);
+        let one = BigUint::one();
+        loop {
+            let p = gen_prime(640);
+            let q = gen_prime(640);
+            if p == q {
+                continue;
+            }
+            let n = &p * &q;
+            if n.bits() != 1280 {
+                continue;
+            }
+            let pm1 = &p - &one;
+            let qm1 = &q - &one;
+            let phi = &pm1 * &qm1;
+            let Some(d) = modinv_big(&e, &phi) else {
+                continue;
+            };
+            let dp = &d % &pm1;
+            let dq = &d % &qm1;
+            let Some(qinv) = modinv_big(&q, &p) else {
+                continue;
+            };
+            let pkcs1_der = encode_rsa_pkcs1_private(&n, &e, &d, &p, &q, &dp, &dq, &qinv);
+            return Ok(Self {
+                n,
+                e,
+                d,
+                p,
+                q,
+                dp,
+                dq,
+                qinv,
+                pkcs1_der,
+            });
+        }
+    }
+
+    fn from_pkcs1_der(der: &[u8]) -> Result<Self> {
+        let (tag, (start, end), next) = der_read_tlv(der, 0)?;
+        if tag != 0x30 || next != der.len() {
+            return Err(IMessageError::Crypto("RSA PKCS#1 private key not SEQUENCE".into()));
+        }
+        let (_ver, p1) = der_read_uint(der, start)?;
+        let (n, p2) = der_read_uint(der, p1)?;
+        let (e, p3) = der_read_uint(der, p2)?;
+        let (d, p4) = der_read_uint(der, p3)?;
+        let (p, p5) = der_read_uint(der, p4)?;
+        let (q, p6) = der_read_uint(der, p5)?;
+        let (dp, p7) = der_read_uint(der, p6)?;
+        let (dq, p8) = der_read_uint(der, p7)?;
+        let (qinv, p9) = der_read_uint(der, p8)?;
+        if p9 != end {
+            return Err(IMessageError::Crypto("RSA PKCS#1 trailing bytes".into()));
+        }
+        Ok(Self {
+            n,
+            e,
+            d,
+            p,
+            q,
+            dp,
+            dq,
+            qinv,
+            pkcs1_der: der.to_vec(),
+        })
+    }
+
+    fn public_pkcs1_der(&self) -> Vec<u8> {
+        let mut inner = Vec::new();
+        der_write_uint(&mut inner, &self.n);
+        der_write_uint(&mut inner, &self.e);
+        let mut out = Vec::with_capacity(inner.len() + 4);
+        der_write_tlv(&mut out, 0x30, &inner);
+        out
+    }
+
+    fn decrypt_raw(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let k = (self.n.bits() as usize).div_ceil(8);
+        if ciphertext.len() != k {
+            return Err(IMessageError::Crypto(format!(
+                "RSA ciphertext len {} != modulus len {k}",
+                ciphertext.len()
+            )));
+        }
+        let c = BigUint::from_bytes_be(ciphertext);
+        if c >= self.n {
+            return Err(IMessageError::Crypto("RSA ciphertext >= modulus".into()));
+        }
+        // CRT exponentiation.
+        let m1 = (&c % &self.p).modpow(&self.dp, &self.p);
+        let m2 = (&c % &self.q).modpow(&self.dq, &self.q);
+        let m2_mod_p = &m2 % &self.p;
+        let diff = if m1 >= m2_mod_p {
+            &m1 - &m2_mod_p
+        } else {
+            &self.p + &m1 - &m2_mod_p
+        };
+        let h = (&self.qinv * diff) % &self.p;
+        let m = &m2 + &h * &self.q;
+        let raw = m.to_bytes_be();
+        let mut out = vec![0u8; k];
+        let take = raw.len().min(k);
+        out[k - take..].copy_from_slice(&raw[raw.len() - take..]);
+        Ok(out)
+    }
+}
+
+fn encode_rsa_pkcs1_private(
+    n: &BigUint,
+    e: &BigUint,
+    d: &BigUint,
+    p: &BigUint,
+    q: &BigUint,
+    dp: &BigUint,
+    dq: &BigUint,
+    qinv: &BigUint,
+) -> Vec<u8> {
+    let mut inner = Vec::new();
+    der_write_uint(&mut inner, &BigUint::zero());
+    der_write_uint(&mut inner, n);
+    der_write_uint(&mut inner, e);
+    der_write_uint(&mut inner, d);
+    der_write_uint(&mut inner, p);
+    der_write_uint(&mut inner, q);
+    der_write_uint(&mut inner, dp);
+    der_write_uint(&mut inner, dq);
+    der_write_uint(&mut inner, qinv);
+    let mut out = Vec::with_capacity(inner.len() + 4);
+    der_write_tlv(&mut out, 0x30, &inner);
+    out
+}
+
+fn parse_rsa_public_pkcs1(der: &[u8]) -> Result<(BigUint, BigUint)> {
+    let (tag, (start, end), next) = der_read_tlv(der, 0)?;
+    if tag != 0x30 || next != der.len() {
+        return Err(IMessageError::Crypto("RSAPublicKey DER not SEQUENCE".into()));
+    }
+    let (n, p2) = der_read_uint(der, start)?;
+    let (e, p3) = der_read_uint(der, p2)?;
+    if p3 != end || e < BigUint::from(3u32) {
+        return Err(IMessageError::Crypto("invalid RSAPublicKey DER".into()));
+    }
+    Ok((n, e))
+}
+
+/// Encode a P-256 private scalar + public point into RFC 5958 PKCS#8 DER.
+fn encode_p256_pkcs8(scalar: &[u8; 32], pub_uncompressed: &[u8]) -> Vec<u8> {
+    // ECPrivateKey ::= SEQUENCE { version(1), privateKey OCTET STRING(32), [1] BIT STRING }
+    let mut ec_inner = Vec::new();
+    der_write_tlv(&mut ec_inner, 0x02, &[0x01]);
+    der_write_tlv(&mut ec_inner, 0x04, scalar);
+    let mut pub_bits = Vec::with_capacity(1 + pub_uncompressed.len());
+    pub_bits.push(0x00);
+    pub_bits.extend_from_slice(pub_uncompressed);
+    let mut bit_tlv = Vec::new();
+    der_write_tlv(&mut bit_tlv, 0x03, &pub_bits);
+    der_write_tlv(&mut ec_inner, 0xa1, &bit_tlv);
+    let mut ec_seq = Vec::new();
+    der_write_tlv(&mut ec_seq, 0x30, &ec_inner);
+
+    // AlgorithmIdentifier: id-ecPublicKey (1.2.840.10045.2.1), prime256v1 (1.2.840.10045.3.1.7)
+    let alg_id: &[u8] = &[
+        0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86,
+        0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+    ];
+
+    let mut pkcs8_inner = Vec::new();
+    der_write_tlv(&mut pkcs8_inner, 0x02, &[0x00]);
+    pkcs8_inner.extend_from_slice(alg_id);
+    der_write_tlv(&mut pkcs8_inner, 0x04, &ec_seq);
+    let mut out = Vec::new();
+    der_write_tlv(&mut out, 0x30, &pkcs8_inner);
+    out
+}
+
+/// Extract the 32-byte P-256 private scalar from an RFC 5958 PKCS#8 or SEC-1 ECPrivateKey DER.
+fn parse_p256_private_der(der: &[u8]) -> Result<[u8; 32]> {
+    let (tag, (start, _), _) = der_read_tlv(der, 0)?;
+    if tag != 0x30 {
+        return Err(IMessageError::Crypto("EC key DER not a SEQUENCE".into()));
+    }
+    let (v_tag, (vs, ve), next) = der_read_tlv(der, start)?;
+    if v_tag != 0x02 || ve != vs + 1 {
+        return Err(IMessageError::Crypto("EC key DER missing version".into()));
+    }
+    let ver = der[vs];
+    let ec_slice = if ver == 0 {
+        // PKCS#8: version(0), algId SEQUENCE, privateKey OCTET STRING (wrapping ECPrivateKey)
+        let (_, _, after_alg) = der_read_tlv(der, next)?;
+        let (oct_tag, (os, oe), _) = der_read_tlv(der, after_alg)?;
+        if oct_tag != 0x04 {
+            return Err(IMessageError::Crypto("PKCS#8 missing privateKey OCTET STRING".into()));
+        }
+        &der[os..oe]
+    } else if ver == 1 {
+        der
+    } else {
+        return Err(IMessageError::Crypto("unsupported EC private key version".into()));
+    };
+    let (t0, (s0, _), _) = der_read_tlv(ec_slice, 0)?;
+    if t0 != 0x30 {
+        return Err(IMessageError::Crypto("ECPrivateKey not a SEQUENCE".into()));
+    }
+    let (_, _, after_v) = der_read_tlv(ec_slice, s0)?;
+    let (k_tag, (ks, ke), _) = der_read_tlv(ec_slice, after_v)?;
+    if k_tag != 0x04 || ke - ks > 32 || ks == ke {
+        return Err(IMessageError::Crypto("ECPrivateKey scalar invalid".into()));
+    }
+    let mut scalar = [0u8; 32];
+    scalar[32 - (ke - ks)..].copy_from_slice(&ec_slice[ks..ke]);
+    Ok(scalar)
+}
+
+// ---------------------------------------------------------------------------
+// Legacy Pair Public & Private Identity (`public-message-identity-key`, 249 B)
+// ---------------------------------------------------------------------------
+
+/// Decoded `public-message-identity-key` (249-byte ASN.1 DER sequence containing
+/// an uncompressed P-256 signing key and a PKCS#1 RSA-1280 encryption key).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdsPublicIdentity {
+    /// 65-byte uncompressed SEC-1 P-256 public signing key (`0x04 || X || Y`).
+    pub ec_public: Vec<u8>,
+    /// PKCS#1 `RSAPublicKey` DER (172 bytes for RSA-1280).
+    pub rsa_public_der: Vec<u8>,
+}
+
+impl IdsPublicIdentity {
+    fn content_1(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + self.ec_public.len());
+        out.extend_from_slice(&(self.ec_public.len() as u16).to_be_bytes());
+        out.extend_from_slice(&self.ec_public);
+        out
+    }
+
+    fn content_2(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + self.rsa_public_der.len());
+        out.extend_from_slice(&(self.rsa_public_der.len() as u16).to_be_bytes());
+        out.extend_from_slice(&self.rsa_public_der);
+        out
+    }
+
+    /// Encode into Apple's 249-byte `public-message-identity-key` ASN.1 DER blob
+    /// (`SEQUENCE { [1] ec_content, [2] rsa_content }`).
+    pub fn encode(&self) -> Vec<u8> {
+        let c1 = self.content_1();
+        let c2 = self.content_2();
+        let mut inner = Vec::with_capacity(c1.len() + c2.len() + 8);
+        der_write_tlv(&mut inner, 0x81, &c1);
+        der_write_tlv(&mut inner, 0x82, &c2);
+        let mut out = Vec::with_capacity(inner.len() + 4);
+        der_write_tlv(&mut out, 0x30, &inner);
+        out
+    }
+
+    /// Decode a `public-message-identity-key` ASN.1 DER blob and validate both keys.
+    pub fn decode(der: &[u8]) -> Result<Self> {
+        let (tag, (start, end), next) = der_read_tlv(der, 0)?;
+        if tag != 0x30 || next != der.len() {
+            return Err(IMessageError::Crypto(
+                "public-message-identity-key not an ASN.1 SEQUENCE".into(),
+            ));
+        }
+        let (t1, (s1, e1), p2) = der_read_tlv(der, start)?;
+        let (t2, (s2, e2), p3) = der_read_tlv(der, p2)?;
+        if p3 != end || (t1 != 0x04 && t1 != 0x81) || (t2 != 0x04 && t2 != 0x82) {
+            return Err(IMessageError::Crypto(
+                "public-message-identity-key malformed items".into(),
+            ));
+        }
+        let b1 = &der[s1..e1];
+        let b2 = &der[s2..e2];
+        if b1.len() < 2 || b2.len() < 2 {
+            return Err(IMessageError::Crypto(
+                "public-message-identity-key truncated length prefix".into(),
+            ));
+        }
+        let ec_len = usize::from(u16::from_be_bytes([b1[0], b1[1]]));
+        let rsa_len = usize::from(u16::from_be_bytes([b2[0], b2[1]]));
+        if b1.len() != 2 + ec_len || b2.len() != 2 + rsa_len {
+            return Err(IMessageError::Crypto(
+                "public-message-identity-key inner length mismatch".into(),
+            ));
+        }
+        let ec_public = b1[2..].to_vec();
+        let rsa_public_der = b2[2..].to_vec();
+        p256::parse_uncompressed_point(&ec_public)?;
+        parse_rsa_public_pkcs1(&rsa_public_der)?;
+        Ok(Self {
+            ec_public,
+            rsa_public_der,
+        })
+    }
+
+    /// Compute Apple's Legacy Pair identity hash: `SHA-256(content_1 || content_2)`.
+    pub fn identity_hash(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(self.content_1());
+        h.update(self.content_2());
+        h.finalize().into()
+    }
+}
+
+/// Device Legacy Pair private identity (P-256 signing + RSA-1280 encryption).
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct IdsMessageIdentity {
+    ec_scalar: [u8; 32],
+    #[zeroize(skip)]
+    ec_public: Vec<u8>,
+    ec_pkcs8: Vec<u8>,
+    rsa: PairRsaKey,
+}
+
+impl IdsMessageIdentity {
+    /// Generate a fresh Legacy Pair identity (P-256 + RSA-1280).
+    pub fn generate() -> Result<Self> {
+        let ec_scalar = p256::random_scalar();
+        let pt = p256::scalar_mul_base(&BigUint::from_bytes_be(&ec_scalar))
+            .ok_or_else(|| IMessageError::Crypto("P-256 keygen failed".into()))?;
+        let ec_public = p256::encode_uncompressed_point(&pt);
+        let ec_pkcs8 = encode_p256_pkcs8(&ec_scalar, &ec_public);
+        let rsa = PairRsaKey::generate_1280()?;
+        Ok(Self {
+            ec_scalar,
+            ec_public,
+            ec_pkcs8,
+            rsa,
+        })
+    }
+
+    /// Reconstruct from persisted EC PKCS#8 DER (`msg_ec.der`) and RSA PKCS#1 DER (`msg_rsa.der`).
+    pub fn from_der(ec_pkcs8: &[u8], rsa_pkcs1: &[u8]) -> Result<Self> {
+        let ec_scalar = parse_p256_private_der(ec_pkcs8)?;
+        let pt = p256::scalar_mul_base(&BigUint::from_bytes_be(&ec_scalar))
+            .ok_or_else(|| IMessageError::Crypto("invalid EC private scalar".into()))?;
+        let ec_public = p256::encode_uncompressed_point(&pt);
+        let rsa = PairRsaKey::from_pkcs1_der(rsa_pkcs1)?;
+        Ok(Self {
+            ec_scalar,
+            ec_public,
+            ec_pkcs8: ec_pkcs8.to_vec(),
+            rsa,
+        })
+    }
+
+    /// PKCS#8 DER bytes of the P-256 signing private key.
+    pub fn signing_pkcs8(&self) -> &[u8] {
+        &self.ec_pkcs8
+    }
+
+    /// PKCS#1 DER bytes of the RSA-1280 encryption private key.
+    pub fn encryption_pkcs1(&self) -> Vec<u8> {
+        self.rsa.pkcs1_der.clone()
+    }
+
+    /// Extract the public identity bundle.
+    pub fn public_identity(&self) -> IdsPublicIdentity {
+        IdsPublicIdentity {
+            ec_public: self.ec_public.clone(),
+            rsa_public_der: self.rsa.public_pkcs1_der(),
+        }
+    }
+
+    /// Encode the 249-byte `public-message-identity-key` ASN.1 DER blob.
+    pub fn encode_public(&self) -> Vec<u8> {
+        self.public_identity().encode()
+    }
+}
+
+fn aes128_ctr_xor(key: &[u8; 16], iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
+    let cipher = aes::Aes128::new(GenericArray::from_slice(key));
+    let mut out = Vec::with_capacity(data.len());
+    let mut counter = u128::from_be_bytes(*iv);
+    for chunk in data.chunks(16) {
+        let mut block = GenericArray::clone_from_slice(&counter.to_be_bytes());
+        cipher.encrypt_block(&mut block);
+        for (i, b) in chunk.iter().enumerate() {
+            out.push(b ^ block[i]);
+        }
+        counter = counter.wrapping_add(1);
+    }
+    out
+}
+
+/// Seal `plaintext` using Apple's Legacy Pair protocol (`E = "pair"`).
+pub fn pair_encrypt(
+    sender: &IdsMessageIdentity,
+    recipient: &IdsPublicIdentity,
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    let hash_a = sender.public_identity().identity_hash();
+    let hash_b = recipient.identity_hash();
+
+    let mut seed = [0u8; 11];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&seed).expect("hmac");
+    mac.update(plaintext);
+    mac.update(&[0x02]);
+    mac.update(&hash_a);
+    mac.update(&hash_b);
+    let hm = mac.finalize().into_bytes();
+
+    let mut aes_key = [0u8; 16];
+    aes_key[..11].copy_from_slice(&seed);
+    aes_key[11..16].copy_from_slice(&hm[..5]);
+    seed.zeroize();
+
+    let mut iv = [0u8; 16];
+    iv[15] = 0x01;
+    let c = aes128_ctr_xor(&aes_key, &iv, plaintext);
+
+    let split = c.len().min(100);
+    let mut rsa_plain = Vec::with_capacity(16 + split);
+    rsa_plain.extend_from_slice(&aes_key);
+    rsa_plain.extend_from_slice(&c[..split]);
+    aes_key.zeroize();
+
+    let (n, e) = parse_rsa_public_pkcs1(&recipient.rsa_public_der)?;
+    let mod_len = (n.bits() as usize).div_ceil(8);
+    let mut oaep_seed = [0u8; 20];
+    rand::rngs::OsRng.fill_bytes(&mut oaep_seed);
+    let em = oaep_sha1_encode(&rsa_plain, &oaep_seed, mod_len)?;
+    rsa_plain.zeroize();
+    oaep_seed.zeroize();
+
+    let ct_num = BigUint::from_bytes_be(&em).modpow(&e, &n);
+    let ct_raw = ct_num.to_bytes_be();
+    let mut rsa_body = vec![0u8; mod_len];
+    let take = ct_raw.len().min(mod_len);
+    rsa_body[mod_len - take..].copy_from_slice(&ct_raw[ct_raw.len() - take..]);
+
+    let mut body = Vec::with_capacity(rsa_body.len() + (c.len() - split));
+    body.extend_from_slice(&rsa_body);
+    body.extend_from_slice(&c[split..]);
+
+    let body_len = u16::try_from(body.len())
+        .map_err(|_| IMessageError::Crypto("Legacy Pair body exceeds u16 length".into()))?;
+    let digest = Sha1::digest(&body);
+    let sig = p256::ecdsa_sign_der(&sender.ec_scalar, &digest)?;
+    let sig_len = u8::try_from(sig.len())
+        .map_err(|_| IMessageError::Crypto("Legacy Pair signature exceeds u8 length".into()))?;
+
+    let mut payload = Vec::with_capacity(4 + body.len() + sig.len());
+    payload.push(0x02);
+    payload.extend_from_slice(&body_len.to_be_bytes());
+    payload.extend_from_slice(&body);
+    payload.push(sig_len);
+    payload.extend_from_slice(&sig);
+    Ok(payload)
+}
+
+/// Verify and decrypt an Apple Legacy Pair payload (`E = "pair"`).
+pub fn pair_decrypt(
+    recipient: &IdsMessageIdentity,
+    sender: &IdsPublicIdentity,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    if payload.len() < 4 || payload[0] != 0x02 {
+        return Err(IMessageError::Crypto(
+            "Legacy Pair payload missing version 0x02 header".into(),
+        ));
+    }
+    let body_len = usize::from(u16::from_be_bytes([payload[1], payload[2]]));
+    if payload.len() < 3 + body_len + 1 {
+        return Err(IMessageError::Crypto("Legacy Pair payload truncated".into()));
+    }
+    let body = &payload[3..3 + body_len];
+    let sig_len = usize::from(payload[3 + body_len]);
+    let sig = payload
+        .get(4 + body_len..4 + body_len + sig_len)
+        .ok_or_else(|| IMessageError::Crypto("Legacy Pair signature truncated".into()))?;
+
+    // Verify ECDSA-P256-SHA1 signature before touching RSA decryption.
+    let sender_pt = p256::parse_uncompressed_point(&sender.ec_public)?;
+    let body_digest = Sha1::digest(body);
+    if !p256::ecdsa_verify_der(&sender_pt, &body_digest, sig) {
+        return Err(IMessageError::Crypto(
+            "Legacy Pair ECDSA signature verification failed".into(),
+        ));
+    }
+
+    let mod_len = (recipient.rsa.n.bits() as usize).div_ceil(8);
+    if body.len() < mod_len {
+        return Err(IMessageError::Crypto(
+            "Legacy Pair body shorter than RSA modulus".into(),
+        ));
+    }
+    let em = recipient.rsa.decrypt_raw(&body[..mod_len])?;
+    let mut rsa_plain = oaep_sha1_decode(&em)?;
+    if rsa_plain.len() < 16 {
+        rsa_plain.zeroize();
+        return Err(IMessageError::Crypto(
+            "Legacy Pair decrypted RSA block shorter than AES key".into(),
+        ));
+    }
+    let mut aes_key = [0u8; 16];
+    aes_key.copy_from_slice(&rsa_plain[..16]);
+    let mut c = Vec::with_capacity((rsa_plain.len() - 16) + (body.len() - mod_len));
+    c.extend_from_slice(&rsa_plain[16..]);
+    c.extend_from_slice(&body[mod_len..]);
+    rsa_plain.zeroize();
+
+    let mut iv = [0u8; 16];
+    iv[15] = 0x01;
+    let plaintext = aes128_ctr_xor(&aes_key, &iv, &c);
+
+    // Recompute HMAC-SHA256 integrity check over plaintext || 0x02 || hash_A || hash_B.
+    let hash_a = sender.identity_hash();
+    let hash_b = recipient.public_identity().identity_hash();
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&aes_key[..11]).expect("hmac");
+    mac.update(&plaintext);
+    mac.update(&[0x02]);
+    mac.update(&hash_a);
+    mac.update(&hash_b);
+    let hm = mac.finalize().into_bytes();
+    let tag_ok = ct_eq(&hm[..5], &aes_key[11..16]);
+    aes_key.zeroize();
+    if !tag_ok {
+        return Err(IMessageError::Crypto(
+            "Legacy Pair HMAC integrity check failed".into(),
+        ));
+    }
+    Ok(plaintext)
+}
+
+// ---------------------------------------------------------------------------
+// Peer Capabilities, Device Targets, Messages, and Events
+// ---------------------------------------------------------------------------
+
+/// Signing credentials for IDS `c = 96` (`id-query`) requests.
+pub enum IdSigningKey<'a> {
+    Rsa {
+        key: &'a RsaPrivateKey,
+        cert_der: &'a [u8],
+    },
+}
+
+/// Capabilities advertised by a peer device in `id-query` `client-data`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerCapabilities {
+    pub ngm_version: Option<u64>,
+    pub ec_version: Option<u64>,
+    pub kt_version: Option<u64>,
+    pub supports_ack_v1: bool,
+    pub supports_emoji_tapbacks: bool,
+    pub supports_typing: bool,
+    pub supports_certified_delivery: bool,
+    pub supports_media_v2: bool,
+    pub supports_balloons: bool,
+    pub supports_send_later: bool,
+}
+
+/// Classical NGM-EC public key material for a peer device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NgmDevicePublic {
+    pub device_public: [u8; 32],
+    pub prekey_public: [u8; 32],
+    pub prekey_timestamp_bits: u64,
+    pub prekey_signature: [u8; 64],
+    pub tetra_version: Option<u32>,
+}
+
+/// One resolved peer device from `c = 96` `id-query`.
+#[derive(Clone, Debug)]
+pub struct DeviceTarget {
+    pub participant: String,
+    pub push_token: Vec<u8>,
+    pub session_token: Vec<u8>,
+    pub identity: IdsPublicIdentity,
+    pub ngm: Option<NgmDevicePublic>,
+    pub tetra: Option<TetraPrekeyBundle>,
+    pub capabilities: PeerCapabilities,
+    pub linked_uris: Vec<String>,
+}
+
+/// Minimum acceptable E2E protocol floor enforced by [`Messenger`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MinEncryption {
+    #[default]
+    Pair,
+    NgmEc,
+    Tetra,
+}
+
+/// Decoded or outbound iMessage (`c = 100`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IMMessage {
+    pub id: String,
+    pub text: String,
+    pub xml: Option<String>,
+    pub participants: Vec<String>,
+    pub sender: String,
+    pub group_id: String,
+    pub group_name: Option<String>,
+    pub group_version: u64,
+    pub subject: Option<String>,
+    pub reply_to_guid: Option<String>,
+    pub reply_to_part: Option<u64>,
+    pub effect: Option<String>,
+    pub is_audio_message: bool,
+    pub attachments: Vec<AttachmentXml>,
+    pub rich_text: Vec<RichTextRun>,
+    pub ati_blob: Option<Vec<u8>>,
+    pub schedule_type: Option<u64>,
+    pub scheduled_date_bits: Option<u64>,
+}
+
+impl IMMessage {
+    /// Construct a plain-text iMessage with a fresh uppercase UUIDv4 GUID.
+    pub fn new_text(text: &str, participants: Vec<String>, sender: String) -> Self {
+        let (_, id) = random_uuid();
+        let (_, group_id) = random_uuid();
+        Self {
+            id,
+            text: text.to_owned(),
+            participants,
+            sender,
+            group_id,
+            ..Default::default()
+        }
+    }
+
+    /// Construct a rich-text / iOS 18 text-effect iMessage carrying an `ati` blob.
+    pub fn new_rich_text(runs: Vec<RichTextRun>, participants: Vec<String>, sender: String) -> Self {
+        let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+        let ati_blob = crate::message_ops::build_ati_blob(&runs).ok();
+        let mut msg = Self::new_text(&text, participants, sender);
+        msg.rich_text = runs;
+        msg.ati_blob = ati_blob;
+        msg
+    }
+
+    /// Construct an attachment iMessage with `<FILE .../>` XML markup.
+    pub fn new_attachments(
+        attachments: Vec<AttachmentXml>,
+        caption: Option<&str>,
+        participants: Vec<String>,
+        sender: String,
+    ) -> Self {
+        let xml = render_attachment_xml(&attachments, caption);
+        let mut msg = Self::new_text(caption.unwrap_or(""), participants, sender);
+        msg.xml = Some(xml);
+        msg.attachments = attachments;
+        msg
+    }
+
+    /// Serialize into the inner `c = 100` payload bytes.
+    ///
+    /// Gzips with zlib level 9 (`mtime = 0`) unless `x` XML markup is present,
+    /// matching Apple's requirement that XML messages travel uncompressed.
+    pub fn to_inner_payload(&self) -> Result<Vec<u8>> {
+        let mut entries = vec![
+            ("gv".into(), BValue::str("8")),
+            (
+                "p".into(),
+                BValue::Array(self.participants.iter().map(|p| BValue::str(p)).collect()),
+            ),
+            ("pv".into(), BValue::UInt(self.group_version)),
+            ("r".into(), BValue::str(&self.id)),
+            ("t".into(), BValue::str(&self.text)),
+            ("v".into(), BValue::str("1")),
+        ];
+        if !self.group_id.is_empty() {
+            entries.push(("gid".into(), BValue::str(&self.group_id)));
+        }
+        if let Some(name) = &self.group_name {
+            entries.push(("n".into(), BValue::str(name)));
+        }
+        if let Some(subj) = &self.subject {
+            entries.push(("s".into(), BValue::str(subj)));
+        }
+        if let Some(reply_guid) = &self.reply_to_guid {
+            let tg = format!("p:{}/{}", self.reply_to_part.unwrap_or(0), reply_guid);
+            entries.push(("tg".into(), BValue::str(&tg)));
+        }
+        if let Some(effect) = &self.effect {
+            entries.push(("iid".into(), BValue::str(effect)));
+        }
+        if self.is_audio_message {
+            entries.push(("am".into(), BValue::Bool(true)));
+        }
+        if let Some(ati) = &self.ati_blob {
+            entries.push(("ati".into(), BValue::data(ati)));
+        }
+        if let Some(st) = self.schedule_type {
+            entries.push(("st".into(), BValue::UInt(st)));
+        }
+        if let Some(sd) = self.scheduled_date_bits {
+            entries.push(("sd".into(), BValue::Date(f64::from_bits(sd))));
+        }
+        let xml_str = self.xml.clone().or_else(|| {
+            if self.attachments.is_empty() {
+                None
+            } else {
+                Some(render_attachment_xml(
+                    &self.attachments,
+                    (!self.text.is_empty()).then_some(self.text.as_str()),
+                ))
+            }
+        });
+        let has_xml = if let Some(x) = &xml_str {
+            entries.push(("x".into(), BValue::str(x)));
+            true
+        } else {
+            false
+        };
+
+        let raw = write_bplist(&BValue::Dict(entries));
+        if has_xml {
+            Ok(raw)
+        } else {
+            gzip_compress(&raw)
+        }
+    }
+
+    /// Decode an inner `c = 100` payload (raw or gzipped bplist) into [`IMMessage`].
+    pub fn from_inner_dict(d: &plist::Dictionary, fallback_id: &str, sender: &str) -> Result<Self> {
+        let get_s = |k: &str| d.get(k).and_then(plist::Value::as_string).map(str::to_owned);
+        let xml = get_s("x");
+        let attachments = xml
+            .as_deref()
+            .map(parse_attachments_xml)
+            .unwrap_or_default();
+        let ati_blob = d
+            .get("ati")
+            .and_then(plist::Value::as_data)
+            .map(<[u8]>::to_vec);
+        let rich_text = ati_blob
+            .as_deref()
+            .and_then(|b| parse_ati_blob(b).ok())
+            .unwrap_or_default();
+        let (reply_to_part, reply_to_guid) = match get_s("tg") {
+            Some(tg) => {
+                let (part, guid) = parse_part_guid(&tg);
+                (part, Some(guid))
+            }
+            None => (None, None),
+        };
+        let participants = d
+            .get("p")
+            .and_then(plist::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(plist::Value::as_string)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Self {
+            id: get_s("r").unwrap_or_else(|| fallback_id.to_owned()),
+            text: get_s("t").unwrap_or_default(),
+            xml,
+            participants,
+            sender: sender.to_owned(),
+            group_id: get_s("gid").unwrap_or_default(),
+            group_name: get_s("n"),
+            group_version: d
+                .get("pv")
+                .and_then(plist::Value::as_unsigned_integer)
+                .unwrap_or(0),
+            subject: get_s("s"),
+            reply_to_guid,
+            reply_to_part,
+            effect: get_s("iid"),
+            is_audio_message: d
+                .get("am")
+                .and_then(plist::Value::as_boolean)
+                .unwrap_or(false),
+            attachments,
+            rich_text,
+            ati_blob,
+            schedule_type: d.get("st").and_then(plist::Value::as_unsigned_integer),
+            scheduled_date_bits: None,
+        })
+    }
+}
+
+/// Envelope metadata attached to non-message received events.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventMeta {
+    pub sender: Option<String>,
+    pub uuid: Option<String>,
+    pub timestamp_ns: Option<u64>,
+    pub verified: Option<bool>,
+}
+
+/// Incoming APNs courier event decoded by [`Messenger::poll_messages_with_signer`].
+#[derive(Clone, Debug)]
+pub enum ReceivedEvent {
+    Message {
+        msg: IMMessage,
+        sender: String,
+        verified: Option<bool>,
+        wants_delivered: bool,
+    },
+    Reaction {
+        payload: ReactionPayload,
+        meta: EventMeta,
+    },
+    Edit {
+        payload: EditPayload,
+        meta: EventMeta,
+    },
+    Unsend {
+        payload: UnsendPayload,
+        meta: EventMeta,
+    },
+    Typing {
+        payload: TypingPayload,
+        meta: EventMeta,
+    },
+    Rename {
+        payload: RenamePayload,
+        meta: EventMeta,
+    },
+    Participants {
+        payload: ParticipantChange,
+        meta: EventMeta,
+    },
+    GroupPhoto {
+        payload: GroupPhotoPayload,
+        meta: EventMeta,
+    },
+    Balloon {
+        payload: BalloonPayload,
+        meta: EventMeta,
+    },
+    Delivered {
+        uuid: Option<String>,
+        sender: Option<String>,
+        timestamp_ns: Option<u64>,
+    },
+    Read {
+        uuid: Option<String>,
+        sender: Option<String>,
+        timestamp_ns: Option<u64>,
+    },
+    Played {
+        uuid: Option<String>,
+        sender: Option<String>,
+        timestamp_ns: Option<u64>,
+    },
+    Saved {
+        uuid: Option<String>,
+        sender: Option<String>,
+        timestamp_ns: Option<u64>,
+    },
+    SendConfirm {
+        uuid: Option<String>,
+        status: i64,
+    },
+    Error {
+        for_uuid: Option<String>,
+        status: Option<i64>,
+        error: Option<String>,
+    },
+    KeyMismatch {
+        sender: Option<String>,
+        token: Option<Vec<u8>>,
+    },
+    RegistrationRefreshRequired {
+        command: u64,
+    },
+    Unknown {
+        command: i64,
+        raw: plist::Dictionary,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Messenger: Madrid transport, E2E encryption, and session management
+// ---------------------------------------------------------------------------
+
+/// High-level iMessage courier messenger managing `id-query` (`c = 96`),
+/// per-device PQ3/Tetra, NGM-EC, and Legacy Pair sealing/opening, MMCS
+/// attachment transfers, and incoming event dispatch.
+pub struct Messenger {
+    /// Active APNs packed courier connection.
+    pub courier: Courier,
+    identity: IdsMessageIdentity,
+    ngm: Option<NgmIdentity>,
+    self_handle: String,
+    id_query_url: String,
+    min_encryption: MinEncryption,
+    tetra_sessions: HashMap<Vec<u8>, TetraSessionStore<TetraSessionState>>,
+    ec_send_counters: HashMap<Vec<u8>, u32>,
+    ec_recv_windows: HashMap<Vec<u8>, RecvCounterWindow>,
+    peer_cache: HashMap<Vec<u8>, DeviceTarget>,
+}
+
+impl Messenger {
+    /// Create a new [`Messenger`] bound to an active [`Courier`], Legacy Pair
+    /// [`IdsMessageIdentity`], and caller handle (`mailto:...` or `tel:...`).
+    pub fn new(
+        mut courier: Courier,
+        identity: IdsMessageIdentity,
+        self_handle: String,
+    ) -> Result<Self> {
+        courier.set_state(1)?;
+        courier.filter_topics(&[])?;
+        courier.filter_topics(&[TOPIC_MADRID.to_owned(), TOPIC_PRIVATE_IDS.to_owned()])?;
+        Ok(Self {
+            courier,
+            identity,
+            ngm: None,
+            self_handle,
+            id_query_url: DEFAULT_ID_QUERY_URL.to_owned(),
+            min_encryption: MinEncryption::Pair,
+            tetra_sessions: HashMap::new(),
+            ec_send_counters: HashMap::new(),
+            ec_recv_windows: HashMap::new(),
+            peer_cache: HashMap::new(),
+        })
+    }
+
+    /// Attach the local NGM / PQ3 device identity (enabling `tetra` and `pair-ec`).
+    pub fn set_ngm(&mut self, ngm: NgmIdentity) {
+        self.ngm = Some(ngm);
+    }
+
+    /// Enforce a minimum outbound encryption protocol floor.
+    pub fn set_min_encryption(&mut self, min: MinEncryption) {
+        self.min_encryption = min;
+    }
+
+    /// Override the `id-query` endpoint URL (e.g. from a live `IdsServerBag`).
+    pub fn set_id_query_url(&mut self, url: impl Into<String>) {
+        self.id_query_url = url.into();
+    }
+
+    /// Reconnect the underlying APNs courier via `lifecycle`. Returns `true`
+    /// when Apple rotated the push token (requiring IDS re-registration).
+    pub fn reconnect(&mut self, lifecycle: &mut CourierLifecycle) -> Result<bool> {
+        let prev_token = lifecycle.token().map(<[u8]>::to_vec);
+        let new_courier = lifecycle.connect()?;
+        let changed = prev_token.as_deref() != lifecycle.token();
+        self.courier = new_courier;
+        Ok(changed)
+    }
+
+    /// Send a `c = 160` storage flush ack on `com.apple.madrid`.
+    pub fn send_cache_flush(&mut self) -> Result<()> {
+        let (uuid_bytes, _) = random_uuid();
+        let env = write_bplist(&BValue::Dict(vec![
+            ("U".into(), BValue::data(&uuid_bytes)),
+            ("c".into(), BValue::UInt(160)),
+            ("i".into(), BValue::UInt(random_msg_id() as u64)),
+            ("ua".into(), BValue::str(&crate::ids::device_ua())),
+            ("v".into(), BValue::UInt(8)),
+        ]));
+        let msg_id = self.courier.next_msg_id();
+        self.courier.send_message(TOPIC_MADRID, &env, msg_id)?;
+        Ok(())
+    }
+
+    /// Resolve peer devices and E2E prekeys via APNs dual-mode `c = 96` `id-query`.
+    ///
+    /// Enforces the PQ3 no-downgrade invariant: any device advertising a PQ3
+    /// prekey (`PreKeyData` field 4) whose registration signature fails
+    /// verification is omitted rather than downgraded to classical encryption.
+    pub fn query_devices(
+        &mut self,
+        uris: &[String],
+        signer: &IdSigningKey<'_>,
+    ) -> Result<Vec<DeviceTarget>> {
+        let mut xml_dict = plist::Dictionary::new();
+        xml_dict.insert(
+            "uris".into(),
+            plist::Value::Array(uris.iter().cloned().map(plist::Value::String).collect()),
+        );
+        let mut xml_bytes = Vec::new();
+        plist::to_writer_xml(&mut xml_bytes, &plist::Value::Dictionary(xml_dict))
+            .map_err(|e| IMessageError::Plist(format!("id-query xml: {e}")))?;
+        let gz_body = gzip_compress(&xml_bytes)?;
+
+        let (req_uuid, _) = random_uuid();
+        let headers = build_id_query_headers(
+            signer,
+            &gz_body,
+            self.courier.token(),
+            &self.self_handle,
+        );
+        let mut h_entries: Vec<(String, BValue)> = headers
+            .into_iter()
+            .map(|(k, v)| (k, BValue::Str(v)))
+            .collect();
+        h_entries.push(("Content-Encoding".into(), BValue::str("gzip")));
+
+        let env = write_bplist(&BValue::Dict(vec![
+            ("U".into(), BValue::data(&req_uuid)),
+            ("b".into(), BValue::data(&gz_body)),
+            ("c".into(), BValue::UInt(96)),
+            ("cT".into(), BValue::str("application/x-apple-plist")),
+            ("h".into(), BValue::Dict(h_entries)),
+            ("u".into(), BValue::str(&self.id_query_url)),
+            ("v".into(), BValue::UInt(2)),
+        ]));
+        let msg_id = self.courier.next_msg_id();
+        self.courier.send_message(TOPIC_MADRID, &env, msg_id)?;
+
+        let madrid_hash = topic_sha1(TOPIC_MADRID);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let Some(pkt) = self.courier.read_packet_timeout(rem)? else {
+                break;
+            };
+            if let Some((_ack_id, status)) = pkt.as_ack() {
+                if status != 0 {
+                    return Err(IMessageError::Apns(format!(
+                        "APNs rejected outbound packet with ack status {status}"
+                    )));
+                }
+                continue;
+            }
+            let Some(notif) = pkt.as_notification() else {
+                continue;
+            };
+            let _ = self.courier.send_ack(&notif.message_id, 0);
+            if notif.topic_hash != madrid_hash {
+                continue;
+            }
+            let Ok(val) = plist::from_bytes::<plist::Value>(&notif.payload) else {
+                continue;
+            };
+            let Some(dict) = val.as_dictionary() else {
+                continue;
+            };
+            if dict.get("U").and_then(plist::Value::as_data) != Some(&req_uuid[..]) {
+                continue;
+            }
+            let body = dict
+                .get("b")
+                .and_then(plist::Value::as_data)
+                .ok_or_else(|| IMessageError::Ids("id-query reply missing body 'b'".into()))?;
+            let raw = if body.starts_with(&[0x1f, 0x8b]) {
+                gzip_decompress(body)?
+            } else {
+                body.to_vec()
+            };
+            let targets = parse_id_query_response(&raw)?;
+            for t in &targets {
+                self.peer_cache.insert(t.push_token.clone(), t.clone());
+            }
+            return Ok(targets);
+        }
+        Err(IMessageError::Network(
+            "timed out waiting for c=96 id-query response".into(),
+        ))
+    }
+
+    /// Seal and send an [`IMMessage`] (`c = 100`) to `targets`. Returns the message GUID.
+    pub fn send_message_to_devices(
+        &mut self,
+        msg: &IMMessage,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let inner = msg.to_inner_payload()?;
+        let uuid_bytes = parse_uuid_bytes(&msg.id).unwrap_or_else(|_| random_uuid().0);
+        self.send_encrypted_command(100, &uuid_bytes, &inner, targets, true)?;
+        Ok(msg.id.clone())
+    }
+
+    /// Send an [`IMMessage`] and automatically handle Apple `c = 255` `status = 5032`
+    /// (stale peer key / session token) by re-querying `id-query` and retrying once.
+    pub fn send_with_5032_retry(
+        &mut self,
+        msg: &IMMessage,
+        recipients: &[String],
+        signer: &IdSigningKey<'_>,
+        wait: Duration,
+    ) -> Result<String> {
+        let mut uris = recipients.to_vec();
+        if !uris.contains(&self.self_handle) {
+            uris.push(self.self_handle.clone());
+        }
+        let targets = self.query_devices(&uris, signer)?;
+        let guid = self.send_message_to_devices(msg, &targets)?;
+
+        let known = HashMap::new();
+        let events = self.poll_messages_with_signer(wait, &known, Some(signer))?;
+        let needs_retry = events.iter().any(|ev| {
+            matches!(
+                ev,
+                ReceivedEvent::SendConfirm {
+                    status: 5032,
+                    ..
+                }
+            )
+        });
+        if needs_retry {
+            // Drop cached Tetra sessions for these targets so fresh initiations
+            // seal against any rotated peer prekeys.
+            for t in &targets {
+                self.tetra_sessions.remove(&t.push_token);
+            }
+            let refreshed = self.query_devices(&uris, signer)?;
+            self.send_message_to_devices(msg, &refreshed)?;
+        }
+        Ok(guid)
+    }
+
+    /// Send a rich URL preview balloon (`c = 100`, `LPLinkMetadata`).
+    pub fn send_url_preview(
+        &mut self,
+        payload: &UrlPreviewPayload,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let inner = build_url_preview(payload)?;
+        let (uuid_bytes, guid) = random_uuid();
+        self.send_encrypted_command(100, &uuid_bytes, &inner, targets, true)?;
+        Ok(guid)
+    }
+
+    /// Send a generic extension balloon (`c = 100`).
+    pub fn send_balloon(
+        &mut self,
+        payload: &BalloonPayload,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let inner = build_balloon(payload)?;
+        let (uuid_bytes, guid) = random_uuid();
+        self.send_encrypted_command(100, &uuid_bytes, &inner, targets, true)?;
+        Ok(guid)
+    }
+
+    /// Encrypt and upload a file via MMCS (`c = 150`), then send an uncompressed
+    /// `<FILE .../>` iMessage (`c = 100`) to `targets`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_attachment_with_meta(
+        &mut self,
+        group_id: &str,
+        filename: &str,
+        data: &[u8],
+        uti: Option<&str>,
+        mime: Option<&str>,
+        caption: Option<&str>,
+        targets: &[DeviceTarget],
+        mmcs_cfg: &MmcsConfig,
+    ) -> Result<(String, AttachmentXml)> {
+        let mut key = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut key);
+        let prepared = crate::mmcs_upload::prepare_attachment(data, key);
+        let agent = crate::mmcs::mmcs_agent();
+        let msg_id = random_msg_id();
+        let uploaded = crate::mmcs_upload::upload_attachment(
+            &mut self.courier,
+            &agent,
+            mmcs_cfg,
+            &prepared,
+            msg_id,
+        )?;
+        let dims = crate::mmcs_upload::parse_image_dimensions(data);
+        let att = AttachmentXml {
+            name: filename.to_owned(),
+            mmcs_url: uploaded.url.clone(),
+            mmcs_owner: uploaded.object.clone(),
+            signature: uploaded.signature.clone(),
+            decryption_key: key,
+            file_size: uploaded.size as u64,
+            uti_type: uti.map(str::to_owned),
+            mime_type: mime.map(str::to_owned),
+            width: dims.map(|(w, _)| u64::from(w)),
+            height: dims.map(|(_, h)| u64::from(h)),
+            is_inline: false,
+            audio_transcription: None,
+            iris: None,
+            genmoji: None,
+            sticker: None,
+        };
+        let mut participants: Vec<String> = targets
+            .iter()
+            .map(|t| t.participant.clone())
+            .collect();
+        participants.sort();
+        participants.dedup();
+        participants.retain(|p| p != &self.self_handle);
+        participants.push(self.self_handle.clone());
+
+        let mut msg = IMMessage::new_attachments(
+            vec![att.clone()],
+            caption,
+            participants,
+            self.self_handle.clone(),
+        );
+        msg.group_id = group_id.to_owned();
+        let guid = self.send_message_to_devices(&msg, targets)?;
+        Ok((guid, att))
+    }
+
+    /// Request a signed MMCS download token (`c = 151`), fetch encrypted bytes
+    /// over HTTPS, and decrypt with `AES-256-CTR(att.decryption_key, IV = 0)`.
+    pub fn download_attachment(
+        &mut self,
+        att: &AttachmentXml,
+        mmcs_cfg: &MmcsConfig,
+    ) -> Result<Vec<u8>> {
+        validate_mmcs_url(&att.mmcs_url, mmcs_cfg.allow_insecure_http)?;
+        let req_id = random_msg_id();
+        let req = write_bplist(&BValue::Dict(vec![
+            ("c".into(), BValue::UInt(151)),
+            ("cV".into(), BValue::UInt(0)),
+            ("i".into(), BValue::Int(i64::from(req_id))),
+            ("mO".into(), BValue::str(&att.mmcs_owner)),
+            ("mR".into(), BValue::str(&att.mmcs_url)),
+            ("mS".into(), BValue::data(&att.signature)),
+            ("ua".into(), BValue::str(&mmcs_cfg.mini_ua)),
+            ("v".into(), BValue::UInt(3)),
+        ]));
+        self.courier
+            .send_message(TOPIC_MADRID, &req, req_id as u32)?;
+
+        let madrid_hash = topic_sha1(TOPIC_MADRID);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut auth_token: Option<String> = None;
+        let mut inline_cb: Option<Vec<u8>> = None;
+        let mut requestor_id: Option<String> = None;
+
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let Some(pkt) = self.courier.read_packet_timeout(rem)? else {
+                break;
+            };
+            if let Some((_ack_id, status)) = pkt.as_ack() {
+                if status != 0 {
+                    return Err(IMessageError::Apns(format!(
+                        "APNs rejected outbound packet with ack status {status}"
+                    )));
+                }
+                continue;
+            }
+            let Some(notif) = pkt.as_notification() else {
+                continue;
+            };
+            let _ = self.courier.send_ack(&notif.message_id, 0);
+            if notif.topic_hash != madrid_hash {
+                continue;
+            }
+            let Ok(val) = plist::from_bytes::<plist::Value>(&notif.payload) else {
+                continue;
+            };
+            let Some(d) = val.as_dictionary() else {
+                continue;
+            };
+            let cmd = d.get("c").and_then(plist::Value::as_signed_integer);
+            let rid = d.get("i").and_then(plist::Value::as_signed_integer);
+            if rid != Some(i64::from(req_id)) {
+                continue;
+            }
+            if cmd == Some(255) {
+                let status = d.get("s").and_then(plist::Value::as_signed_integer);
+                return Err(IMessageError::Protocol(format!(
+                    "MMCS c=151 rejected with c=255 status={status:?}"
+                )));
+            }
+            if cmd != Some(151) {
+                continue;
+            }
+            if let Some(status) = d.get("s").and_then(plist::Value::as_signed_integer) {
+                if status != 0 {
+                    return Err(IMessageError::Protocol(format!(
+                        "MMCS c=151 download auth failed with status={status}"
+                    )));
+                }
+            }
+            auth_token = d
+                .get("mA")
+                .or_else(|| d.get("mT"))
+                .and_then(plist::Value::as_string)
+                .map(str::to_owned);
+            inline_cb = d.get("cB").and_then(plist::Value::as_data).map(<[u8]>::to_vec);
+            requestor_id = d
+                .get("mU")
+                .and_then(plist::Value::as_string)
+                .map(str::to_owned);
+            break;
+        }
+
+        let agent = crate::mmcs::mmcs_agent();
+        let pt = if let Some(cb) = inline_cb {
+            let auth_resp = prost::Message::decode(cb.as_slice()).map_err(|e| {
+                IMessageError::Protocol(format!("MMCS c=151 AuthorizeGetResponse decode: {e}"))
+            })?;
+            crate::mmcs::download_attachment_from_response(
+                &agent,
+                mmcs_cfg,
+                &auth_resp,
+                &att.decryption_key,
+            )?
+        } else {
+            let token = auth_token.ok_or_else(|| {
+                IMessageError::Network("timed out waiting for c=151 MMCS download token".into())
+            })?;
+            let owner = requestor_id.as_deref().unwrap_or(&att.mmcs_owner);
+            crate::mmcs::download_attachment(
+                &agent,
+                mmcs_cfg,
+                &att.mmcs_url,
+                owner,
+                &att.signature,
+                &token,
+                &att.decryption_key,
+            )?
+        };
+        if att.file_size > 0 && pt.len() as u64 != att.file_size {
+            return Err(IMessageError::Crypto(format!(
+                "MMCS decrypted size {} != expected datasize {}",
+                pt.len(),
+                att.file_size
+            )));
+        }
+        Ok(pt)
+    }
+
+    /// Rename a group chat (`c = 190`, `type = "n"`).
+    pub fn rename_group(
+        &mut self,
+        payload: &RenamePayload,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let inner = build_rename(payload)?;
+        let (uuid_bytes, guid) = random_uuid();
+        self.send_encrypted_command(190, &uuid_bytes, &inner, targets, false)?;
+        Ok(guid)
+    }
+
+    /// Add or remove group chat participants (`c = 190`, `type = "p"`).
+    pub fn change_group(
+        &mut self,
+        payload: &ParticipantChange,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let inner = build_participant_change(payload)?;
+        let (uuid_bytes, guid) = random_uuid();
+        self.send_encrypted_command(190, &uuid_bytes, &inner, targets, false)?;
+        Ok(guid)
+    }
+
+    /// Set or clear a group chat photo (`c = 190`, `type = "gp"`).
+    pub fn set_group_photo(
+        &mut self,
+        payload: &GroupPhotoPayload,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let inner = build_group_photo(payload)?;
+        let (uuid_bytes, guid) = random_uuid();
+        self.send_encrypted_command(190, &uuid_bytes, &inner, targets, false)?;
+        Ok(guid)
+    }
+
+    /// Send an unencrypted delivery/read/played/saved receipt (`c = 101..=104`)
+    /// to peer devices and cross-device sync to own devices.
+    pub fn send_receipt_with_self_sync(
+        &mut self,
+        command: u8,
+        guid: &str,
+        targets: &[DeviceTarget],
+    ) -> Result<()> {
+        if !(101..=104).contains(&command) {
+            return Err(IMessageError::Protocol(format!(
+                "invalid receipt command c={command} (expected 101..=104)"
+            )));
+        }
+        let uuid_bytes = parse_uuid_bytes(guid)?;
+        let dtl: Vec<BValue> = targets
+            .iter()
+            .filter(|t| t.push_token != self.courier.token())
+            .map(|t| {
+                BValue::Dict(vec![
+                    ("sT".into(), BValue::data(&t.session_token)),
+                    ("t".into(), BValue::data(&t.push_token)),
+                    ("tP".into(), BValue::str(&t.participant)),
+                ])
+            })
+            .collect();
+        if dtl.is_empty() {
+            return Ok(());
+        }
+        let env = write_bplist(&BValue::Dict(vec![
+            ("U".into(), BValue::data(&uuid_bytes)),
+            ("c".into(), BValue::UInt(u64::from(command))),
+            ("dtl".into(), BValue::Array(dtl)),
+            ("fcn".into(), BValue::UInt(1)),
+            ("i".into(), BValue::UInt(random_msg_id() as u64)),
+            ("sP".into(), BValue::str(&self.self_handle)),
+            ("ua".into(), BValue::str(&crate::ids::device_ua())),
+            ("v".into(), BValue::UInt(8)),
+        ]));
+        let msg_id = self.courier.next_msg_id();
+        self.courier.send_message(TOPIC_MADRID, &env, msg_id)?;
+        Ok(())
+    }
+
+    /// Send a plain-text message edit (`c = 118`, `et = 1`).
+    pub fn send_edit_plain(
+        &mut self,
+        guid: &str,
+        part_index: u64,
+        new_text: &str,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        self.send_edit(
+            &EditPayload {
+                target_guid: guid.to_owned(),
+                new_text: new_text.to_owned(),
+                new_html: None,
+                part_index,
+            },
+            targets,
+        )
+    }
+
+    /// Send a structured message edit (`c = 118`, `et = 1`).
+    pub fn send_edit(
+        &mut self,
+        payload: &EditPayload,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let inner = build_edit(payload)?;
+        let (uuid_bytes, guid) = random_uuid();
+        self.send_encrypted_command(118, &uuid_bytes, &inner, targets, false)?;
+        Ok(guid)
+    }
+
+    /// Retract (unsend) a previously sent message (`c = 118`, `et = 2`).
+    pub fn retract(&mut self, guid: &str, targets: &[DeviceTarget]) -> Result<String> {
+        let inner = build_unsend(&UnsendPayload {
+            target_guid: guid.to_owned(),
+            part_index: 0,
+        })?;
+        let (uuid_bytes, req_guid) = random_uuid();
+        self.send_encrypted_command(118, &uuid_bytes, &inner, targets, false)?;
+        Ok(req_guid)
+    }
+
+    /// Send a tapback reaction (`c = 100`).
+    pub fn send_reaction(
+        &mut self,
+        payload: &ReactionPayload,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let inner = build_reaction(payload)?;
+        let (uuid_bytes, guid) = random_uuid();
+        self.send_encrypted_command(100, &uuid_bytes, &inner, targets, true)?;
+        Ok(guid)
+    }
+
+    /// Send a typing indicator (`c = 100`).
+    pub fn send_typing(
+        &mut self,
+        payload: &TypingPayload,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let inner = build_typing(payload)?;
+        let (uuid_bytes, guid) = random_uuid();
+        self.send_encrypted_command(100, &uuid_bytes, &inner, targets, false)?;
+        Ok(guid)
+    }
+
+    /// Poll incoming APNs notifications for up to `timeout` without on-demand `id-query`.
+    pub fn poll_messages(
+        &mut self,
+        timeout: Duration,
+        known_peers: &HashMap<Vec<u8>, DeviceTarget>,
+    ) -> Result<Vec<ReceivedEvent>> {
+        self.poll_messages_with_signer(timeout, known_peers, None)
+    }
+
+    /// Poll incoming APNs notifications for up to `timeout`, resolving unknown
+    /// senders on demand via `c = 96` `id-query` when `signer` is provided.
+    pub fn poll_messages_with_signer(
+        &mut self,
+        timeout: Duration,
+        known_peers: &HashMap<Vec<u8>, DeviceTarget>,
+        signer: Option<&IdSigningKey<'_>>,
+    ) -> Result<Vec<ReceivedEvent>> {
+        for (tok, dev) in known_peers {
+            self.peer_cache.insert(tok.clone(), dev.clone());
+        }
+
+        let madrid_hash = topic_sha1(TOPIC_MADRID);
+        let private_ids_hash = topic_sha1(TOPIC_PRIVATE_IDS);
+        let deadline = Instant::now() + timeout;
+        let mut events = Vec::new();
+
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let Some(pkt) = self.courier.read_packet_timeout(rem)? else {
+                break;
+            };
+            if let Some((_ack_id, status)) = pkt.as_ack() {
+                if status != 0 {
+                    return Err(IMessageError::Apns(format!(
+                        "APNs rejected outbound packet with ack status {status}"
+                    )));
+                }
+                continue;
+            }
+            let Some(notif) = pkt.as_notification() else {
+                continue;
+            };
+            // Immediately acknowledge every 0x0A notification to prevent redelivery/disconnect.
+            let _ = self.courier.send_ack(&notif.message_id, 0);
+
+            if notif.topic_hash == private_ids_hash {
+                if let Some(ev) = parse_private_ids_control(&notif.payload) {
+                    events.push(ev);
+                }
+                continue;
+            }
+            if notif.topic_hash != madrid_hash {
+                continue;
+            }
+            if let Some(ev) = self.handle_madrid_payload(&notif.payload, signer)? {
+                events.push(ev);
+            }
+        }
+        Ok(events)
+    }
+
+    // -----------------------------------------------------------------------
+    // Ratchet & counter persistence snapshots (used by LocalStore)
+    // -----------------------------------------------------------------------
+
+    /// Export all active Tetra/PQ3 session stores as JSON.
+    pub fn dump_tetra_sessions(&self) -> Result<String> {
+        let mut map = serde_json::Map::new();
+        for (tok, store) in &self.tetra_sessions {
+            let def = store.default_session();
+            let mut others = Vec::new();
+            for o in store.other_sessions() {
+                others.push(serde_json::json!({
+                    "prekeyHash": hex::encode(&o.prekey_hash),
+                    "state": o.state.dump_state()?,
+                }));
+            }
+            map.insert(
+                hex::encode(tok),
+                serde_json::json!({
+                    "default": {
+                        "prekeyHash": hex::encode(&def.prekey_hash),
+                        "state": def.state.dump_state()?,
+                    },
+                    "others": others,
+                }),
+            );
+        }
+        Ok(serde_json::Value::Object(map).to_string())
+    }
+
+    /// Restore previously dumped Tetra/PQ3 session stores from JSON.
+    pub fn load_tetra_sessions(&mut self, json: &str) -> Result<()> {
+        if json.trim().is_empty() {
+            return Ok(());
+        }
+        let val: serde_json::Value = serde_json::from_str(json)
+            .map_err(|e| IMessageError::Storage(format!("tetra sessions json: {e}")))?;
+        let Some(obj) = val.as_object() else {
+            return Ok(());
+        };
+        for (tok_hex, entry) in obj {
+            let tok = hex::decode(tok_hex)
+                .map_err(|e| IMessageError::Storage(format!("tetra token hex: {e}")))?;
+            let def_obj = &entry["default"];
+            let def_hash = hex::decode(def_obj["prekeyHash"].as_str().unwrap_or_default())
+                .unwrap_or_default();
+            let def_state_str = def_obj["state"]
+                .as_str()
+                .ok_or_else(|| IMessageError::Storage("tetra default state missing".into()))?;
+            let mut store = TetraSessionStore::new(SessionEntry {
+                prekey_hash: def_hash,
+                state: TetraSessionState::load_state(def_state_str)?,
+            });
+            if let Some(arr) = entry["others"].as_array() {
+                for o in arr {
+                    let h = hex::decode(o["prekeyHash"].as_str().unwrap_or_default())
+                        .unwrap_or_default();
+                    if let Some(st_str) = o["state"].as_str() {
+                        if let Ok(st) = TetraSessionState::load_state(st_str) {
+                            store.add_session(SessionEntry {
+                                prekey_hash: h,
+                                state: st,
+                            });
+                        }
+                    }
+                }
+            }
+            self.tetra_sessions.insert(tok, store);
+        }
+        Ok(())
+    }
+
+    /// Export classical NGM-EC outbound send counters as JSON.
+    pub fn dump_ec_counters(&self) -> String {
+        let map: HashMap<String, u32> = self
+            .ec_send_counters
+            .iter()
+            .map(|(k, &v)| (hex::encode(k), v))
+            .collect();
+        serde_json::to_string(&map).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Restore classical NGM-EC outbound send counters from JSON.
+    pub fn load_ec_counters(&mut self, json: &str) {
+        if let Ok(map) = serde_json::from_str::<HashMap<String, u32>>(json) {
+            for (k_hex, v) in map {
+                if let Ok(k) = hex::decode(&k_hex) {
+                    self.ec_send_counters.insert(k, v);
+                }
+            }
+        }
+    }
+
+    /// Export classical NGM-EC inbound replay windows as JSON.
+    pub fn dump_ec_recv_windows(&self) -> String {
+        let map: HashMap<String, &RecvCounterWindow> = self
+            .ec_recv_windows
+            .iter()
+            .map(|(k, v)| (hex::encode(k), v))
+            .collect();
+        serde_json::to_string(&map).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Restore classical NGM-EC inbound replay windows from JSON.
+    pub fn load_ec_recv_windows(&mut self, json: &str) -> Result<()> {
+        if json.trim().is_empty() {
+            return Ok(());
+        }
+        let map: HashMap<String, RecvCounterWindow> = serde_json::from_str(json)
+            .map_err(|e| IMessageError::Storage(format!("ec recv windows json: {e}")))?;
+        for (k_hex, win) in map {
+            if let Ok(k) = hex::decode(&k_hex) {
+                self.ec_recv_windows.insert(k, win);
+            }
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal encryption dispatch & incoming packet handling
+    // -----------------------------------------------------------------------
+
+    fn send_encrypted_command(
+        &mut self,
+        command: u64,
+        uuid_bytes: &[u8; 16],
+        inner_payload: &[u8],
+        targets: &[DeviceTarget],
+        request_delivery_receipt: bool,
+    ) -> Result<()> {
+        let own_token = self.courier.token().to_vec();
+        let mut by_proto: HashMap<&'static str, Vec<BValue>> = HashMap::new();
+
+        for target in targets {
+            if target.push_token == own_token {
+                continue;
+            }
+            let Some((proto, sealed)) = self.seal_for_target(target, inner_payload)? else {
+                continue;
+            };
+            let mut item = vec![
+                ("P".into(), BValue::data(&sealed)),
+                ("sT".into(), BValue::data(&target.session_token)),
+                ("t".into(), BValue::data(&target.push_token)),
+                ("tP".into(), BValue::str(&target.participant)),
+            ];
+            if request_delivery_receipt {
+                item.push(("D".into(), BValue::Bool(true)));
+            }
+            if proto != "pair" {
+                item.push(("E".into(), BValue::str(proto)));
+            }
+            by_proto.entry(proto).or_default().push(BValue::Dict(item));
+        }
+
+        for proto in ["pair-tetra", "pair-ec", "pair"] {
+            let Some(dtl) = by_proto.remove(proto) else {
+                continue;
+            };
+            if dtl.is_empty() {
+                continue;
+            }
+            let mut env_entries = vec![
+                ("U".into(), BValue::data(uuid_bytes)),
+                ("c".into(), BValue::UInt(command)),
+                ("dtl".into(), BValue::Array(dtl)),
+                ("fcn".into(), BValue::UInt(1)),
+                ("i".into(), BValue::UInt(random_msg_id() as u64)),
+                ("sP".into(), BValue::str(&self.self_handle)),
+                ("ua".into(), BValue::str(&crate::ids::device_ua())),
+                ("v".into(), BValue::UInt(8)),
+            ];
+            if proto != "pair" {
+                env_entries.insert(0, ("E".into(), BValue::str(proto)));
+            }
+            let env = write_bplist(&BValue::Dict(env_entries));
+            let msg_id = self.courier.next_msg_id();
+            self.courier.send_message(TOPIC_MADRID, &env, msg_id)?;
+        }
+        Ok(())
+    }
+
+    /// Select the highest protocol supported by `target` and seal `plaintext`.
+    /// Enforces the no-downgrade invariant and [`MinEncryption`] floor.
+    fn seal_for_target(
+        &mut self,
+        target: &DeviceTarget,
+        plaintext: &[u8],
+    ) -> Result<Option<(&'static str, Vec<u8>)>> {
+        // 1. PQ3 / Tetra (highest priority).
+        if let Some(bundle) = &target.tetra {
+            let Some(ngm) = self.ngm.clone() else {
+                return Err(IMessageError::Protocol(
+                    "peer requires PQ3/Tetra but local NgmIdentity is not configured".into(),
+                ));
+            };
+            let own_token = self.courier.token().to_vec();
+            let ids = TetraConversationIds {
+                sender_uri: self.self_handle.as_bytes().to_vec(),
+                sender_push_token: own_token,
+                sender_id_pub: ngm.device_public_compact().to_vec(),
+                receiver_uri: target.participant.as_bytes().to_vec(),
+                receiver_push_token: target.push_token.clone(),
+                receiver_id_pub: bundle.id_pub.clone(),
+            };
+            let prekey_hash = crate::tetra::registration_hash(
+                &bundle.ecdh_pre,
+                &bundle.kem_pre,
+                &bundle.prekey_sig,
+            )?;
+
+            let store = match self.tetra_sessions.get_mut(&target.push_token) {
+                Some(existing) => {
+                    if existing.default_session().state.is_sender_initiated()
+                        && existing.default_session().prekey_hash != prekey_hash
+                    {
+                        let fresh = TetraSessionState::from_sender(&ngm, bundle, &ids)?;
+                        existing.promote_new(SessionEntry {
+                            prekey_hash,
+                            state: fresh,
+                        });
+                    }
+                    existing
+                }
+                None => {
+                    let fresh = TetraSessionState::from_sender(&ngm, bundle, &ids)?;
+                    self.tetra_sessions.insert(
+                        target.push_token.clone(),
+                        TetraSessionStore::new(SessionEntry {
+                            prekey_hash,
+                            state: fresh,
+                        }),
+                    );
+                    self.tetra_sessions.get_mut(&target.push_token).unwrap()
+                }
+            };
+            let outgoing = store
+                .default_session_mut()
+                .state
+                .seal_message_with_aad(&ngm, plaintext, TOPIC_MADRID.as_bytes())?;
+            return Ok(Some(("pair-tetra", outgoing.encode_outer())));
+        }
+
+        // 2. Classical NGM-EC (`pair-ec`).
+        if let Some(ngm_peer) = &target.ngm {
+            if self.min_encryption > MinEncryption::NgmEc {
+                return Ok(None);
+            }
+            if let Some(ngm) = &self.ngm {
+                let ctr = self
+                    .ec_send_counters
+                    .entry(target.push_token.clone())
+                    .or_insert(0);
+                *ctr = ctr.wrapping_add(1);
+                let sealed = seal_ec(
+                    ngm,
+                    &ngm_peer.device_public,
+                    &ngm_peer.prekey_public,
+                    plaintext,
+                    *ctr,
+                )?;
+                return Ok(Some(("pair-ec", sealed)));
+            }
+        }
+
+        // 3. Legacy Pair (`pair`).
+        if self.min_encryption > MinEncryption::Pair {
+            return Ok(None);
+        }
+        let sealed = pair_encrypt(&self.identity, &target.identity, plaintext)?;
+        Ok(Some(("pair", sealed)))
+    }
+
+    fn handle_madrid_payload(
+        &mut self,
+        payload: &[u8],
+        signer: Option<&IdSigningKey<'_>>,
+    ) -> Result<Option<ReceivedEvent>> {
+        let val: plist::Value = plist::from_bytes(payload)
+            .map_err(|e| IMessageError::Plist(format!("Madrid outer plist: {e}")))?;
+        let d = val
+            .as_dictionary()
+            .ok_or_else(|| IMessageError::Plist("Madrid outer plist not a dict".into()))?;
+
+        let cmd = d
+            .get("c")
+            .and_then(plist::Value::as_signed_integer)
+            .unwrap_or(-1);
+        let uuid = d
+            .get("U")
+            .and_then(plist::Value::as_data)
+            .map(uuid_string)
+            .or_else(|| d.get("U").and_then(plist::Value::as_string).map(str::to_owned));
+        let sender = d
+            .get("sP")
+            .and_then(plist::Value::as_string)
+            .map(str::to_owned);
+        let sender_token = d.get("t").and_then(plist::Value::as_data).map(<[u8]>::to_vec);
+        let ts_ns = d.get("e").and_then(plist::Value::as_unsigned_integer);
+
+        match cmd {
+            101 => Ok(Some(ReceivedEvent::Delivered {
+                uuid,
+                sender,
+                timestamp_ns: ts_ns,
+            })),
+            102 => Ok(Some(ReceivedEvent::Read {
+                uuid,
+                sender,
+                timestamp_ns: ts_ns,
+            })),
+            103 => Ok(Some(ReceivedEvent::Played {
+                uuid,
+                sender,
+                timestamp_ns: ts_ns,
+            })),
+            104 => Ok(Some(ReceivedEvent::Saved {
+                uuid,
+                sender,
+                timestamp_ns: ts_ns,
+            })),
+            120 => {
+                let for_uuid = d
+                    .get("fU")
+                    .and_then(plist::Value::as_data)
+                    .map(uuid_string)
+                    .or_else(|| d.get("fU").and_then(plist::Value::as_string).map(str::to_owned));
+                let status = d.get("fR").and_then(plist::Value::as_signed_integer);
+                let error = d
+                    .get("fRM")
+                    .and_then(plist::Value::as_string)
+                    .map(str::to_owned);
+                // Evict stale Tetra session when peer reports a Tetra decryption failure
+                // (e.g. status=200 TetraAKE-0 missingRegisteredKeysHash) so the next send re-initiates.
+                if status == Some(200)
+                    || error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("Tetra"))
+                {
+                    if let Some(tok) = &sender_token {
+                        self.tetra_sessions.remove(tok);
+                    }
+                }
+                Ok(Some(ReceivedEvent::Error {
+                    for_uuid,
+                    status,
+                    error,
+                }))
+            }
+            130 => {
+                // Encryption key mismatch / reset: evict stale peer target & Tetra session.
+                if let Some(tok) = &sender_token {
+                    self.peer_cache.remove(tok);
+                    self.tetra_sessions.remove(tok);
+                }
+                Ok(Some(ReceivedEvent::KeyMismatch {
+                    sender,
+                    token: sender_token,
+                }))
+            }
+            255 => {
+                let status = d
+                    .get("s")
+                    .and_then(plist::Value::as_signed_integer)
+                    .unwrap_or(0);
+                Ok(Some(ReceivedEvent::SendConfirm { uuid, status }))
+            }
+            100 | 118 | 190 => {
+                let enc_mode = d
+                    .get("E")
+                    .and_then(plist::Value::as_string)
+                    .unwrap_or("pair");
+                let enc_payload = d
+                    .get("P")
+                    .and_then(plist::Value::as_data)
+                    .ok_or_else(|| IMessageError::Protocol(format!("c={cmd} missing 'P'")))?;
+                let wants_delivered = d
+                    .get("D")
+                    .and_then(plist::Value::as_boolean)
+                    .unwrap_or(false);
+
+                let (plain, verified) = self.open_incoming_payload(
+                    enc_mode,
+                    enc_payload,
+                    sender.as_deref(),
+                    sender_token.as_deref(),
+                    signer,
+                )?;
+                let meta = EventMeta {
+                    sender: sender.clone(),
+                    uuid: uuid.clone(),
+                    timestamp_ns: ts_ns,
+                    verified,
+                };
+                match cmd {
+                    118 => match parse_edit_or_unsend(&plain)? {
+                        EditOrUnsend::Edit(payload) => Ok(Some(ReceivedEvent::Edit { payload, meta })),
+                        EditOrUnsend::Unsend(payload) => {
+                            Ok(Some(ReceivedEvent::Unsend { payload, meta }))
+                        }
+                    },
+                    190 => match parse_group_op(&plain)? {
+                        GroupOp::Rename(payload) => Ok(Some(ReceivedEvent::Rename { payload, meta })),
+                        GroupOp::Participants(payload) => {
+                            Ok(Some(ReceivedEvent::Participants { payload, meta }))
+                        }
+                        GroupOp::Photo(payload) => {
+                            Ok(Some(ReceivedEvent::GroupPhoto { payload, meta }))
+                        }
+                    },
+                    100 => {
+                        let raw_inner = if plain.starts_with(&[0x1f, 0x8b]) {
+                            gzip_decompress(&plain)?
+                        } else {
+                            plain
+                        };
+                        let inner_val: plist::Value = plist::from_bytes(&raw_inner)
+                            .map_err(|e| IMessageError::Plist(format!("c=100 inner plist: {e}")))?;
+                        let inner_dict = inner_val.as_dictionary().ok_or_else(|| {
+                            IMessageError::Plist("c=100 inner not a dict".into())
+                        })?;
+
+                        if inner_dict.contains_key("typing") {
+                            let payload = parse_typing_dict(inner_dict)?;
+                            return Ok(Some(ReceivedEvent::Typing { payload, meta }));
+                        }
+                        if inner_dict.contains_key("amt")
+                            && (inner_dict.contains_key("amk") || inner_dict.contains_key("amg"))
+                        {
+                            let payload = parse_reaction_dict(inner_dict)?;
+                            return Ok(Some(ReceivedEvent::Reaction { payload, meta }));
+                        }
+                        if inner_dict.contains_key("bid") {
+                            let payload = parse_balloon_dict(inner_dict)?;
+                            return Ok(Some(ReceivedEvent::Balloon { payload, meta }));
+                        }
+                        let sender_str = sender.unwrap_or_default();
+                        let fallback_id = uuid.unwrap_or_default();
+                        let msg = IMMessage::from_inner_dict(inner_dict, &fallback_id, &sender_str)?;
+                        Ok(Some(ReceivedEvent::Message {
+                            msg,
+                            sender: sender_str,
+                            verified,
+                            wants_delivered,
+                        }))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => Ok(Some(ReceivedEvent::Unknown {
+                command: cmd,
+                raw: d.clone(),
+            })),
+        }
+    }
+
+    fn resolve_peer(
+        &mut self,
+        sender_uri: Option<&str>,
+        sender_token: Option<&[u8]>,
+        signer: Option<&IdSigningKey<'_>>,
+    ) -> Option<DeviceTarget> {
+        if let Some(tok) = sender_token {
+            if let Some(cached) = self.peer_cache.get(tok) {
+                return Some(cached.clone());
+            }
+        }
+        if let (Some(uri), Some(sig)) = (sender_uri, signer) {
+            if let Ok(targets) = self.query_devices(&[uri.to_owned()], sig) {
+                if let Some(tok) = sender_token {
+                    if let Some(found) = targets.into_iter().find(|t| t.push_token == tok) {
+                        return Some(found);
+                    }
+                } else {
+                    return targets.into_iter().next();
+                }
+            }
+        }
+        None
+    }
+
+    fn open_incoming_payload(
+        &mut self,
+        enc_mode: &str,
+        enc_payload: &[u8],
+        sender_uri: Option<&str>,
+        sender_token: Option<&[u8]>,
+        signer: Option<&IdSigningKey<'_>>,
+    ) -> Result<(Vec<u8>, Option<bool>)> {
+        let peer = self.resolve_peer(sender_uri, sender_token, signer);
+        match enc_mode {
+            "pair-tetra" | "tetra" => {
+                let ngm = self.ngm.clone().ok_or_else(|| {
+                    IMessageError::Crypto("received tetra message without local NgmIdentity".into())
+                })?;
+                let peer_dev = peer.ok_or_else(|| {
+                    IMessageError::Crypto("cannot verify tetra message: unknown peer device".into())
+                })?;
+                let peer_id_pub = peer_dev
+                    .tetra
+                    .as_ref()
+                    .map(|t| t.id_pub.clone())
+                    .or_else(|| peer_dev.ngm.as_ref().map(|n| n.device_public.to_vec()))
+                    .ok_or_else(|| {
+                        IMessageError::Crypto("peer device missing NGM signing public key".into())
+                    })?;
+
+                let outgoing = TetraOutgoing::decode(enc_payload)?;
+                let wire = outgoing.wire();
+                let prekey_hash = wire.used_registered_keys.as_deref();
+                let tok_key = peer_dev.push_token.clone();
+
+                if let Some(store) = self.tetra_sessions.get_mut(&tok_key) {
+                    if let Ok(pt) = store.open(prekey_hash, |st| {
+                        st.open_message_with_aad(&outgoing, TOPIC_MADRID.as_bytes())
+                            .or_else(|_| st.open_message(&outgoing))
+                    }) {
+                        return Ok((pt, Some(true)));
+                    }
+                }
+
+                // New incoming PQ3 initiation (has kem_encap and used_registered_keys).
+                let ids = TetraConversationIds {
+                    sender_uri: sender_uri.unwrap_or_default().as_bytes().to_vec(),
+                    sender_push_token: peer_dev.push_token.clone(),
+                    sender_id_pub: peer_id_pub.clone(),
+                    receiver_uri: self.self_handle.as_bytes().to_vec(),
+                    receiver_push_token: self.courier.token().to_vec(),
+                    receiver_id_pub: ngm.device_public_compact().to_vec(),
+                };
+                let mut state = TetraSessionState::from_receiver_wire(&ngm, wire, &ids, &peer_id_pub)?;
+                let pt = state
+                    .open_message_with_aad(&outgoing, TOPIC_MADRID.as_bytes())
+                    .or_else(|_| state.open_message(&outgoing))?;
+                let hash = prekey_hash.unwrap_or_default().to_vec();
+                match self.tetra_sessions.get_mut(&tok_key) {
+                    Some(store) => store.promote_new(SessionEntry {
+                        prekey_hash: hash,
+                        state,
+                    }),
+                    None => {
+                        self.tetra_sessions.insert(
+                            tok_key,
+                            TetraSessionStore::new(SessionEntry {
+                                prekey_hash: hash,
+                                state,
+                            }),
+                        );
+                    }
+                }
+                Ok((pt, Some(true)))
+            }
+            "pair-ec" => {
+                let ngm = self.ngm.as_ref().ok_or_else(|| {
+                    IMessageError::Crypto("received pair-ec message without local NgmIdentity".into())
+                })?;
+                // If an outer message actually carries a field-4 Tetra payload, handle it safely.
+                if let Ok(outer) = NgmOuterMessage::decode(enc_payload) {
+                    if outer.tetra_message.is_some() && outer.encrypted_payload.is_empty() {
+                        return self.open_incoming_payload(
+                            "tetra",
+                            enc_payload,
+                            sender_uri,
+                            sender_token,
+                            signer,
+                        );
+                    }
+                }
+                let peer_dev = peer.ok_or_else(|| {
+                    IMessageError::Crypto("cannot verify pair-ec message: unknown peer device".into())
+                })?;
+                let sender_pub = peer_dev
+                    .ngm
+                    .as_ref()
+                    .map(|n| n.device_public)
+                    .ok_or_else(|| {
+                        IMessageError::Crypto("peer device missing NGM public key".into())
+                    })?;
+                let inner = open_ec(ngm, &sender_pub, enc_payload)?;
+                self.ec_recv_windows
+                    .entry(peer_dev.push_token)
+                    .or_default()
+                    .check_and_accept(inner.counter)?;
+                Ok((inner.message, Some(true)))
+            }
+            "pair" => {
+                let peer_dev = peer.ok_or_else(|| {
+                    IMessageError::Crypto("cannot verify Legacy Pair message: unknown peer".into())
+                })?;
+                let pt = pair_decrypt(&self.identity, &peer_dev.identity, enc_payload)?;
+                Ok((pt, Some(true)))
+            }
+            other => Err(IMessageError::Protocol(format!(
+                "unsupported Madrid encryption mode E='{other}'"
+            ))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers for c=96 id-query signing, parsing, private IDS control, MMCS
+// ---------------------------------------------------------------------------
+
+fn topic_sha1(topic: &str) -> Vec<u8> {
+    Sha1::digest(topic.as_bytes()).to_vec()
+}
+
+fn random_msg_id() -> i32 {
+    let mut b = [0u8; 4];
+    rand::rngs::OsRng.fill_bytes(&mut b);
+    (i32::from_be_bytes(b) & 0x7fff_ffff).max(1)
+}
+
+fn build_id_query_headers(
+    signer: &IdSigningKey<'_>,
+    body: &[u8],
+    push_token: &[u8],
+    self_uri: &str,
+) -> Vec<(String, String)> {
+    let IdSigningKey::Rsa { key, cert_der } = signer;
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut nonce = [0u8; 17];
+    nonce[0] = 0x01;
+    nonce[1..9].copy_from_slice(&unix_ms.to_be_bytes());
+    rand::rngs::OsRng.fill_bytes(&mut nonce[9..17]);
+
+    let bag_key = b"id-query";
+    let query = b"";
+    let mut to_sign =
+        Vec::with_capacity(17 + 16 + bag_key.len() + query.len() + body.len() + push_token.len());
+    to_sign.extend_from_slice(&nonce);
+    to_sign.extend_from_slice(&(bag_key.len() as u32).to_be_bytes());
+    to_sign.extend_from_slice(bag_key);
+    to_sign.extend_from_slice(&(query.len() as u32).to_be_bytes());
+    to_sign.extend_from_slice(query);
+    to_sign.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    to_sign.extend_from_slice(body);
+    to_sign.extend_from_slice(&(push_token.len() as u32).to_be_bytes());
+    to_sign.extend_from_slice(push_token);
+
+    let raw_sig = key.sign_pkcs1_sha1(&to_sign);
+    let mut sig_hdr = Vec::with_capacity(2 + raw_sig.len());
+    sig_hdr.extend_from_slice(&[0x01, 0x01]);
+    sig_hdr.extend_from_slice(&raw_sig);
+
+    let b64 = base64::engine::general_purpose::STANDARD;
+    vec![
+        ("x-id-sig".into(), b64.encode(&sig_hdr)),
+        ("x-id-nonce".into(), b64.encode(nonce)),
+        ("x-id-cert".into(), b64.encode(cert_der)),
+        ("x-id-self-uri".into(), self_uri.to_owned()),
+        ("x-push-token".into(), b64.encode(push_token)),
+        ("x-protocol-version".into(), "1640".into()),
+        (
+            "user-agent".into(),
+            format!("com.apple.madrid-lookup {}", crate::ids::device_ua()),
+        ),
+        ("x-required-for-message".into(), "true".into()),
+        ("x-result-expected".into(), "true".into()),
+    ]
+}
+
+/// Parse an `id-query` response plist into [`DeviceTarget`] entries, enforcing
+/// the PQ3 no-downgrade invariant.
+pub fn parse_id_query_response(plist_bytes: &[u8]) -> Result<Vec<DeviceTarget>> {
+    let val: plist::Value = plist::from_bytes(plist_bytes)
+        .map_err(|e| IMessageError::Plist(format!("id-query response plist: {e}")))?;
+    let root = val
+        .as_dictionary()
+        .ok_or_else(|| IMessageError::Plist("id-query response not a dict".into()))?;
+    if let Some(status) = root.get("status").and_then(plist::Value::as_signed_integer) {
+        if status != 0 {
+            return Err(IMessageError::Ids(format!("id-query status {status}")));
+        }
+    }
+    let Some(results) = root.get("results").and_then(plist::Value::as_dictionary) else {
+        return Ok(Vec::new());
+    };
+
+    let mut targets = Vec::new();
+    for (uri, entry_val) in results {
+        let Some(entry) = entry_val.as_dictionary() else {
+            continue;
+        };
+        let Some(idents) = entry.get("identities").and_then(plist::Value::as_array) else {
+            continue;
+        };
+        for ident_val in idents {
+            let Some(ident) = ident_val.as_dictionary() else {
+                continue;
+            };
+            let Some(push_token) = ident.get("push-token").and_then(plist::Value::as_data) else {
+                continue;
+            };
+            let session_token = ident
+                .get("session-token")
+                .and_then(plist::Value::as_data)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default();
+            let Some(cd) = ident.get("client-data").and_then(plist::Value::as_dictionary) else {
+                continue;
+            };
+            let Some(legacy_der) = cd
+                .get("public-message-identity-key")
+                .and_then(plist::Value::as_data)
+            else {
+                continue;
+            };
+            let Ok(identity) = IdsPublicIdentity::decode(legacy_der) else {
+                continue;
+            };
+
+            let capabilities = parse_peer_capabilities(cd);
+            let linked_uris = ident
+                .get("linkedURIs")
+                .or_else(|| ident.get("uris"))
+                .and_then(plist::Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(plist::Value::as_string)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut ngm_pub: Option<NgmDevicePublic> = None;
+            let mut tetra_bundle: Option<TetraPrekeyBundle> = None;
+
+            let dev_pub_blob = ident
+                .get("kt-loggable-data")
+                .and_then(plist::Value::as_data)
+                .or_else(|| cd.get("kt-loggable-data").and_then(plist::Value::as_data))
+                .or_else(|| {
+                    cd.get("ngm-message-protection-public-data-registered")
+                        .and_then(plist::Value::as_data)
+                });
+
+            if let (Some(prekey_blob), Some(dev_pub_blob)) = (
+                cd.get("public-message-ngm-device-prekey-data-key")
+                    .and_then(plist::Value::as_data),
+                dev_pub_blob,
+            ) {
+                let Ok((dev_pub, advertised_ver)) = parse_kt_loggable_device_identity(dev_pub_blob)
+                    .or_else(|_| parse_public_device_identity(dev_pub_blob))
+                else {
+                    if TetraPrekeyBundle::prekey_data_is_tetra(prekey_blob) {
+                        // No-downgrade invariant: skip device on bad PQ3 identity.
+                        continue;
+                    }
+                    targets.push(DeviceTarget {
+                        participant: uri.clone(),
+                        push_token: push_token.to_vec(),
+                        session_token,
+                        identity,
+                        ngm: None,
+                        tetra: None,
+                        capabilities,
+                        linked_uris,
+                    });
+                    continue;
+                };
+
+                if TetraPrekeyBundle::prekey_data_is_tetra(prekey_blob) {
+                    match TetraPrekeyBundle::parse_prekey_data_with_version(
+                        prekey_blob,
+                        &dev_pub,
+                        advertised_ver,
+                    )
+                    .or_else(|_| TetraPrekeyBundle::parse_prekey_data(prekey_blob, &dev_pub))
+                    {
+                        Ok(bundle) => {
+                            let ver = Some(bundle.tetra_version);
+                            tetra_bundle = Some(bundle);
+                            if let Ok(cl) = parse_classical_prekey_data(prekey_blob, &dev_pub) {
+                                ngm_pub = Some(NgmDevicePublic {
+                                    device_public: dev_pub,
+                                    prekey_public: cl.prekey_public,
+                                    prekey_timestamp_bits: cl.timestamp_bits,
+                                    prekey_signature: cl.prekey_signature,
+                                    tetra_version: ver.or(advertised_ver),
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            // No-downgrade invariant: peer advertised PQ3 and verification failed -> skip!
+                            continue;
+                        }
+                    }
+                } else if let Ok(cl) = parse_classical_prekey_data(prekey_blob, &dev_pub) {
+                    ngm_pub = Some(NgmDevicePublic {
+                        device_public: dev_pub,
+                        prekey_public: cl.prekey_public,
+                        prekey_timestamp_bits: cl.timestamp_bits,
+                        prekey_signature: cl.prekey_signature,
+                        tetra_version: advertised_ver,
+                    });
+                }
+            }
+
+            targets.push(DeviceTarget {
+                participant: uri.clone(),
+                push_token: push_token.to_vec(),
+                session_token,
+                identity,
+                ngm: ngm_pub,
+                tetra: tetra_bundle,
+                capabilities,
+                linked_uris,
+            });
+        }
+    }
+    Ok(targets)
+}
+
+fn parse_peer_capabilities(cd: &plist::Dictionary) -> PeerCapabilities {
+    let flag = |k: &str| {
+        cd.get(k)
+            .and_then(|v| {
+                v.as_boolean()
+                    .or_else(|| v.as_unsigned_integer().map(|n| n != 0))
+            })
+            .unwrap_or(false)
+    };
+    PeerCapabilities {
+        ngm_version: cd
+            .get("public-message-identity-ngm-version")
+            .or_else(|| cd.get("ngm-version"))
+            .and_then(plist::Value::as_unsigned_integer),
+        ec_version: cd
+            .get("public-message-identity-ec-version")
+            .or_else(|| cd.get("ec-version"))
+            .and_then(plist::Value::as_unsigned_integer),
+        kt_version: cd
+            .get("kt-version")
+            .and_then(plist::Value::as_unsigned_integer),
+        supports_ack_v1: flag("supports-ack-v1"),
+        supports_emoji_tapbacks: flag("supports-emoji-tapbacks")
+            || flag("supports-emoji-tapbacks-v1"),
+        supports_typing: flag("supports-typing") || flag("supports-typing-indicator"),
+        supports_certified_delivery: flag("supports-certified-delivery-version-v1")
+            || flag("supports-certified-delivery-v1"),
+        supports_media_v2: flag("supports-media-v2"),
+        supports_balloons: flag("supports-balloons") || flag("supports-balloon-payloads"),
+        supports_send_later: flag("supports-send-later") || flag("supports-send-later-v1"),
+    }
+}
+
+fn parse_private_ids_control(payload: &[u8]) -> Option<ReceivedEvent> {
+    let val: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    let cmd = val
+        .get("c")
+        .or_else(|| val.get("command"))
+        .and_then(serde_json::Value::as_u64)?;
+    if matches!(cmd, 32 | 34 | 66) {
+        Some(ReceivedEvent::RegistrationRefreshRequired { command: cmd })
+    } else {
+        None
+    }
+}
+
+fn validate_mmcs_url(url: &str, allow_insecure_http: bool) -> Result<()> {
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else if allow_insecure_http {
+        url.strip_prefix("http://")
+            .ok_or_else(|| IMessageError::Network(format!("invalid MMCS URL '{url}'")))?
+    } else {
+        return Err(IMessageError::Network(format!(
+            "refusing non-HTTPS MMCS URL '{url}'"
+        )));
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = host_port.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let allowed = host == "apple.com"
+        || host.ends_with(".apple.com")
+        || host == "icloud.com"
+        || host.ends_with(".icloud.com")
+        || host == "icloud-content.com"
+        || host.ends_with(".icloud-content.com")
+        || host == "mzstatic.com"
+        || host.ends_with(".mzstatic.com")
+        || (allow_insecure_http && (host == "127.0.0.1" || host == "localhost"));
+    if !allowed {
+        return Err(IMessageError::Network(format!(
+            "refusing MMCS download from non-Apple host '{host}'"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bplist_roundtrip_all_types() {
+        let root = BValue::Dict(vec![
+            ("b_false".into(), BValue::Bool(false)),
+            ("b_true".into(), BValue::Bool(true)),
+            ("u_small".into(), BValue::UInt(42)),
+            ("u_big".into(), BValue::UInt(u64::MAX - 7)),
+            ("i_neg".into(), BValue::Int(-123_456)),
+            ("real".into(), BValue::Real(3.25)),
+            ("ascii".into(), BValue::str("hello world")),
+            ("unicode".into(), BValue::str("hello 🌍🔥")),
+            ("data".into(), BValue::data(&[0xde, 0xad, 0xbe, 0xef])),
+            ("uid".into(), BValue::Uid(7)),
+            (
+                "arr".into(),
+                BValue::Array(vec![BValue::str("a"), BValue::UInt(1)]),
+            ),
+        ]);
+        let bytes = write_bplist(&root);
+        assert!(bytes.starts_with(b"bplist00"));
+        let decoded: plist::Value = plist::from_bytes(&bytes).unwrap();
+        let d = decoded.as_dictionary().unwrap();
+        assert_eq!(d.get("b_false").and_then(plist::Value::as_boolean), Some(false));
+        assert_eq!(d.get("b_true").and_then(plist::Value::as_boolean), Some(true));
+        assert_eq!(d.get("u_small").and_then(plist::Value::as_unsigned_integer), Some(42));
+        assert_eq!(
+            d.get("u_big").and_then(plist::Value::as_unsigned_integer),
+            Some(u64::MAX - 7)
+        );
+        assert_eq!(d.get("i_neg").and_then(plist::Value::as_signed_integer), Some(-123_456));
+        assert_eq!(d.get("ascii").and_then(plist::Value::as_string), Some("hello world"));
+        assert_eq!(d.get("unicode").and_then(plist::Value::as_string), Some("hello 🌍🔥"));
+        assert_eq!(d.get("data").and_then(plist::Value::as_data), Some(&[0xde, 0xad, 0xbe, 0xef][..]));
+        assert_eq!(d.get("uid").and_then(plist::Value::as_uid).map(|u| u.get()), Some(7));
+    }
+
+    #[test]
+    fn oaep_sha1_and_gzip_roundtrip_and_bounds() {
+        let seed = [0x11u8; 20];
+        let em = oaep_sha1_encode(b"secret key material", &seed, 160).unwrap();
+        assert_eq!(em.len(), 160);
+        assert_eq!(oaep_sha1_decode(&em).unwrap(), b"secret key material");
+        let mut tampered = em;
+        tampered[100] ^= 0x01;
+        assert!(oaep_sha1_decode(&tampered).is_err());
+
+        let gz = gzip_compress(b"madrid inner plist").unwrap();
+        assert_eq!(gzip_decompress(&gz).unwrap(), b"madrid inner plist");
+        assert!(gzip_decompress(b"not-gzip").is_err());
+    }
+
+    #[test]
+    fn legacy_pair_identity_is_249_bytes_and_seals_opens() {
+        let alice = IdsMessageIdentity::generate().unwrap();
+        let bob = IdsMessageIdentity::generate().unwrap();
+
+        let alice_der = alice.encode_public();
+        assert_eq!(alice_der.len(), 249);
+        // Apple's IDS PublicIdentity uses context-specific primitive tags [1] (0x81) and [2] (0x82).
+        let (seq_tag, (s0, _), _) = der_read_tlv(&alice_der, 0).unwrap();
+        assert_eq!(seq_tag, 0x30);
+        let (tag1, _, next) = der_read_tlv(&alice_der, s0).unwrap();
+        let (tag2, _, _) = der_read_tlv(&alice_der, next).unwrap();
+        assert_eq!(tag1, 0x81);
+        assert_eq!(tag2, 0x82);
+        let alice_pub = IdsPublicIdentity::decode(&alice_der).unwrap();
+        assert_eq!(alice_pub.encode(), alice_der);
+
+        // Reload from PKCS#8 + PKCS#1 DER preserves exact public identity.
+        let alice_reloaded =
+            IdsMessageIdentity::from_der(alice.signing_pkcs8(), &alice.encryption_pkcs1()).unwrap();
+        assert_eq!(alice_reloaded.encode_public(), alice_der);
+
+        // Short message (< 100 bytes) and long message (> 100 bytes).
+        for msg in [b"short".as_slice(), &[0x42u8; 250]] {
+            let ct = pair_encrypt(&alice, &bob.public_identity(), msg).unwrap();
+            let pt = pair_decrypt(&bob, &alice_pub, &ct).unwrap();
+            assert_eq!(pt, msg);
+
+            // Tampering fails ECDSA verification.
+            let mut bad = ct.clone();
+            bad[10] ^= 0x01;
+            assert!(pair_decrypt(&bob, &alice_pub, &bad).is_err());
+        }
+    }
+
+    #[test]
+    fn immessage_xml_uncompressed_vs_text_gzipped() {
+        let msg = IMMessage::new_text(
+            "hello",
+            vec!["mailto:a@example.com".into(), "mailto:b@example.com".into()],
+            "mailto:b@example.com".into(),
+        );
+        let wire = msg.to_inner_payload().unwrap();
+        assert!(wire.starts_with(&[0x1f, 0x8b]), "plain text must be gzipped");
+
+        let att = AttachmentXml {
+            name: "a.png".into(),
+            mmcs_url: "https://p1-content.icloud.com/x".into(),
+            mmcs_owner: "O".into(),
+            signature: vec![0x81, 0x01],
+            decryption_key: [0x22; 32],
+            file_size: 10,
+            ..Default::default()
+        };
+        let att_msg = IMMessage::new_attachments(
+            vec![att],
+            Some("pic"),
+            vec!["mailto:a@example.com".into()],
+            "mailto:a@example.com".into(),
+        );
+        let att_wire = att_msg.to_inner_payload().unwrap();
+        assert!(
+            att_wire.starts_with(b"bplist00"),
+            "XML attachment payload must NOT be gzipped"
+        );
+    }
+
+    #[test]
+    fn id_query_enforces_pq3_no_downgrade_invariant() {
+        let dev_legacy = IdsMessageIdentity::generate().unwrap();
+        let dev_ngm = NgmIdentity::generate().unwrap();
+        let mut bad_prekey = dev_ngm.build_prekey_data().unwrap();
+        bad_prekey[60] ^= 0xff; // corrupt PQ3/classical prekey signature
+
+        let mut cd = plist::Dictionary::new();
+        cd.insert(
+            "public-message-identity-key".into(),
+            plist::Value::Data(dev_legacy.encode_public()),
+        );
+        cd.insert(
+            "public-message-ngm-device-prekey-data-key".into(),
+            plist::Value::Data(bad_prekey),
+        );
+        cd.insert(
+            "ngm-message-protection-public-data-registered".into(),
+            plist::Value::Data(dev_ngm.public_device_identity()),
+        );
+
+        let mut ident = plist::Dictionary::new();
+        ident.insert("push-token".into(), plist::Value::Data(vec![0xAA; 32]));
+        ident.insert("session-token".into(), plist::Value::Data(vec![1, 2, 3]));
+        ident.insert("client-data".into(), plist::Value::Dictionary(cd));
+
+        let mut uri_entry = plist::Dictionary::new();
+        uri_entry.insert(
+            "identities".into(),
+            plist::Value::Array(vec![plist::Value::Dictionary(ident)]),
+        );
+        let mut results = plist::Dictionary::new();
+        results.insert(
+            "mailto:peer@example.com".into(),
+            plist::Value::Dictionary(uri_entry),
+        );
+        let mut root = plist::Dictionary::new();
+        root.insert("results".into(), plist::Value::Dictionary(results));
+        let mut bytes = Vec::new();
+        plist::to_writer_binary(&mut bytes, &plist::Value::Dictionary(root)).unwrap();
+
+        let parsed = parse_id_query_response(&bytes).unwrap();
+        assert!(
+            parsed.is_empty(),
+            "device with corrupted PQ3 prekey must be skipped, never downgraded"
+        );
+    }
+
+    #[test]
+    fn id_query_parses_kt_loggable_data_and_valid_pq3_prekey() {
+        let dev_legacy = IdsMessageIdentity::generate().unwrap();
+        let dev_ngm = NgmIdentity::generate().unwrap();
+        let prekey = dev_ngm.build_prekey_data().unwrap();
+        let kt = dev_ngm.kt_loggable_data().unwrap();
+
+        let mut cd = plist::Dictionary::new();
+        cd.insert(
+            "public-message-identity-key".into(),
+            plist::Value::Data(dev_legacy.encode_public()),
+        );
+        cd.insert(
+            "public-message-ngm-device-prekey-data-key".into(),
+            plist::Value::Data(prekey),
+        );
+
+        let mut ident = plist::Dictionary::new();
+        ident.insert("push-token".into(), plist::Value::Data(vec![0xBB; 32]));
+        ident.insert("session-token".into(), plist::Value::Data(vec![4, 5, 6]));
+        ident.insert("kt-loggable-data".into(), plist::Value::Data(kt));
+        ident.insert("client-data".into(), plist::Value::Dictionary(cd));
+
+        let mut uri_entry = plist::Dictionary::new();
+        uri_entry.insert(
+            "identities".into(),
+            plist::Value::Array(vec![plist::Value::Dictionary(ident)]),
+        );
+        let mut results = plist::Dictionary::new();
+        results.insert(
+            "mailto:peer@example.com".into(),
+            plist::Value::Dictionary(uri_entry),
+        );
+        let mut root = plist::Dictionary::new();
+        root.insert("results".into(), plist::Value::Dictionary(results));
+        let mut bytes = Vec::new();
+        plist::to_writer_binary(&mut bytes, &plist::Value::Dictionary(root)).unwrap();
+
+        let parsed = parse_id_query_response(&bytes).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let ngm = parsed[0].ngm.as_ref().expect("ngm identity parsed from kt-loggable-data");
+        assert_eq!(ngm.device_public, dev_ngm.device_public_compact());
+        assert_eq!(ngm.tetra_version, Some(crate::ngm::DEFAULT_TETRA_VERSION));
+        assert!(parsed[0].tetra.is_some());
+    }
+
+    #[test]
+    fn id_query_surfaces_nonzero_status_error() {
+        let mut root = plist::Dictionary::new();
+        root.insert("status".into(), plist::Value::Integer(6005i64.into()));
+        let mut bytes = Vec::new();
+        plist::to_writer_binary(&mut bytes, &plist::Value::Dictionary(root)).unwrap();
+        let err = parse_id_query_response(&bytes).unwrap_err();
+        assert!(err.to_string().contains("6005"), "unexpected error: {err}");
+    }
+}

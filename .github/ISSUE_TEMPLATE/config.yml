@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report (Private)
+    url: https://github.com/ehmo/imsg/security/advisories/new
+    about: Report cryptographic, credential, or security vulnerabilities privately instead of opening a public issue.
+  - name: Protocol Cookbook & Troubleshooting
+    url: https://github.com/ehmo/imsg/blob/main/docs/13-setup-and-baa-helper-guide.md
+    about: Check setup steps, BAA signer instructions, and common IDS/APNs error fixes before opening an issue.

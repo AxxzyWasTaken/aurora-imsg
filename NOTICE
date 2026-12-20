@@ -1,0 +1,53 @@
+imsg - Third-Party Attribution and Asset Notice
+===============================================
+
+This file lists third-party code, lookup tables, license text, certificates,
+and libraries used in `imsg`.
+
+1. open-madrid (Apache License, Version 2.0)
+--------------------------------------------
+https://github.com/fenleon/open-madrid
+
+The offline ClearADI provisioning/OTP algorithms, direct NAC v5 signing logic,
+and precomputed constant lookup tables in `imsg` are ported from `open-madrid`:
+
+  - `src/adi_otp_direct.rs`
+  - `src/adi_provision_direct.rs`
+  - `src/adi_tables.rs`
+  - `src/nac_direct.rs`
+  - `src/nac_sign_direct.rs`
+  - `src/nacclean/clearadi_tables.bin`
+  - `src/nacclean/clearadi_consts.bin`
+  - `src/nacclean/nac_init_tables.bin`
+  - `src/nacclean/nac_sign_tables0.bin`
+  - `src/nacclean/nac_sign_tables1.bin`
+  - `src/nacclean/nac_p_prog.bin`
+  - `src/nacclean/nac_p_consts.bin`
+
+These portions remain subject to the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0).
+
+2. MIT + NO CLAUDE License (MITNC-1.0)
+--------------------------------------
+https://github.com/the-shop/mitnc
+
+The license text in `LICENSE` is taken from `the-shop/mitnc`.
+
+3. Apple Public Root Certificates
+---------------------------------
+
+  - `src/adi_apple_root.pem`: Apple Root CA certificate.
+  - `src/escrow_certs/*.crt`: Apple Escrow Service Root CA certificates
+    (serials 100, 101, 102, 103, 300, 500, 510, 600, and 610), extracted
+    directly from macOS `dyld_shared_cache`.
+
+4. Open-Source Rust Crates (`Cargo.toml`)
+-----------------------------------------
+
+`imsg` links against third-party Rust crates including RustCrypto (`ml-kem`,
+`aes`, `aes-gcm`, `aes-siv`, `cbc`, `sha2`, `sha1`, `hmac`, `pbkdf2`,
+`zeroize`), `ring`, `rustls`, `rustls-pemfile`, `webpki-roots`, `ureq`,
+`prost`, `prost-build`, `plist`, `serde`, `serde_json`, `flate2`,
+`num-bigint`, `num-traits`, `base64`, `hex`, `rand`, `thiserror`, `log`,
+`wasm-bindgen`, and `getrandom`. Each crate remains under its respective
+license.

@@ -1,0 +1,835 @@
+//! Persistent local client store for conversations, deduplicated messages,
+//! edit/unsend/reaction/receipt history, attachments, peer target caches,
+//! per-zone CloudKit sync tokens, and E2E messaging ratchet state.
+//!
+//! # Security & Durability
+//!
+//! - The store directory is created with mode `0700` on Unix.
+//! - State files are written atomically via `O_EXCL` (`create_new(true)`) temp
+//!   files with mode `0600`, `sync_all`, and atomic rename so crashes never
+//!   leave truncated or world-readable state.
+//! - Temporary serialized buffers are zeroized after write/read.
+
+use crate::error::{IMessageError, Result};
+use crate::ids::IdsServerBag;
+use crate::messages::{DeviceTarget, Messenger, PeerCapabilities, ReceivedEvent};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+const STORE_SCHEMA_VERSION: u32 = 1;
+const STORE_FILENAME: &str = "store.json";
+
+/// Attachment reference persisted on a [`StoredMessage`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredAttachment {
+    pub guid: String,
+    pub filename: Option<String>,
+    pub mime_type: Option<String>,
+    pub uti: Option<String>,
+    pub mmcs_url: Option<String>,
+    pub mmcs_owner: Option<String>,
+    pub size: Option<u64>,
+    pub local_path: Option<String>,
+}
+
+/// Tapback reaction entry attached to a [`StoredMessage`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredReaction {
+    pub sender: Option<String>,
+    pub reaction_label: String,
+    pub part_index: u64,
+    pub removed: bool,
+    pub timestamp_ns: Option<u64>,
+}
+
+/// Edit history entry attached to a [`StoredMessage`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredEdit {
+    pub text: String,
+    pub part_index: u64,
+    pub timestamp_ns: Option<u64>,
+}
+
+/// Deduplicated iMessage record persisted in [`LocalStore`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredMessage {
+    pub guid: String,
+    pub chat_id: String,
+    pub sender: String,
+    pub text: Option<String>,
+    pub subject: Option<String>,
+    pub timestamp_ns: Option<u64>,
+    pub is_from_me: bool,
+    pub verified: Option<bool>,
+    pub reply_to_guid: Option<String>,
+    pub effect_id: Option<String>,
+    pub is_audio_message: bool,
+    pub attachments: Vec<StoredAttachment>,
+    pub reactions: Vec<StoredReaction>,
+    pub edits: Vec<StoredEdit>,
+    pub unsent: bool,
+    pub delivered_by: Vec<String>,
+    pub read_by: Vec<String>,
+    pub played_by: Vec<String>,
+}
+
+/// Conversation / chat thread state persisted in [`LocalStore`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredConversation {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub participants: Vec<String>,
+    pub group_version: Option<u64>,
+    pub group_photo_guid: Option<String>,
+    pub last_message_ns: Option<u64>,
+    pub unread_count: u64,
+}
+
+/// Serializable contact device metadata cached from IDS queries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPeerDevice {
+    pub participant: String,
+    pub push_token_hex: String,
+    pub session_token_hex: String,
+    pub supports_tetra: bool,
+    pub supports_ngm: bool,
+    pub capabilities: StoredCapabilities,
+    pub linked_uris: Vec<String>,
+    pub updated_at_s: u64,
+}
+
+/// Serializable copy of [`PeerCapabilities`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredCapabilities {
+    pub ngm_version: Option<u64>,
+    pub ec_version: Option<u64>,
+    pub kt_version: Option<u64>,
+    pub supports_ack_v1: bool,
+    pub supports_emoji_tapbacks: bool,
+    pub supports_typing: bool,
+    pub supports_certified_delivery: bool,
+    pub supports_media_v2: bool,
+    pub supports_balloons: bool,
+    pub supports_send_later: bool,
+}
+
+impl From<&PeerCapabilities> for StoredCapabilities {
+    fn from(c: &PeerCapabilities) -> Self {
+        Self {
+            ngm_version: c.ngm_version,
+            ec_version: c.ec_version,
+            kt_version: c.kt_version,
+            supports_ack_v1: c.supports_ack_v1,
+            supports_emoji_tapbacks: c.supports_emoji_tapbacks,
+            supports_typing: c.supports_typing,
+            supports_certified_delivery: c.supports_certified_delivery,
+            supports_media_v2: c.supports_media_v2,
+            supports_balloons: c.supports_balloons,
+            supports_send_later: c.supports_send_later,
+        }
+    }
+}
+
+/// Serialized E2E messenger ratchet & counter snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredMessengerState {
+    pub ec_counters: String,
+    pub ec_recv_windows: String,
+    pub tetra_sessions: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoreData {
+    schema_version: u32,
+    conversations: BTreeMap<String, StoredConversation>,
+    messages: BTreeMap<String, StoredMessage>,
+    /// Per-zone CloudKit sync tokens (zone name -> base64 token bytes).
+    sync_tokens_b64: BTreeMap<String, String>,
+    /// Cached peer devices keyed by participant URI.
+    peer_devices: BTreeMap<String, Vec<StoredPeerDevice>>,
+    /// Serialized NGM/Tetra ratchet state.
+    messenger_state: Option<StoredMessengerState>,
+    /// Cached IDS server bag.
+    ids_bag: Option<IdsServerBag>,
+    /// Registration renewal timestamps (unix seconds).
+    registration_registered_at_s: Option<u64>,
+    registration_renew_at_s: Option<u64>,
+    /// Persistent conversation `group_id` UUIDs keyed by canonical sorted
+    /// participant list so 1:1 and group threads stay unified across restarts.
+    #[serde(default)]
+    thread_group_ids: BTreeMap<String, String>,
+}
+
+impl Default for StoreData {
+    fn default() -> Self {
+        Self {
+            schema_version: STORE_SCHEMA_VERSION,
+            conversations: BTreeMap::new(),
+            messages: BTreeMap::new(),
+            sync_tokens_b64: BTreeMap::new(),
+            peer_devices: BTreeMap::new(),
+            messenger_state: None,
+            ids_bag: None,
+            registration_registered_at_s: None,
+            registration_renew_at_s: None,
+            thread_group_ids: BTreeMap::new(),
+        }
+    }
+}
+
+/// Persistent local store backed by an atomic `0600` JSON file inside a `0700`
+/// state directory.
+pub struct LocalStore {
+    dir: PathBuf,
+    data: StoreData,
+}
+
+impl LocalStore {
+    /// Resolve the default state directory: `LIVE_STATE_DIR`, else
+    /// `$XDG_DATA_HOME/imsg`, else `$HOME/.local/share/imsg`. Never defaults
+    /// to `/tmp`.
+    pub fn default_state_dir() -> Result<PathBuf> {
+        if let Ok(explicit) = std::env::var("LIVE_STATE_DIR") {
+            if !explicit.trim().is_empty() {
+                return Ok(PathBuf::from(explicit));
+            }
+        }
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.trim().is_empty() {
+                return Ok(PathBuf::from(xdg).join("imsg"));
+            }
+        }
+        let home = std::env::var("HOME")
+            .map_err(|_| IMessageError::Storage("HOME unset; set LIVE_STATE_DIR".into()))?;
+        Ok(PathBuf::from(home).join(".local").join("share").join("imsg"))
+    }
+
+    /// Open (or initialize) a [`LocalStore`] in `dir`. Ensures `dir` exists
+    /// with mode `0700` on Unix.
+    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        ensure_dir_0700(&dir)?;
+        let path = dir.join(STORE_FILENAME);
+        let data = match std::fs::read_to_string(&path) {
+            Ok(mut raw) => {
+                let parsed: StoreData = serde_json::from_str(&raw)
+                    .map_err(|e| IMessageError::Storage(format!("store decode: {e}")))?;
+                zeroize::Zeroize::zeroize(&mut raw);
+                parsed
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoreData::default(),
+            Err(e) => return Err(IMessageError::Storage(format!("store read: {e}"))),
+        };
+        Ok(Self { dir, data })
+    }
+
+    /// Directory owning this store.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Persist all store state atomically (`0600` temp file + fsync + rename).
+    pub fn save(&self) -> Result<()> {
+        ensure_dir_0700(&self.dir)?;
+        let mut text = serde_json::to_string_pretty(&self.data)
+            .map_err(|e| IMessageError::Storage(format!("store encode: {e}")))?;
+        let res = write_atomic_0600(&self.dir.join(STORE_FILENAME), text.as_bytes());
+        zeroize::Zeroize::zeroize(&mut text);
+        res
+    }
+
+    /// Insert or update a message (deduplicated by `guid`). Returns `true` if
+    /// this was a new message GUID, `false` if it updated/deduplicated an
+    /// existing one.
+    pub fn upsert_message(&mut self, msg: StoredMessage) -> bool {
+        let guid = msg.guid.to_uppercase();
+        let is_new = !self.data.messages.contains_key(&guid);
+        let chat_id = msg.chat_id.clone();
+        let ts = msg.timestamp_ns;
+        let is_from_me = msg.is_from_me;
+        let sender = msg.sender.clone();
+
+        let conv = self
+            .data
+            .conversations
+            .entry(chat_id.clone())
+            .or_insert_with(|| StoredConversation {
+                id: chat_id,
+                ..Default::default()
+            });
+        if !sender.is_empty() && !conv.participants.contains(&sender) {
+            conv.participants.push(sender);
+        }
+        if let Some(t) = ts {
+            if conv.last_message_ns.map_or(true, |prev| t > prev) {
+                conv.last_message_ns = Some(t);
+            }
+        }
+        if is_new && !is_from_me {
+            conv.unread_count = conv.unread_count.saturating_add(1);
+        }
+        let mut stored = msg;
+        stored.guid = guid.clone();
+        self.data.messages.insert(guid, stored);
+        is_new
+    }
+
+    /// Apply an incoming [`ReceivedEvent`] from [`Messenger::poll_messages`]
+    /// into local conversation/message/receipt state. Returns `true` when the
+    /// store mutated.
+    pub fn apply_event(&mut self, event: &ReceivedEvent) -> bool {
+        match event {
+            ReceivedEvent::Message {
+                msg,
+                sender,
+                verified,
+                ..
+            } => {
+                let chat_id = if !msg.group_id.is_empty() && msg.participants.len() > 2 {
+                    msg.group_id.clone()
+                } else {
+                    sender.clone()
+                };
+                let attachments = msg
+                    .attachments
+                    .iter()
+                    .map(|a| StoredAttachment {
+                        guid: a.name.clone(),
+                        filename: Some(a.name.clone()),
+                        mime_type: a.mime_type.clone(),
+                        uti: a.uti_type.clone(),
+                        mmcs_url: Some(a.mmcs_url.clone()),
+                        mmcs_owner: Some(a.mmcs_owner.clone()),
+                        size: Some(a.file_size),
+                        local_path: None,
+                    })
+                    .collect();
+                let stored = StoredMessage {
+                    guid: msg.id.to_uppercase(),
+                    chat_id: chat_id.clone(),
+                    sender: sender.clone(),
+                    text: if msg.text.is_empty() {
+                        None
+                    } else {
+                        Some(msg.text.clone())
+                    },
+                    subject: msg.subject.clone(),
+                    timestamp_ns: None,
+                    is_from_me: false,
+                    verified: *verified,
+                    reply_to_guid: msg.reply_to_guid.clone(),
+                    effect_id: msg.effect.clone(),
+                    is_audio_message: msg.is_audio_message,
+                    attachments,
+                    ..Default::default()
+                };
+                self.upsert_message(stored);
+                if let Some(name) = &msg.group_name {
+                    if let Some(conv) = self.data.conversations.get_mut(&chat_id) {
+                        conv.display_name = Some(name.clone());
+                    }
+                }
+                if msg.group_version > 0 {
+                    if let Some(conv) = self.data.conversations.get_mut(&chat_id) {
+                        conv.group_version = Some(msg.group_version);
+                    }
+                }
+                true
+            }
+            ReceivedEvent::Reaction { payload, meta } => {
+                let key = payload.target_guid.to_uppercase();
+                if let Some(m) = self.data.messages.get_mut(&key) {
+                    m.reactions.push(StoredReaction {
+                        sender: meta.sender.clone(),
+                        reaction_label: format!("{:?}", payload.reaction),
+                        part_index: payload.target_part.unwrap_or(0),
+                        removed: !payload.enable,
+                        timestamp_ns: meta.timestamp_ns,
+                    });
+                    return true;
+                }
+                false
+            }
+            ReceivedEvent::Edit { payload, meta } => {
+                let key = payload.target_guid.to_uppercase();
+                if let Some(m) = self.data.messages.get_mut(&key) {
+                    m.text = Some(payload.new_text.clone());
+                    m.edits.push(StoredEdit {
+                        text: payload.new_text.clone(),
+                        part_index: payload.part_index,
+                        timestamp_ns: meta.timestamp_ns,
+                    });
+                    return true;
+                }
+                false
+            }
+            ReceivedEvent::Unsend { payload, .. } => {
+                let key = payload.target_guid.to_uppercase();
+                if let Some(m) = self.data.messages.get_mut(&key) {
+                    m.unsent = true;
+                    m.text = None;
+                    return true;
+                }
+                false
+            }
+            ReceivedEvent::Rename { payload, meta } => {
+                let chat_id = payload
+                    .sender_guid
+                    .clone()
+                    .or_else(|| meta.sender.clone())
+                    .unwrap_or_else(|| "group".into());
+                let conv = self
+                    .data
+                    .conversations
+                    .entry(chat_id.clone())
+                    .or_insert_with(|| StoredConversation {
+                        id: chat_id,
+                        ..Default::default()
+                    });
+                conv.display_name = Some(payload.new_name.clone());
+                if !payload.participants.is_empty() {
+                    conv.participants = payload.participants.clone();
+                }
+                true
+            }
+            ReceivedEvent::Participants { payload, meta } => {
+                let chat_id = payload
+                    .sender_guid
+                    .clone()
+                    .or_else(|| meta.sender.clone())
+                    .unwrap_or_else(|| "group".into());
+                let conv = self
+                    .data
+                    .conversations
+                    .entry(chat_id.clone())
+                    .or_insert_with(|| StoredConversation {
+                        id: chat_id,
+                        ..Default::default()
+                    });
+                conv.participants = payload.new_participants.clone();
+                conv.group_version = Some(payload.group_version);
+                if let Some(name) = &payload.group_name {
+                    conv.display_name = Some(name.clone());
+                }
+                true
+            }
+            ReceivedEvent::GroupPhoto { payload, meta } => {
+                let chat_id = payload
+                    .group_id
+                    .clone()
+                    .or_else(|| meta.sender.clone())
+                    .unwrap_or_else(|| "group".into());
+                let conv = self
+                    .data
+                    .conversations
+                    .entry(chat_id.clone())
+                    .or_insert_with(|| StoredConversation {
+                        id: chat_id,
+                        ..Default::default()
+                    });
+                conv.group_photo_guid = payload.photo.as_ref().map(|p| p.name.clone());
+                conv.group_version = Some(payload.group_version);
+                true
+            }
+            ReceivedEvent::Delivered { uuid, sender, .. } => {
+                if let Some(u) = uuid {
+                    if let Some(m) = self.data.messages.get_mut(&u.to_uppercase()) {
+                        let who = sender.clone().unwrap_or_else(|| "peer".into());
+                        if !m.delivered_by.contains(&who) {
+                            m.delivered_by.push(who);
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            ReceivedEvent::Read { uuid, sender, .. } => {
+                if let Some(u) = uuid {
+                    if let Some(m) = self.data.messages.get_mut(&u.to_uppercase()) {
+                        let who = sender.clone().unwrap_or_else(|| "peer".into());
+                        if !m.read_by.contains(&who) {
+                            m.read_by.push(who);
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            ReceivedEvent::Played { uuid, sender, .. } => {
+                if let Some(u) = uuid {
+                    if let Some(m) = self.data.messages.get_mut(&u.to_uppercase()) {
+                        let who = sender.clone().unwrap_or_else(|| "peer".into());
+                        if !m.played_by.contains(&who) {
+                            m.played_by.push(who);
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// List all tracked conversations.
+    pub fn conversations(&self) -> Vec<&StoredConversation> {
+        self.data.conversations.values().collect()
+    }
+
+    /// Look up one message by GUID (case-insensitive).
+    pub fn get_message(&self, guid: &str) -> Option<&StoredMessage> {
+        self.data.messages.get(&guid.to_uppercase())
+    }
+
+    /// Return all messages belonging to `chat_id`, ordered by timestamp then GUID.
+    pub fn messages_for_chat(&self, chat_id: &str) -> Vec<&StoredMessage> {
+        let mut list: Vec<&StoredMessage> = self
+            .data
+            .messages
+            .values()
+            .filter(|m| m.chat_id == chat_id)
+            .collect();
+        list.sort_by(|a, b| a.timestamp_ns.cmp(&b.timestamp_ns).then_with(|| a.guid.cmp(&b.guid)));
+        list
+    }
+
+    /// Total stored message count.
+    pub fn message_count(&self) -> usize {
+        self.data.messages.len()
+    }
+
+    /// Mark a conversation read (resets `unread_count` to 0).
+    pub fn mark_chat_read(&mut self, chat_id: &str) {
+        if let Some(c) = self.data.conversations.get_mut(chat_id) {
+            c.unread_count = 0;
+        }
+    }
+
+    /// Save a CloudKit zone continuation token.
+    pub fn set_sync_token(&mut self, zone_name: &str, token: &[u8]) {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(token);
+        self.data.sync_tokens_b64.insert(zone_name.to_string(), b64);
+    }
+
+    /// Load a previously saved CloudKit zone continuation token.
+    pub fn sync_token(&self, zone_name: &str) -> Option<Vec<u8>> {
+        self.data
+            .sync_tokens_b64
+            .get(zone_name)
+            .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+    }
+
+    /// Cache resolved IDS device targets for a set of participants.
+    pub fn cache_peer_targets(&mut self, targets: &[DeviceTarget], now_s: u64) {
+        let mut by_uri: HashMap<String, Vec<StoredPeerDevice>> = HashMap::new();
+        for t in targets {
+            by_uri
+                .entry(t.participant.clone())
+                .or_default()
+                .push(StoredPeerDevice {
+                    participant: t.participant.clone(),
+                    push_token_hex: hex::encode(&t.push_token),
+                    session_token_hex: hex::encode(&t.session_token),
+                    supports_tetra: t.tetra.is_some(),
+                    supports_ngm: t.ngm.is_some(),
+                    capabilities: StoredCapabilities::from(&t.capabilities),
+                    linked_uris: t.linked_uris.clone(),
+                    updated_at_s: now_s,
+                });
+        }
+        for (uri, devs) in by_uri {
+            self.data.peer_devices.insert(uri, devs);
+        }
+    }
+
+    /// Return cached peer device summaries for `participant`.
+    pub fn cached_peer_devices(&self, participant: &str) -> Option<&[StoredPeerDevice]> {
+        self.data.peer_devices.get(participant).map(Vec::as_slice)
+    }
+
+    /// Snapshot NGM counters, replay windows, and Tetra sessions from `messenger`.
+    pub fn snapshot_messenger(&mut self, messenger: &Messenger) -> Result<()> {
+        let tetra_sessions = messenger.dump_tetra_sessions()?;
+        self.data.messenger_state = Some(StoredMessengerState {
+            ec_counters: messenger.dump_ec_counters(),
+            ec_recv_windows: messenger.dump_ec_recv_windows(),
+            tetra_sessions,
+        });
+        Ok(())
+    }
+
+    /// Restore previously snapshotted NGM/Tetra ratchet state into `messenger`.
+    pub fn restore_messenger(&self, messenger: &mut Messenger) -> Result<bool> {
+        let Some(state) = &self.data.messenger_state else {
+            return Ok(false);
+        };
+        messenger.load_ec_counters(&state.ec_counters);
+        messenger.load_ec_recv_windows(&state.ec_recv_windows)?;
+        if !state.tetra_sessions.is_empty() {
+            messenger.load_tetra_sessions(&state.tetra_sessions)?;
+        }
+        Ok(true)
+    }
+
+    /// Cache an `IdsServerBag`.
+    pub fn set_ids_bag(&mut self, bag: IdsServerBag) {
+        self.data.ids_bag = Some(bag);
+    }
+
+    /// Retrieve the cached `IdsServerBag`, if any.
+    pub fn ids_bag(&self) -> Option<&IdsServerBag> {
+        self.data.ids_bag.as_ref()
+    }
+
+    /// Record the IDS registration renewal schedule.
+    pub fn set_registration_schedule(&mut self, registered_at_s: u64, renew_at_s: u64) {
+        self.data.registration_registered_at_s = Some(registered_at_s);
+        self.data.registration_renew_at_s = Some(renew_at_s);
+    }
+
+    /// Return `(registered_at_s, renew_at_s)` if persisted.
+    pub fn registration_schedule(&self) -> Option<(u64, u64)> {
+        Some((
+            self.data.registration_registered_at_s?,
+            self.data.registration_renew_at_s?,
+        ))
+    }
+
+    /// Canonical thread key for a set of participant URIs (lowercased,
+    /// deduplicated, sorted, comma-joined).
+    pub fn thread_key(participants: &[String]) -> String {
+        let mut norm: Vec<String> = participants
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        norm.sort();
+        norm.dedup();
+        norm.join(",")
+    }
+
+    /// Return the persistent `group_id` UUID for `participants`, minting and
+    /// recording a new uppercase UUIDv4 if this thread has not been seen yet.
+    pub fn get_or_create_group_id(&mut self, participants: &[String]) -> String {
+        let key = Self::thread_key(participants);
+        if let Some(existing) = self.data.thread_group_ids.get(&key) {
+            return existing.clone();
+        }
+        let mut b = [0u8; 16];
+        use rand::RngCore as _;
+        rand::rngs::OsRng.fill_bytes(&mut b);
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        let uuid = format!(
+            "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+        );
+        self.data.thread_group_ids.insert(key, uuid.clone());
+        uuid
+    }
+
+    /// Explicitly associate a `group_id` UUID with a participant set.
+    pub fn set_group_id(&mut self, participants: &[String], group_id: &str) {
+        let key = Self::thread_key(participants);
+        self.data
+            .thread_group_ids
+            .insert(key, group_id.to_string());
+    }
+}
+
+fn ensure_dir_0700(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::PermissionsExt;
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| IMessageError::Storage(format!("create store dir: {e}")))?;
+        }
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| IMessageError::Storage(format!("create store dir: {e}")))?;
+    }
+    Ok(())
+}
+
+fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use rand::RngCore;
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut suffix = [0u8; 6];
+        rand::rngs::OsRng.fill_bytes(&mut suffix);
+        let tmp = path.with_extension(format!(
+            "store-{}-{}.tmp",
+            std::process::id(),
+            hex::encode(suffix)
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| IMessageError::Storage(format!("store open tmp: {e}")))?;
+        file.write_all(bytes)
+            .map_err(|e| IMessageError::Storage(format!("store write tmp: {e}")))?;
+        file.sync_all()
+            .map_err(|e| IMessageError::Storage(format!("store sync tmp: {e}")))?;
+        std::fs::rename(&tmp, path)
+            .map_err(|e| IMessageError::Storage(format!("store rename: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+            .map_err(|e| IMessageError::Storage(format!("store write: {e}")))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message_ops::{EditPayload, Reaction, ReactionPayload, RenamePayload, UnsendPayload};
+    use crate::messages::{EventMeta, IMMessage};
+
+    #[test]
+    fn store_persists_events_deduplicates_and_sets_0700_0600() {
+        let dir = std::env::temp_dir().join(format!("imsg-localstore-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = LocalStore::open(&dir).unwrap();
+
+        let msg = IMMessage::new_text(
+            "hello",
+            vec!["mailto:alice@example.com".into(), "mailto:bob@example.com".into()],
+            "mailto:alice@example.com".into(),
+        );
+        let ev = ReceivedEvent::Message {
+            msg: msg.clone(),
+            sender: "mailto:alice@example.com".into(),
+            verified: Some(true),
+            wants_delivered: true,
+        };
+        assert!(store.apply_event(&ev));
+        // Re-applying same GUID deduplicates (message_count stays 1, unread stays 1)
+        assert!(store.apply_event(&ev));
+        assert_eq!(store.message_count(), 1);
+        assert_eq!(store.conversations()[0].unread_count, 1);
+
+        let meta = EventMeta {
+            sender: Some("mailto:bob@example.com".into()),
+            uuid: Some("22222222-2222-4222-8222-222222222222".into()),
+            timestamp_ns: Some(500),
+            verified: Some(true),
+        };
+        assert!(store.apply_event(&ReceivedEvent::Reaction {
+            payload: ReactionPayload {
+                target_guid: msg.id.clone(),
+                target_part: Some(0),
+                target_text: "hello".into(),
+                reaction: Reaction::from_index(0, None).unwrap(),
+                enable: true,
+                participants: vec![],
+                after_guid: None,
+                sender_guid: None,
+                group_name: None,
+                sticker_attachment: None,
+            },
+            meta: meta.clone(),
+        }));
+        assert!(store.apply_event(&ReceivedEvent::Edit {
+            payload: EditPayload {
+                target_guid: msg.id.clone(),
+                new_text: "hello edited".into(),
+                new_html: None,
+                part_index: 0,
+            },
+            meta: meta.clone(),
+        }));
+        assert!(store.apply_event(&ReceivedEvent::Read {
+            uuid: Some(msg.id.clone()),
+            sender: Some("mailto:bob@example.com".into()),
+            timestamp_ns: Some(600),
+        }));
+        assert!(store.apply_event(&ReceivedEvent::Rename {
+            payload: RenamePayload {
+                new_name: "Team".into(),
+                old_name: None,
+                participants: vec![],
+                sender_guid: Some("G1".into()),
+            },
+            meta: meta.clone(),
+        }));
+
+        store.set_sync_token("messageManateeZone", b"tok-123");
+        store.set_registration_schedule(1000, 4600);
+        store.save().unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dmode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            let fmode = std::fs::metadata(dir.join(STORE_FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dmode, 0o700);
+            assert_eq!(fmode, 0o600);
+        }
+
+        let mut reloaded = LocalStore::open(&dir).unwrap();
+        let m = reloaded.get_message(&msg.id).unwrap();
+        assert_eq!(m.text.as_deref(), Some("hello edited"));
+        assert_eq!(m.edits.len(), 1);
+        assert_eq!(m.reactions.len(), 1);
+        assert_eq!(m.read_by, vec!["mailto:bob@example.com"]);
+        assert_eq!(
+            reloaded.sync_token("messageManateeZone").as_deref(),
+            Some(&b"tok-123"[..])
+        );
+        assert_eq!(reloaded.registration_schedule(), Some((1000, 4600)));
+
+        // Unsend clears text and marks unsent
+        assert!(reloaded.apply_event(&ReceivedEvent::Unsend {
+            payload: UnsendPayload {
+                target_guid: msg.id.clone(),
+                part_index: 0,
+            },
+            meta,
+        }));
+        assert!(reloaded.get_message(&msg.id).unwrap().unsent);
+        assert!(reloaded.get_message(&msg.id).unwrap().text.is_none());
+
+        // Persistent group_id is order/case-insensitive and survives reload.
+        let gid1 = reloaded.get_or_create_group_id(&[
+            "mailto:Bob@Example.com".into(),
+            "mailto:alice@example.com".into(),
+        ]);
+        let gid2 = reloaded.get_or_create_group_id(&[
+            "mailto:alice@example.com".into(),
+            "mailto:bob@example.com".into(),
+        ]);
+        assert_eq!(gid1, gid2);
+        reloaded.save().unwrap();
+        let mut reloaded2 = LocalStore::open(&dir).unwrap();
+        assert_eq!(
+            reloaded2.get_or_create_group_id(&[
+                "mailto:bob@example.com".into(),
+                "mailto:alice@example.com".into(),
+            ]),
+            gid1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

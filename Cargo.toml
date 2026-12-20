@@ -1,0 +1,110 @@
+[package]
+name = "imsg"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Pure-Rust iMessage protocol client, CLI, and protocol reimplementation (ADI, GSA, MME, IDS, APNs, PQ3/Tetra, MMCS, CloudKit, Key Transparency)"
+repository = "https://github.com/ehmo/imsg"
+documentation = "https://github.com/ehmo/imsg/tree/main/docs"
+readme = "README.md"
+license-file = "LICENSE"
+keywords = ["imessage", "apns", "pq3", "ids", "protocol"]
+categories = ["command-line-utilities", "network-programming", "cryptography"]
+exclude = [
+    "media/",
+    "Formula/",
+    "scripts/",
+]
+
+[dependencies]
+# Crypto
+sha2 = { version = "0.10", optional = true }
+sha1 = { version = "0.10", optional = true }
+hmac = { version = "0.12", optional = true }
+pbkdf2 = { version = "0.12", optional = true }
+aes = { version = "0.8", optional = true }
+aes-gcm = { version = "0.10", optional = true }
+aes-siv = { version = "0.8", optional = true }
+aes9 = { package = "aes", version = "0.9", optional = true }
+cbc = { version = "0.1", features = ["alloc"], optional = true }
+num-bigint = { version = "0.4", features = ["rand"] }
+num-traits = "0.2"
+ml-kem = "0.2"
+rand = { version = "0.8", optional = true }
+wasm-bindgen = { version = "0.2", optional = true }
+hex = "0.4"
+
+# HTTP & TLS
+ureq = { version = "2", features = ["json", "tls"], default-features = false, optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
+webpki-roots = { version = "0.26", optional = true }
+ring = { version = "0.17", optional = true }
+
+# Serialization
+plist = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+prost = { version = "0.13", optional = true }
+flate2 = { version = "1", default-features = false, features = ["zlib"], optional = true }
+
+# Misc
+thiserror = "1"
+log = "0.4"
+zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
+[build-dependencies]
+prost-build = "0.13"
+
+[lib]
+name = "imsg"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "imsg"
+path = "src/bin/imsg.rs"
+required-features = ["full"]
+
+[[example]]
+name = "send_message"
+path = "examples/send_message.rs"
+required-features = ["full"]
+
+[features]
+default = ["full"]
+full = [
+    "dep:sha2",
+    "sha1",
+    "hmac",
+    "pbkdf2",
+    "aes",
+    "aes-gcm",
+    "aes-siv",
+    "aes9",
+    "cbc",
+    "rand",
+    "ureq",
+    "rustls",
+    "rustls-pemfile",
+    "webpki-roots",
+    "ring",
+    "plist",
+    "prost",
+    "flate2",
+]
+adi-wasm = ["dep:wasm-bindgen", "dep:sha2", "rand"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+
+[profile.dev]
+opt-level = 1
+debug = false
+overflow-checks = true
