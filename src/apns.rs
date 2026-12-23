@@ -25,6 +25,7 @@
 //!    NoStorage (`0x0E`), Flush (`0x0F`), TokenGenerate (`0x11`/`0x12`),
 //!    SetState (`0x14`), and StatusKit ChannelSubscribe/Unsubscribe (`0x1D`).
 
+use crate::aurora_baa::{resolve_socket_path, AuroraBaaClient, BaaProfile};
 use crate::error::{IMessageError, Result};
 use base64::Engine as _;
 use num_bigint::{BigInt, BigUint, Sign};
@@ -35,7 +36,7 @@ use sha2::{Digest as _, Sha256, Sha384};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
@@ -980,21 +981,54 @@ pub(crate) fn parse_cert_pem_or_der(bytes: &[u8]) -> Result<Vec<u8>> {
 /// Signed `x-push-*` authentication material produced by an APNs push identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushSignatureMaterial {
-    /// Raw 32-byte APNs base push token (`x-push-token` hex).
+    /// Raw 32-byte APNs base push token (`x-push-token` base64).
     pub token: Vec<u8>,
-    /// X.509 DER push certificate (`x-push-cert` base64).
+    /// X.509 DER leaf push certificate (`x-push-cert` base64 for single-cert RSA).
     pub cert_der: Vec<u8>,
+    /// Full X.509 DER push certificate chain (`[leaf]` for RSA, `[leaf, intermediate]` for SEP BAA).
+    pub cert_chain_der: Vec<Vec<u8>>,
     /// 17-byte IDS request nonce (`0x01 || u64be(unix_ms) || rand8`).
     pub nonce: Vec<u8>,
-    /// `0x01 0x01 || RSASSA-PKCS1-v1_5-SHA1(signing_payload)`.
+    /// `0x01 0x01 || RSASSA-PKCS1-v1_5-SHA1` (RSA) or `0x01 0x03 || ECDSA-P256-SHA256-DER` (BAA).
     pub signature: Vec<u8>,
 }
 
-/// Persistent APNs push identity: RSA-1024 private key, Albert DER certificate,
+/// Backing private key for an APNs push identity.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PushKey {
+    /// Software RSA-1024/2048 push key (Albert activation or imported key).
+    Rsa(RsaPrivateKey),
+    /// Native Aurora Linux Apple Silicon SEP ECDSA P-256 BAA key (`com.apple.apsd`).
+    AuroraSepBaa {
+        socket_path: PathBuf,
+        cert_chain_der: Vec<Vec<u8>>,
+    },
+}
+
+impl std::fmt::Debug for PushKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rsa(k) => f
+                .debug_struct("PushKey::Rsa")
+                .field("key_bits", &k.bit_len())
+                .finish(),
+            Self::AuroraSepBaa {
+                socket_path,
+                cert_chain_der,
+            } => f
+                .debug_struct("PushKey::AuroraSepBaa")
+                .field("socket_path", socket_path)
+                .field("chain_len", &cert_chain_der.len())
+                .finish(),
+        }
+    }
+}
+
+/// Persistent APNs push identity: RSA or Aurora SEP BAA key, DER certificate,
 /// and 32-byte base push token assigned by `ConnectAck` (`0x08`).
 #[derive(Clone)]
 pub struct PushIdentity {
-    pub key: RsaPrivateKey,
+    pub key: PushKey,
     pub cert_der: Vec<u8>,
     pub token: Vec<u8>,
 }
@@ -1002,7 +1036,7 @@ pub struct PushIdentity {
 impl std::fmt::Debug for PushIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PushIdentity")
-            .field("key_bits", &self.key.bit_len())
+            .field("key", &self.key)
             .field("cert_der_len", &self.cert_der.len())
             .field("token_len", &self.token.len())
             .finish()
@@ -1068,15 +1102,62 @@ pub(crate) fn ft_rsa_sign_with_nonce(
 }
 
 impl PushIdentity {
-    /// Construct a `PushIdentity` from PEM or DER certificate & private key bytes.
+    /// Construct a `PushIdentity` from PEM or DER certificate & RSA private key bytes.
     pub fn from_pem_or_der(cert_bytes: &[u8], key_bytes: &[u8], token: Vec<u8>) -> Result<Self> {
         let cert_der = parse_cert_pem_or_der(cert_bytes)?;
         let key = RsaPrivateKey::from_pem_or_der(key_bytes)?;
         Ok(Self {
-            key,
+            key: PushKey::Rsa(key),
             cert_der,
             token,
         })
+    }
+
+    /// Construct a `PushIdentity` backed by an RSA private key.
+    pub fn from_rsa(key: RsaPrivateKey, cert_der: Vec<u8>, token: Vec<u8>) -> Self {
+        Self {
+            key: PushKey::Rsa(key),
+            cert_der,
+            token,
+        }
+    }
+
+    /// Construct a `PushIdentity` backed by the Aurora Linux SEP BAA daemon (`com.apple.apsd`).
+    pub fn from_aurora_sep_baa(
+        socket_path: PathBuf,
+        cert_chain_der: Vec<Vec<u8>>,
+        token: Vec<u8>,
+    ) -> Result<Self> {
+        let leaf_der = cert_chain_der.first().cloned().ok_or_else(|| {
+            IMessageError::Apns("Aurora SEP BAA push identity requires at least a leaf cert".into())
+        })?;
+        Ok(Self {
+            key: PushKey::AuroraSepBaa {
+                socket_path,
+                cert_chain_der,
+            },
+            cert_der: leaf_der,
+            token,
+        })
+    }
+
+    /// Return true if this push identity uses native Aurora SEP BAA ECDSA signing.
+    pub fn is_aurora_sep_baa(&self) -> bool {
+        matches!(self.key, PushKey::AuroraSepBaa { .. })
+    }
+
+    /// Return the full certificate chain (`[leaf]` for RSA, `[leaf, interm]` for SEP BAA).
+    pub fn cert_chain_der(&self) -> Vec<Vec<u8>> {
+        match &self.key {
+            PushKey::Rsa(_) => vec![self.cert_der.clone()],
+            PushKey::AuroraSepBaa { cert_chain_der, .. } => {
+                if cert_chain_der.is_empty() {
+                    vec![self.cert_der.clone()]
+                } else {
+                    cert_chain_der.clone()
+                }
+            }
+        }
     }
 
     /// Return the raw 32-byte push token slice.
@@ -1084,27 +1165,81 @@ impl PushIdentity {
         &self.token
     }
 
-    /// Export the push private key as PKCS#1 DER bytes.
-    pub fn key_der(&self) -> Vec<u8> {
-        self.key.to_pkcs1_der()
+    /// Export the push private key as PKCS#1 DER bytes (RSA identities only).
+    pub fn key_der(&self) -> Option<Vec<u8>> {
+        match &self.key {
+            PushKey::Rsa(k) => Some(k.to_pkcs1_der()),
+            PushKey::AuroraSepBaa { .. } => None,
+        }
     }
 
     /// Connect to Apple's APNs courier to obtain or resume the 32-byte push token.
     pub fn refresh_token(&mut self) -> Result<()> {
-        let prev = if self.token.is_empty() {
-            None
-        } else {
-            Some(self.token.clone())
-        };
-        let mut lc = CourierLifecycle::new(self.cert_der.clone(), self.key.clone(), prev);
+        let mut lc = CourierLifecycle::from_push_identity(self);
         let courier = lc.connect()?;
         self.token = courier.token().to_vec();
         Ok(())
     }
 
+    /// Sign an `id-register` body with this push key (`x-push-*` headers), returning an error
+    /// if a hardware/daemon signer is unavailable.
+    pub fn try_push_signature_material(&self, body: &[u8]) -> Result<PushSignatureMaterial> {
+        self.try_push_signature_material_for("id-register", "", body)
+    }
+
+    /// Sign an arbitrary IDS bag request (`bag_key`, `query`, `body`) with this push key.
+    pub fn try_push_signature_material_for(
+        &self,
+        bag_key: &str,
+        query: &str,
+        body: &[u8],
+    ) -> Result<PushSignatureMaterial> {
+        let nonce = ids_signing_nonce();
+        match &self.key {
+            PushKey::Rsa(rsa) => {
+                let signature =
+                    ft_rsa_sign_with_nonce(rsa, &nonce, bag_key, query, body, &self.token);
+                Ok(PushSignatureMaterial {
+                    token: self.token.clone(),
+                    cert_der: self.cert_der.clone(),
+                    cert_chain_der: vec![self.cert_der.clone()],
+                    nonce,
+                    signature,
+                })
+            }
+            PushKey::AuroraSepBaa {
+                socket_path,
+                cert_chain_der,
+            } => {
+                let payload =
+                    build_ft_rsa_signing_payload(&nonce, bag_key, query, body, &self.token);
+                let client = AuroraBaaClient::new(socket_path.clone());
+                let raw_sig = client.sign_ecdsa_sha256(BaaProfile::Apns, &payload)?;
+                let mut signature = Vec::with_capacity(2 + raw_sig.len());
+                signature.push(0x01);
+                signature.push(0x03);
+                signature.extend_from_slice(&raw_sig);
+                let chain = if cert_chain_der.is_empty() {
+                    vec![self.cert_der.clone()]
+                } else {
+                    cert_chain_der.clone()
+                };
+                let leaf = chain.first().cloned().unwrap_or_else(|| self.cert_der.clone());
+                Ok(PushSignatureMaterial {
+                    token: self.token.clone(),
+                    cert_der: leaf,
+                    cert_chain_der: chain,
+                    nonce,
+                    signature,
+                })
+            }
+        }
+    }
+
     /// Sign an `id-register` body with this push key (`x-push-*` headers).
     pub fn push_signature_material(&self, body: &[u8]) -> PushSignatureMaterial {
-        self.push_signature_material_for("id-register", "", body)
+        self.try_push_signature_material(body)
+            .expect("push signature signing failed")
     }
 
     /// Sign an arbitrary IDS bag request (`bag_key`, `query`, `body`) with this push key.
@@ -1114,28 +1249,41 @@ impl PushIdentity {
         query: &str,
         body: &[u8],
     ) -> PushSignatureMaterial {
-        let nonce = ids_signing_nonce();
-        let signature =
-            ft_rsa_sign_with_nonce(&self.key, &nonce, bag_key, query, body, &self.token);
-        PushSignatureMaterial {
-            token: self.token.clone(),
-            cert_der: self.cert_der.clone(),
-            nonce,
-            signature,
-        }
+        self.try_push_signature_material_for(bag_key, query, body)
+            .expect("push signature signing failed")
     }
 
     /// Persist this push identity atomically to JSON with mode `0600` on Unix.
     pub fn save_json(&self, path: &Path) -> Result<()> {
         let b64 = base64::engine::general_purpose::STANDARD;
-        let mut key_der = self.key.to_pkcs1_der();
-        let val = serde_json::json!({
-            "key_der_b64": b64.encode(&key_der),
-            "cert_der_b64": b64.encode(&self.cert_der),
-            "token_b64": b64.encode(&self.token),
-            "token_hex": hex::encode(&self.token),
-        });
-        key_der.zeroize();
+        let val = match &self.key {
+            PushKey::Rsa(rsa) => {
+                let mut key_der = rsa.to_pkcs1_der();
+                let v = serde_json::json!({
+                    "key_der_b64": b64.encode(&key_der),
+                    "cert_der_b64": b64.encode(&self.cert_der),
+                    "token_b64": b64.encode(&self.token),
+                    "token_hex": hex::encode(&self.token),
+                });
+                key_der.zeroize();
+                v
+            }
+            PushKey::AuroraSepBaa {
+                socket_path,
+                cert_chain_der,
+            } => {
+                let chain_b64: Vec<String> =
+                    cert_chain_der.iter().map(|c| b64.encode(c)).collect();
+                serde_json::json!({
+                    "kind": "aurora_sep_baa",
+                    "socket_path": socket_path.to_string_lossy(),
+                    "cert_der_b64": b64.encode(&self.cert_der),
+                    "cert_chain_der_b64": chain_b64,
+                    "token_b64": b64.encode(&self.token),
+                    "token_hex": hex::encode(&self.token),
+                })
+            }
+        };
         let mut text = serde_json::to_string_pretty(&val)
             .map_err(|e| IMessageError::Storage(format!("push_identity encode: {e}")))?;
         let res = write_atomic_0600(path, text.as_bytes());
@@ -1156,6 +1304,67 @@ impl PushIdentity {
         text.zeroize();
 
         let b64 = base64::engine::general_purpose::STANDARD;
+        let token = if let Some(tb64) = val.get("token_b64").and_then(|v| v.as_str()) {
+            b64.decode(tb64)
+                .map_err(|e| IMessageError::Storage(format!("push_identity token b64: {e}")))?
+        } else if let Some(thex) = val.get("token_hex").and_then(|v| v.as_str()) {
+            hex::decode(thex)
+                .map_err(|e| IMessageError::Storage(format!("push_identity token hex: {e}")))?
+        } else {
+            Vec::new()
+        };
+
+        if val.get("kind").and_then(|v| v.as_str()) == Some("aurora_sep_baa") {
+            let socket_path = val
+                .get("socket_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(resolve_socket_path);
+
+            let client = AuroraBaaClient::new(socket_path.clone());
+            let cert_chain_der = match client.certs(BaaProfile::Apns) {
+                Ok((chain, _not_after)) => vec![chain.leaf_der, chain.intermediate_der],
+                Err(live_err) => {
+                    // Fall back to cached certs in push_identity.json when the daemon is offline
+                    // (e.g. `imsg status` / `imsg doctor` or offline tests).
+                    if let Some(arr) = val.get("cert_chain_der_b64").and_then(|v| v.as_array()) {
+                        let mut cached = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s = item.as_str().ok_or_else(|| {
+                                IMessageError::Storage(
+                                    "push_identity cert_chain_der_b64 entry not string".into(),
+                                )
+                            })?;
+                            cached.push(b64.decode(s.trim()).map_err(|e| {
+                                IMessageError::Storage(format!(
+                                    "push_identity cert_chain_der_b64 decode: {e}"
+                                ))
+                            })?);
+                        }
+                        cached
+                    } else if let Some(cb64) = val.get("cert_der_b64").and_then(|v| v.as_str()) {
+                        vec![b64.decode(cb64.trim()).map_err(|e| {
+                            IMessageError::Storage(format!("push_identity cert b64: {e}"))
+                        })?]
+                    } else {
+                        return Err(live_err);
+                    }
+                }
+            };
+            let leaf_der = cert_chain_der.first().cloned().ok_or_else(|| {
+                IMessageError::Storage("push_identity aurora_sep_baa missing certificate".into())
+            })?;
+            return Ok(Some(Self {
+                key: PushKey::AuroraSepBaa {
+                    socket_path,
+                    cert_chain_der,
+                },
+                cert_der: leaf_der,
+                token,
+            }));
+        }
+
         let key_b64 = val
             .get("key_der_b64")
             .or_else(|| val.get("key_pkcs1_b64"))
@@ -1176,18 +1385,8 @@ impl PushIdentity {
             .decode(cert_b64)
             .map_err(|e| IMessageError::Storage(format!("push_identity cert b64: {e}")))?;
 
-        let token = if let Some(tb64) = val.get("token_b64").and_then(|v| v.as_str()) {
-            b64.decode(tb64)
-                .map_err(|e| IMessageError::Storage(format!("push_identity token b64: {e}")))?
-        } else if let Some(thex) = val.get("token_hex").and_then(|v| v.as_str()) {
-            hex::decode(thex)
-                .map_err(|e| IMessageError::Storage(format!("push_identity token hex: {e}")))?
-        } else {
-            Vec::new()
-        };
-
         Ok(Some(Self {
-            key,
+            key: PushKey::Rsa(key),
             cert_der,
             token,
         }))
@@ -1462,7 +1661,7 @@ pub fn obtain_push_identity() -> Result<PushIdentity> {
     let mut lc = CourierLifecycle::new(cert_der.clone(), key.clone(), None);
     let courier = lc.connect()?;
     Ok(PushIdentity {
-        key,
+        key: PushKey::Rsa(key),
         cert_der,
         token: courier.token().to_vec(),
     })
@@ -1474,8 +1673,29 @@ pub fn obtain_push_identity_with_key(fairplay_key: &RsaPrivateKey) -> Result<Pus
     let mut lc = CourierLifecycle::new(cert_der.clone(), key.clone(), None);
     let courier = lc.connect()?;
     Ok(PushIdentity {
-        key,
+        key: PushKey::Rsa(key),
         cert_der,
+        token: courier.token().to_vec(),
+    })
+}
+
+/// Obtain a native Aurora Linux SEP BAA APNs push identity (`com.apple.apsd`, ~3-year
+/// ECDSA P-256 certificate chain) and connect to Apple's APNs courier to obtain the
+/// 32-byte base push token.
+pub fn obtain_push_identity_aurora_sep(socket_path: Option<PathBuf>) -> Result<PushIdentity> {
+    let sock = socket_path.unwrap_or_else(resolve_socket_path);
+    let client = AuroraBaaClient::new(sock.clone());
+    let (chain, _not_after) = client.certs(BaaProfile::Apns)?;
+    let cert_chain_der = vec![chain.leaf_der.clone(), chain.intermediate_der];
+    let push_key = PushKey::AuroraSepBaa {
+        socket_path: sock,
+        cert_chain_der,
+    };
+    let mut lc = CourierLifecycle::new_with_push_key(chain.leaf_der.clone(), push_key.clone(), None);
+    let courier = lc.connect()?;
+    Ok(PushIdentity {
+        key: push_key,
+        cert_der: chain.leaf_der,
         token: courier.token().to_vec(),
     })
 }
@@ -2547,6 +2767,71 @@ pub fn build_connect_attrs(
     attrs
 }
 
+/// Build the `0x07` Connect packet attributes with explicit in-band ECDSA BAA
+/// cert chain (repeated field `12`: leaf then intermediate), `0x00` nonce (field `13`),
+/// and `0x01 0x03 || DER(ECDSA-P256-SHA256(nonce))` signature (field `14`),
+/// matching `apsd` (`APSProtocolParser`).
+pub fn build_connect_attrs_ecdsa_with_signer(
+    cert_chain_der: &[Vec<u8>],
+    prev_token: Option<&[u8]>,
+    sign_fn: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<Vec<(PackedKey, PackedValue)>> {
+    if cert_chain_der.is_empty() {
+        return Err(IMessageError::Apns(
+            "ECDSA BAA Connect requires at least one certificate".into(),
+        ));
+    }
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut nonce = Vec::with_capacity(17);
+    nonce.push(0x00);
+    nonce.extend_from_slice(&ts_ms.to_be_bytes());
+    let mut rand8 = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut rand8);
+    nonce.extend_from_slice(&rand8);
+
+    let raw_sig = sign_fn(&nonce)?;
+    let mut sig = Vec::with_capacity(2 + raw_sig.len());
+    sig.push(0x01);
+    sig.push(0x03);
+    sig.extend_from_slice(&raw_sig);
+
+    let mut attrs = Vec::with_capacity(6 + cert_chain_der.len());
+    if let Some(tok) = prev_token {
+        if !tok.is_empty() {
+            attrs.push((PackedKey::FieldId(1), PackedValue::Bytes(tok.to_vec())));
+        }
+    }
+    attrs.push((PackedKey::FieldId(2), PackedValue::Int(1))); // state = 1
+    // BAA presence flags (`apsd`: 0x8040 | 0x020A Wi-Fi | 0x2000 filter opt | 0x5000 BAA).
+    attrs.push((PackedKey::FieldId(5), PackedValue::Int(0xF24A)));
+    attrs.push((PackedKey::FieldId(6), PackedValue::Int(1))); // interface = Wi-Fi
+    attrs.push((PackedKey::FieldId(7), PackedValue::Int(5))); // activeInterval = 5
+    for cert in cert_chain_der {
+        attrs.push((PackedKey::FieldId(12), PackedValue::Bytes(cert.clone())));
+    }
+    attrs.push((PackedKey::FieldId(13), PackedValue::Bytes(nonce)));
+    attrs.push((PackedKey::FieldId(14), PackedValue::Bytes(sig)));
+    attrs.push((PackedKey::from_field_id(16), PackedValue::Int(12))); // protocol version = 12 (BAA)
+    attrs.push((PackedKey::from_field_id(17), PackedValue::Int(0))); // redirectCount = 0
+    Ok(attrs)
+}
+
+/// Build the `0x07` Connect packet attributes with explicit in-band ECDSA cert chain/nonce/sig
+/// signed via the Aurora Linux SEP BAA daemon (`BaaProfile::Apns`).
+pub fn build_connect_attrs_ecdsa(
+    cert_chain_der: &[Vec<u8>],
+    socket_path: &Path,
+    prev_token: Option<&[u8]>,
+) -> Result<Vec<(PackedKey, PackedValue)>> {
+    let client = AuroraBaaClient::new(socket_path.to_path_buf());
+    build_connect_attrs_ecdsa_with_signer(cert_chain_der, prev_token, |nonce| {
+        client.sign_ecdsa_sha256(BaaProfile::Apns, nonce)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Custom rustls client-certificate signer for RSA-1024 / RSA-2048 push keys
 // ---------------------------------------------------------------------------
@@ -2628,26 +2913,43 @@ impl rustls::client::ResolvesClientCert for ApnsClientCertResolver {
 }
 
 #[allow(deprecated)]
-fn build_apns_tls_config(cert_der: &[u8], key: &RsaPrivateKey) -> Arc<rustls::ClientConfig> {
-    let certified = Arc::new(rustls::sign::CertifiedKey::new(
-        vec![rustls::pki_types::CertificateDer::from(cert_der.to_vec())],
-        Arc::new(ApnsRsaSigningKey { key: key.clone() }),
-    ));
-    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+fn build_apns_tls_config(cert_der: &[u8], key: &PushKey) -> Arc<rustls::ClientConfig> {
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("ring TLS defaults are valid")
-    .with_root_certificates(crate::tls::apple_root_store())
-    .with_client_cert_resolver(Arc::new(ApnsClientCertResolver {
-        certified_key: certified,
-    }));
+    .with_root_certificates(crate::tls::apple_root_store());
 
-    // Offer ONLY `apns-pack-v1`. Apple replies with `apns-pack-v1:<send>:<recv>`,
-    // which does not exact-match the offered bytes, so we disable exact ALPN
-    // matching in rustls and strictly validate the prefix ourselves right after
-    // handshake.
-    cfg.alpn_protocols = vec![APNS_ALPN_PACK_V1.as_bytes().to_vec()];
+    let mut cfg = match key {
+        PushKey::Rsa(rsa) => {
+            let certified = Arc::new(rustls::sign::CertifiedKey::new(
+                vec![rustls::pki_types::CertificateDer::from(cert_der.to_vec())],
+                Arc::new(ApnsRsaSigningKey { key: rsa.clone() }),
+            ));
+            let mut c = builder.with_client_cert_resolver(Arc::new(ApnsClientCertResolver {
+                certified_key: certified,
+            }));
+            // Offer ONLY `apns-pack-v1`. Apple replies with `apns-pack-v1:<send>:<recv>`,
+            // which does not exact-match the offered bytes, so we disable exact ALPN
+            // matching in rustls and strictly validate the prefix ourselves right after
+            // handshake.
+            c.alpn_protocols = vec![APNS_ALPN_PACK_V1.as_bytes().to_vec()];
+            c
+        }
+        PushKey::AuroraSepBaa { .. } => {
+            // `apsd` disables TLS client auth for BAA identities by offering
+            // `apns-security-v3` alongside `apns-pack-v1` and authenticates in-band
+            // in `0x07 Connect` via repeated field 12 (leaf + intermediate CA),
+            // field 13 (`0x00` nonce), and field 14 (`0x01 0x03 || DER`).
+            let mut c = builder.with_no_client_auth();
+            c.alpn_protocols = vec![
+                b"apns-security-v3".to_vec(),
+                APNS_ALPN_PACK_V1.as_bytes().to_vec(),
+            ];
+            c
+        }
+    };
     cfg.check_selected_alpn = false;
     Arc::new(cfg)
 }
@@ -2708,11 +3010,20 @@ impl Courier {
         key: &RsaPrivateKey,
         prev_token: Option<&[u8]>,
     ) -> Result<Self> {
+        Self::connect_with_push_key(cert_der, &PushKey::Rsa(key.clone()), prev_token)
+    }
+
+    /// Connect to a randomly selected courier host using either an RSA or Aurora SEP BAA push key.
+    pub fn connect_with_push_key(
+        cert_der: &[u8],
+        key: &PushKey,
+        prev_token: Option<&[u8]>,
+    ) -> Result<Self> {
         let mut r = [0u8; 4];
         rand::rngs::OsRng.fill_bytes(&mut r);
         let idx = (u32::from_be_bytes(r) % DEFAULT_COURIER_HOST_COUNT) + 1;
         let host = format!("{idx}-{DEFAULT_COURIER_HOSTNAME}");
-        Self::connect_to(&host, COURIER_PORT_PRIMARY, cert_der, key, prev_token)
+        Self::connect_to_with_push_key(&host, COURIER_PORT_PRIMARY, cert_der, key, prev_token)
     }
 
     /// Connect to a specific courier `host` and `port` (SNI is always `courier.push.apple.com`).
@@ -2722,6 +3033,29 @@ impl Courier {
         cert_der: &[u8],
         key: &RsaPrivateKey,
         prev_token: Option<&[u8]>,
+    ) -> Result<Self> {
+        Self::connect_to_with_push_key(host, port, cert_der, &PushKey::Rsa(key.clone()), prev_token)
+    }
+
+    /// Connect to a specific courier `host` and `port` using either an RSA or Aurora SEP BAA push key.
+    pub fn connect_to_with_push_key(
+        host: &str,
+        port: u16,
+        cert_der: &[u8],
+        key: &PushKey,
+        prev_token: Option<&[u8]>,
+    ) -> Result<Self> {
+        let inband_ecdsa = matches!(key, PushKey::AuroraSepBaa { .. });
+        Self::connect_once(host, port, cert_der, key, prev_token, inband_ecdsa)
+    }
+
+    fn connect_once(
+        host: &str,
+        port: u16,
+        cert_der: &[u8],
+        key: &PushKey,
+        prev_token: Option<&[u8]>,
+        inband_ecdsa: bool,
     ) -> Result<Self> {
         let tls_cfg = build_apns_tls_config(cert_der, key);
         let sni = rustls::pki_types::ServerName::try_from(DEFAULT_COURIER_HOSTNAME.to_owned())
@@ -2758,8 +3092,26 @@ impl Courier {
             next_id,
         };
 
-        // 0x07 Connect (mTLS) -> 0x08 ConnectAck
-        let connect_attrs = build_connect_attrs_mtls(prev_token);
+        // 0x07 Connect -> 0x08 ConnectAck
+        let connect_attrs = match (inband_ecdsa, key) {
+            (
+                true,
+                PushKey::AuroraSepBaa {
+                    socket_path,
+                    cert_chain_der,
+                },
+            ) => {
+                let fallback_chain;
+                let chain = if cert_chain_der.is_empty() {
+                    fallback_chain = vec![cert_der.to_vec()];
+                    &fallback_chain[..]
+                } else {
+                    &cert_chain_der[..]
+                };
+                build_connect_attrs_ecdsa(chain, socket_path, prev_token)?
+            }
+            _ => build_connect_attrs_mtls(prev_token),
+        };
         courier.send_packet(CMD_CONNECT, &connect_attrs)?;
 
         let ack = courier.read_packet()?;
@@ -3116,7 +3468,7 @@ impl Courier {
 #[derive(Clone)]
 pub struct CourierLifecycle {
     cert_der: Vec<u8>,
-    key: RsaPrivateKey,
+    key: PushKey,
     token: Option<Vec<u8>>,
     topics: Vec<String>,
     hostname: String,
@@ -3127,6 +3479,10 @@ pub struct CourierLifecycle {
 
 impl CourierLifecycle {
     pub fn new(cert_der: Vec<u8>, key: RsaPrivateKey, token: Option<Vec<u8>>) -> Self {
+        Self::new_with_push_key(cert_der, PushKey::Rsa(key), token)
+    }
+
+    pub fn new_with_push_key(cert_der: Vec<u8>, key: PushKey, token: Option<Vec<u8>>) -> Self {
         Self {
             cert_der,
             key,
@@ -3137,6 +3493,15 @@ impl CourierLifecycle {
             port: COURIER_PORT_PRIMARY,
             backoff_attempt: 0,
         }
+    }
+
+    pub fn from_push_identity(push: &PushIdentity) -> Self {
+        let tok = if push.token.is_empty() {
+            None
+        } else {
+            Some(push.token.clone())
+        };
+        Self::new_with_push_key(push.cert_der.clone(), push.key.clone(), tok)
     }
 
     /// Set the APNs topics subscribed automatically after `ConnectAck`.
@@ -3186,7 +3551,7 @@ impl CourierLifecycle {
         let host = format!("{idx}-{}", self.hostname);
 
         let prev = self.token.clone();
-        let mut courier = Courier::connect_to(
+        let mut courier = Courier::connect_to_with_push_key(
             &host,
             self.port,
             &self.cert_der,
@@ -3448,7 +3813,7 @@ mod tests {
     fn push_identity_json_0600_roundtrip_and_signature() {
         let key = RsaPrivateKey::generate(1024).unwrap();
         let push = PushIdentity {
-            key: key.clone(),
+            key: PushKey::Rsa(key.clone()),
             cert_der: vec![0x30, 0x82, 0x00, 0x10, 1, 2, 3, 4],
             token: vec![0x42; 32],
         };
@@ -3456,6 +3821,7 @@ mod tests {
         assert_eq!(sig.nonce.len(), 17);
         assert_eq!(sig.nonce[0], 0x01); // IDS nonce leading byte is 0x01
         assert_eq!(&sig.signature[..2], &[0x01, 0x01]);
+        assert_eq!(sig.cert_chain_der.len(), 1);
         let payload = build_ft_rsa_signing_payload(&sig.nonce, "id-get-handles", "", b"body", &push.token);
         assert!(key.verify_pkcs1_sha1(&payload, &sig.signature[2..]));
 
@@ -3474,6 +3840,136 @@ mod tests {
         assert_eq!(loaded.token, push.token);
         assert_eq!(loaded.key, push.key);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn aurora_sep_baa_push_identity_roundtrip_ecdsa_connect_and_tls_config() {
+        let leaf = vec![0x30, 0x82, 0x00, 0x04, 1, 2, 3, 4];
+        let interm = vec![0x30, 0x82, 0x00, 0x04, 5, 6, 7, 8];
+        let sock = PathBuf::from("/nonexistent/aurora-baa-test.sock");
+        let push = PushIdentity::from_aurora_sep_baa(
+            sock.clone(),
+            vec![leaf.clone(), interm.clone()],
+            vec![0x99; 32],
+        )
+        .unwrap();
+        assert!(push.is_aurora_sep_baa());
+        assert_eq!(push.cert_chain_der().len(), 2);
+
+        // Save and reload (falls back cleanly to cached cert_chain_der when socket is offline)
+        let mut suffix = [0u8; 6];
+        rand::rngs::OsRng.fill_bytes(&mut suffix);
+        let path =
+            std::env::temp_dir().join(format!("imsg-aurora-push-{}.json", hex::encode(suffix)));
+        push.save_json(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"kind\": \"aurora_sep_baa\""));
+
+        let loaded = PushIdentity::load_json(&path).unwrap().unwrap();
+        assert!(loaded.is_aurora_sep_baa());
+        assert_eq!(loaded.cert_der, leaf);
+        assert_eq!(loaded.cert_chain_der(), vec![leaf.clone(), interm.clone()]);
+        assert_eq!(loaded.token, vec![0x99; 32]);
+        let _ = std::fs::remove_file(&path);
+
+        // TLS config disables client auth and offers apns-security-v3 + apns-pack-v1
+        let tls_cfg = build_apns_tls_config(&push.cert_der, &push.key);
+        assert_eq!(
+            tls_cfg.alpn_protocols,
+            vec![b"apns-security-v3".to_vec(), b"apns-pack-v1".to_vec()]
+        );
+
+        // In-band ECDSA Connect packet emits repeated field 12 (leaf + interm),
+        // 0x00 nonce, 0x01 0x03 || DER sig, and protocol version 12.
+        let chain = vec![leaf.clone(), interm.clone()];
+        let attrs = build_connect_attrs_ecdsa_with_signer(
+            &chain,
+            Some(&[0x11; 32]),
+            |nonce| {
+                assert_eq!(nonce.len(), 17);
+                assert_eq!(nonce[0], 0x00);
+                Ok(vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02])
+            },
+        )
+        .unwrap();
+        let field12s: Vec<&[u8]> = attrs
+            .iter()
+            .filter_map(|(k, v)| match (k, v) {
+                (PackedKey::FieldId(12), PackedValue::Bytes(b)) => Some(b.as_slice()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(field12s, vec![leaf.as_slice(), interm.as_slice()]);
+        let pkt = Packet {
+            command: CMD_CONNECT,
+            attrs,
+        };
+        assert_eq!(pkt.get_u32(5), Some(0xF24A));
+        assert_eq!(pkt.get_u32(6), Some(1));
+        assert_eq!(pkt.get_u32(7), Some(5));
+        assert_eq!(pkt.get_bytes(13).unwrap()[0], 0x00);
+        assert_eq!(&pkt.get_bytes(14).unwrap()[..2], &[0x01, 0x03]);
+        assert_eq!(pkt.get_u32(16), Some(12));
+        assert_eq!(pkt.get_u32(17), Some(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aurora_sep_baa_push_identity_signs_and_refreshes_over_unix_socket() {
+        use crate::aurora_baa::rpc::{bind_socket, serve_listener};
+        use crate::aurora_baa::store::test_support::make_mock_store;
+        use std::sync::atomic::AtomicUsize;
+
+        let mut suffix = [0u8; 6];
+        rand::rngs::OsRng.fill_bytes(&mut suffix);
+        let dir = std::env::temp_dir().join(format!("imsg-apns-baa-{}", hex::encode(suffix)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sock");
+        let store = Arc::new(make_mock_store(
+            dir.join("state"),
+            Arc::new(AtomicUsize::new(0)),
+            90 * 86_400,
+        ));
+        let listener = bind_socket(&sock, None).unwrap();
+        let srv_store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let _ = serve_listener(listener, srv_store);
+        });
+
+        let client = AuroraBaaClient::new(sock.clone());
+        let (chain, _) = client.certs(BaaProfile::Apns).unwrap();
+        let push = PushIdentity::from_aurora_sep_baa(
+            sock.clone(),
+            vec![chain.leaf_der.clone(), chain.intermediate_der.clone()],
+            vec![0x55; 32],
+        )
+        .unwrap();
+
+        let mat = push
+            .try_push_signature_material_for("id-register", "", b"body")
+            .unwrap();
+        assert_eq!(mat.nonce.len(), 17);
+        assert_eq!(mat.nonce[0], 0x01);
+        assert_eq!(&mat.signature[..2], &[0x01, 0x03]);
+        assert!(mat.signature.len() > 10);
+        assert_eq!(mat.cert_chain_der.len(), 2);
+        assert_eq!(mat.cert_chain_der[0], chain.leaf_der);
+        assert_eq!(mat.cert_chain_der[1], chain.intermediate_der);
+
+        // Save with stale cert, reload should refresh fresh chain from live socket
+        let save_path = dir.join("push_identity.json");
+        let stale = PushIdentity::from_aurora_sep_baa(
+            sock,
+            vec![vec![0x30, 0x00]],
+            vec![0x55; 32],
+        )
+        .unwrap();
+        stale.save_json(&save_path).unwrap();
+        let reloaded = PushIdentity::load_json(&save_path).unwrap().unwrap();
+        assert_eq!(reloaded.cert_der, chain.leaf_der);
+        assert_eq!(reloaded.cert_chain_der().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

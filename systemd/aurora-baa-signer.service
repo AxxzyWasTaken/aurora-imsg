@@ -1,0 +1,30 @@
+[Unit]
+Description=Aurora Linux Apple Silicon SEP BAA Signer
+Documentation=file:///usr/local/share/doc/imsg/AURORA.md
+After=network-online.target dev-sep\x2dkey.device
+Wants=network-online.target
+ConditionPathExists=/dev/sep-key
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/aurora-baa-signer daemon --socket /run/aurora-baa-signer/sock --state-dir /var/lib/aurora-baa-signer --group wheel
+Restart=on-failure
+RestartSec=3
+
+RuntimeDirectory=aurora-baa-signer
+RuntimeDirectoryMode=0755
+StateDirectory=aurora-baa-signer
+StateDirectoryMode=0700
+
+ProtectSystem=strict
+ReadWritePaths=/var/lib/aurora-baa-signer
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

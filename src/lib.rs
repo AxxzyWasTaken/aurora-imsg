@@ -61,6 +61,10 @@ pub mod csr;
 #[cfg(not(feature = "adi-wasm"))]
 pub mod ids;
 #[cfg(not(feature = "adi-wasm"))]
+pub mod aurora_baa;
+#[cfg(not(feature = "adi-wasm"))]
+pub use aurora_baa::{AuroraBaaClient, BaaProfile};
+#[cfg(not(feature = "adi-wasm"))]
 pub mod apns;
 #[cfg(not(feature = "adi-wasm"))]
 pub mod messages;

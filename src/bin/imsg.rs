@@ -21,7 +21,11 @@ use imsg::adi_provision::{provision_direct, DeviceHeaders};
 use imsg::anisette::{
     AnisetteConfig, AnisetteProvider, DirectAnisette, MacAnisetteProvider,
 };
-use imsg::apns::{obtain_push_identity, CourierLifecycle, PushIdentity, RsaPrivateKey};
+use imsg::apns::{
+    obtain_push_identity, obtain_push_identity_aurora_sep, CourierLifecycle, PushIdentity, PushKey,
+    RsaPrivateKey,
+};
+use imsg::aurora_baa::AuroraBaaClient;
 use imsg::client::{AuthOutcome, Client};
 use imsg::cloudkit::CloudKitClient;
 use imsg::csr::{cert_validity_unix, IdsRegistrationRsaKeyPair};
@@ -696,7 +700,21 @@ fn cmd_twofa(dir: &Path, code: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_enroll_push(dir: &Path, force: bool) -> Result<()> {
+fn should_default_to_aurora_sep_push() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let has_albert = std::env::var("IMSG_ALBERT_FAIRPLAY_KEY_B64")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        !has_albert && AuroraBaaClient::default_socket().is_available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn cmd_enroll_push(dir: &Path, force: bool, aurora_sep: bool) -> Result<()> {
     let out = dir.join("push_identity.json");
     if !force {
         if let Ok(Some(existing)) = PushIdentity::load_json(&out) {
@@ -714,14 +732,27 @@ fn cmd_enroll_push(dir: &Path, force: bool) -> Result<()> {
             }
         }
     }
-    println!("Enrolling APNs push certificate via Albert and connecting to courier...");
-    let push = obtain_push_identity()?;
+    let use_aurora = aurora_sep || should_default_to_aurora_sep_push();
+    let push = if use_aurora {
+        println!(
+            "Enrolling native Aurora SEP BAA APNs push certificate (com.apple.apsd) and connecting to courier..."
+        );
+        obtain_push_identity_aurora_sep(None)?
+    } else {
+        println!("Enrolling APNs push certificate via Albert and connecting to courier...");
+        obtain_push_identity()?
+    };
     push.save_json(&out)?;
     let validity = cert_validity_unix(&push.cert_der)
         .map(|(_, na)| format_validity(na).1)
         .unwrap_or_else(|_| "unknown".into());
+    let mode = if push.is_aurora_sep_baa() {
+        "aurora-sep-baa"
+    } else {
+        "albert-rsa"
+    };
     println!(
-        "APNs push identity saved -> {} (cert={}B, token={}B, {validity})",
+        "APNs push identity saved -> {} (mode={mode}, cert={}B, token={}B, {validity})",
         out.display(),
         push.cert_der.len(),
         push.token.len(),
@@ -877,6 +908,14 @@ fn cmd_doctor(dir: &Path) -> Result<i32> {
         println!("[INFO]    Saved BAA signer command: {cmd}");
     } else if let Some(url) = cfg.baa_url.as_deref() {
         println!("[INFO]    Saved BAA signer URL: {url}");
+    } else {
+        let aurora = AuroraBaaClient::default_socket();
+        if aurora.is_available() {
+            println!(
+                "[OK]      Native Aurora SEP BAA signer socket active ({})",
+                aurora.socket_path().display()
+            );
+        }
     }
 
     if missing == 0 {
@@ -948,13 +987,28 @@ fn cmd_setup(dir: &Path) -> Result<()> {
         .unwrap_or(false);
     if has_push {
         println!("APNs push identity is already configured.");
+    } else if AuroraBaaClient::default_socket().is_available() {
+        println!("Choose how to configure an APNs push certificate:");
+        println!("  1) Enroll natively via Aurora SEP BAA (recommended — 3-year ECDSA cert)");
+        println!("  2) Import existing Apple Push Services cert and private key");
+        println!("  3) Enroll via Apple Albert (requires IMSG_ALBERT_FAIRPLAY_KEY_B64 + cert chain)");
+        let choice = prompt_line("Select [1]: ")?;
+        if choice == "2" {
+            let cert = prompt_line("Path to push cert (PEM or DER): ")?;
+            let key = prompt_line("Path to push private key (PEM or DER): ")?;
+            cmd_import_push(dir, &cert, &key, None, true)?;
+        } else if choice == "3" {
+            cmd_enroll_push(dir, false, false)?;
+        } else {
+            cmd_enroll_push(dir, false, true)?;
+        }
     } else {
         println!("Choose how to configure an APNs push certificate:");
         println!("  1) Import existing Apple Push Services cert and private key (recommended)");
         println!("  2) Enroll via Apple Albert (requires IMSG_ALBERT_FAIRPLAY_KEY_B64 + cert chain)");
         let choice = prompt_line("Select [1]: ")?;
         if choice == "2" {
-            cmd_enroll_push(dir, false)?;
+            cmd_enroll_push(dir, false, false)?;
         } else {
             let cert = prompt_line("Path to push cert (PEM or DER): ")?;
             let key = prompt_line("Path to push private key (PEM or DER): ")?;
@@ -1019,6 +1073,12 @@ fn cmd_setup(dir: &Path) -> Result<()> {
         .unwrap_or(false);
     if has_cert && dir.join("ngm_identity.json").exists() {
         println!("Valid IDS certificate and PQ3 keys already exist.");
+    } else if AuroraBaaClient::default_socket().is_available() {
+        println!(
+            "Native Aurora SEP BAA signer detected at {}; registering automatically...",
+            AuroraBaaClient::default_socket().socket_path().display()
+        );
+        cmd_register(dir, &handle, None, None, None, false, false)?;
     } else {
         println!("Apple requires a Secure Enclave BAA signature from any genuine Apple device to register.");
         println!("Supported hardware: Apple Silicon / T2 Mac (Mac mini, MacBook, Mac Studio) or jailbroken iPhone/iPad.");
@@ -1373,7 +1433,16 @@ fn build_baa_signer(
             baa_token.map(str::to_string),
         )))),
         (None, Some(cmd)) => Ok(Some(Box::new(RemoteBaaSigner::from_command_line(cmd)?))),
-        (None, None) => Ok(None),
+        (None, None) => {
+            let aurora = AuroraBaaClient::default_socket();
+            if aurora.is_available() {
+                Ok(Some(Box::new(RemoteBaaSigner::aurora_socket(
+                    aurora.socket_path().to_path_buf(),
+                ))))
+            } else {
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -1617,7 +1686,7 @@ fn cmd_register(
         None,
     )?;
     let reg_rsa = RsaPrivateKey::from_pkcs1_der(auth.reg_key.pkcs1_der())?;
-    let push_sig = push.push_signature_material(&req.body_bytes);
+    let push_sig = push.try_push_signature_material(&req.body_bytes)?;
     let auth_sig =
         AuthSignatureMaterial::from_rsa_key(&reg_rsa, &auth.auth_cert_der, &req.body_bytes, &push.token);
     req = req.with_signatures(Some(&push_sig), Some(&auth_sig));
@@ -1921,11 +1990,13 @@ fn open_courier_bundle(dir: &Path, handle: &str) -> Result<CourierBundle> {
         } else {
             let push_cert = std::fs::read(dir.join("push_cert.der")).map_err(|_| {
                 IMessageError::Apns(format!(
-                    "missing {} or push_cert.der (run: imsg import-push <cert> <key> --connect)",
+                    "missing {} or push_cert.der (run: imsg enroll-push or imsg import-push <cert> <key> --connect)",
                     dir.join("push_identity.json").display()
                 ))
             })?;
-            let push_key = RsaPrivateKey::from_pkcs1_der(&std::fs::read(dir.join("push_key.der"))?)?;
+            let push_key = PushKey::Rsa(RsaPrivateKey::from_pkcs1_der(&std::fs::read(
+                dir.join("push_key.der"),
+            )?)?);
             let push_token = std::fs::read(dir.join("push_token.bin")).ok();
             (push_cert, push_key, push_token, false)
         };
@@ -1935,7 +2006,8 @@ fn open_courier_bundle(dir: &Path, handle: &str) -> Result<CourierBundle> {
         &std::fs::read(dir.join("msg_ec.der"))?,
         &std::fs::read(dir.join("msg_rsa.der"))?,
     )?;
-    let mut lifecycle = CourierLifecycle::new(push_cert.clone(), push_key.clone(), push_token);
+    let mut lifecycle =
+        CourierLifecycle::new_with_push_key(push_cert.clone(), push_key.clone(), push_token);
     lifecycle.set_topics(&[
         "com.apple.private.alloy.sms".into(),
         TOPIC_MADRID.into(),
@@ -3147,7 +3219,7 @@ fn print_help(dir: &Path) {
     eprintln!("  login                              GrandSlam + MME login (prompts or reads env vars)");
     eprintln!("  twofa <code>                       Submit 6-digit 2FA code");
     eprintln!("  auth-cert [--force]                Mint and save an Apple IDS auth cert (authenticateDS)");
-    eprintln!("  enroll-push [--force]              Enroll APNs push cert via Albert and fetch token");
+    eprintln!("  enroll-push [--aurora-sep] [--force] Enroll APNs push cert (auto Aurora SEP or Albert) and fetch token");
     eprintln!("  import-push <cert> <key> [--connect] Import APNs push cert+key (PEM/DER) and optionally fetch token");
     eprintln!("  register [--handle <uri>] [--baa-url URL [--baa-token TOK] | --baa-cmd CMD] [--force] [--skip-verify]");
     eprintln!("                                     Register com.apple.madrid with persistent NGM/PQ3 identity (verifies reachability)");
@@ -3209,11 +3281,14 @@ fn main() {
         "verify" => {
             let cfg = load_config(&dir);
             let baa_url = flag_value(&args, "--baa-url")
+                .or_else(|| std::env::var("IMSG_BAA_SIGNER_URL").ok())
                 .or_else(|| std::env::var("IMSG_BAA_URL").ok())
                 .or(cfg.baa_url);
             let baa_token = flag_value(&args, "--baa-token")
+                .or_else(|| std::env::var("IMSG_BAA_SIGNER_TOKEN").ok())
                 .or_else(|| std::env::var("IMSG_BAA_TOKEN").ok());
             let baa_cmd = flag_value(&args, "--baa-cmd")
+                .or_else(|| std::env::var("IMSG_BAA_SIGNER_CMD").ok())
                 .or_else(|| std::env::var("IMSG_BAA_CMD").ok())
                 .or(cfg.baa_cmd);
             let baa_only = args.iter().any(|a| a == "--baa-only");
@@ -3241,7 +3316,8 @@ fn main() {
         }
         "enroll-push" => {
             let force = args.iter().any(|a| a == "--force");
-            cmd_enroll_push(&dir, force).map(|_| 0)
+            let aurora_sep = args.iter().any(|a| a == "--aurora-sep");
+            cmd_enroll_push(&dir, force, aurora_sep).map(|_| 0)
         }
         "import-push" => match (args.get(2), args.get(3)) {
             (Some(cert), Some(key)) => {
@@ -3260,11 +3336,14 @@ fn main() {
             Some(handle) => {
                 let cfg = load_config(&dir);
                 let baa_url = flag_value(&args, "--baa-url")
+                    .or_else(|| std::env::var("IMSG_BAA_SIGNER_URL").ok())
                     .or_else(|| std::env::var("IMSG_BAA_URL").ok())
                     .or(cfg.baa_url);
                 let baa_token = flag_value(&args, "--baa-token")
+                    .or_else(|| std::env::var("IMSG_BAA_SIGNER_TOKEN").ok())
                     .or_else(|| std::env::var("IMSG_BAA_TOKEN").ok());
                 let baa_cmd = flag_value(&args, "--baa-cmd")
+                    .or_else(|| std::env::var("IMSG_BAA_SIGNER_CMD").ok())
                     .or_else(|| std::env::var("IMSG_BAA_CMD").ok())
                     .or(cfg.baa_cmd);
                 let force = args.iter().any(|a| a == "--force");
@@ -3600,11 +3679,14 @@ fn main() {
                 duration_secs: flag_value(&args, "--duration").and_then(|s| s.parse().ok()),
                 auto_renew: args.iter().any(|a| a == "--auto-renew"),
                 baa_url: flag_value(&args, "--baa-url")
+                    .or_else(|| std::env::var("IMSG_BAA_SIGNER_URL").ok())
                     .or_else(|| std::env::var("IMSG_BAA_URL").ok())
                     .or(cfg.baa_url),
                 baa_token: flag_value(&args, "--baa-token")
+                    .or_else(|| std::env::var("IMSG_BAA_SIGNER_TOKEN").ok())
                     .or_else(|| std::env::var("IMSG_BAA_TOKEN").ok()),
                 baa_cmd: flag_value(&args, "--baa-cmd")
+                    .or_else(|| std::env::var("IMSG_BAA_SIGNER_CMD").ok())
                     .or_else(|| std::env::var("IMSG_BAA_CMD").ok())
                     .or(cfg.baa_cmd),
                 download_attachments_dir: flag_value(&args, "--download-attachments")

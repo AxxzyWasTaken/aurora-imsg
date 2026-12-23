@@ -54,7 +54,7 @@ fn main() -> Result<()> {
         &std::fs::read(state_dir.join("msg_rsa.der"))?,
     )?;
 
-    let mut lifecycle = CourierLifecycle::new(push.cert_der, push.key, Some(push.token));
+    let mut lifecycle = CourierLifecycle::from_push_identity(&push);
     lifecycle.set_topics(&[TOPIC_MADRID.into(), TOPIC_PRIVATE_IDS.into()]);
     let courier = lifecycle.connect()?;
 

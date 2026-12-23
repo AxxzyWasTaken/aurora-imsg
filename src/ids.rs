@@ -26,6 +26,7 @@ use crate::apns::{
     build_ft_rsa_signing_payload, encode_pem, ft_rsa_sign_with_nonce, ids_signing_nonce,
     read_der_tlv, rsa_verify_pkcs1_pub_der, write_atomic_0600, RsaPrivateKey,
 };
+use crate::aurora_baa::{resolve_socket_path, AuroraBaaClient, BaaProfile};
 use crate::error::{IMessageError, Result};
 use base64::Engine as _;
 use flate2::read::GzDecoder;
@@ -36,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
@@ -985,11 +986,14 @@ enum RemoteBaaTransport {
         base_url: String,
         bearer_token: Option<String>,
     },
+    AuroraSocket {
+        socket_path: PathBuf,
+    },
 }
 
 /// Remote Secure Enclave BAA signer client talking to `scripts/baa-signer/baa_signer.m`
-/// either over local/SSH subprocess CLI (`certs` / `sign` / `self-test`) or
-/// authenticated HTTP (`GET /certs`, `POST /sign`).
+/// (subprocess CLI or HTTP) or natively to the Aurora Linux `aurora-baa-signer`
+/// Unix domain socket daemon.
 #[derive(Clone)]
 pub struct RemoteBaaSigner {
     transport: RemoteBaaTransport,
@@ -1010,6 +1014,10 @@ impl std::fmt::Debug for RemoteBaaSigner {
                 .debug_struct("RemoteBaaSigner::Http")
                 .field("base_url", base_url)
                 .field("has_bearer_token", &bearer_token.is_some())
+                .finish(),
+            RemoteBaaTransport::AuroraSocket { socket_path } => f
+                .debug_struct("RemoteBaaSigner::AuroraSocket")
+                .field("socket_path", socket_path)
                 .finish(),
         }
     }
@@ -1048,7 +1056,50 @@ impl RemoteBaaSigner {
         }
     }
 
-    /// Run `<cmd> self-test` on a CLI-backed signer (spends zero IDS slots).
+    /// Create a native Unix-socket `RemoteBaaSigner` backed by `aurora-baa-signer`.
+    pub fn aurora_socket(socket_path: PathBuf) -> Self {
+        Self {
+            transport: RemoteBaaTransport::AuroraSocket { socket_path },
+        }
+    }
+
+    /// Create a native Unix-socket `RemoteBaaSigner` targeting `AURORA_BAA_SOCKET`
+    /// (or `/run/aurora-baa-signer/sock`).
+    pub fn aurora_default() -> Self {
+        Self::aurora_socket(resolve_socket_path())
+    }
+
+    /// Resolve a `RemoteBaaSigner` from environment variables (`IMSG_BAA_SIGNER_CMD` /
+    /// `IMSG_BAA_CMD`, `IMSG_BAA_SIGNER_URL` / `IMSG_BAA_URL`), automatically falling
+    /// back to the local Aurora Linux `aurora-baa-signer` Unix socket when available.
+    pub fn from_env() -> Result<Option<Self>> {
+        for var in ["IMSG_BAA_SIGNER_CMD", "IMSG_BAA_CMD"] {
+            if let Ok(cmd) = std::env::var(var) {
+                if !cmd.trim().is_empty() {
+                    return Ok(Some(Self::from_command_line(&cmd)?));
+                }
+            }
+        }
+        for var in ["IMSG_BAA_SIGNER_URL", "IMSG_BAA_URL"] {
+            if let Ok(url) = std::env::var(var) {
+                if !url.trim().is_empty() {
+                    let tok = std::env::var("IMSG_BAA_SIGNER_TOKEN")
+                        .ok()
+                        .or_else(|| std::env::var("IMSG_BAA_TOKEN").ok())
+                        .filter(|s| !s.trim().is_empty());
+                    return Ok(Some(Self::http(url, tok)));
+                }
+            }
+        }
+        let client = AuroraBaaClient::default_socket();
+        if client.is_available() {
+            return Ok(Some(Self::aurora_socket(client.socket_path().to_path_buf())));
+        }
+        Ok(None)
+    }
+
+    /// Run `<cmd> self-test` on a CLI-backed signer or live certs+sign verification
+    /// on HTTP / Aurora Unix socket signers (spends zero IDS slots).
     pub fn self_test(&self) -> Result<BaaSelfTestResult> {
         match &self.transport {
             RemoteBaaTransport::Command { program, args } => {
@@ -1069,7 +1120,7 @@ impl RemoteBaaSigner {
                     IMessageError::Ids(format!("BAA signer self-test JSON parse: {e}"))
                 })
             }
-            RemoteBaaTransport::Http { .. } => {
+            RemoteBaaTransport::Http { .. } | RemoteBaaTransport::AuroraSocket { .. } => {
                 let chain = self.baa_cert_chain()?;
                 let sig = self.sign_ecdsa_sha256(b"baa-self-test")?;
                 Ok(BaaSelfTestResult {
@@ -1093,6 +1144,12 @@ impl RemoteBaaSigner {
 
 impl BaaSigner for RemoteBaaSigner {
     fn baa_cert_chain(&self) -> Result<BaaCertChain> {
+        if let RemoteBaaTransport::AuroraSocket { socket_path } = &self.transport {
+            let (chain, _not_after) =
+                AuroraBaaClient::new(socket_path.clone()).certs(BaaProfile::Ids)?;
+            return Ok(chain);
+        }
+
         let raw_json: Vec<u8> = match &self.transport {
             RemoteBaaTransport::Command { program, args } => {
                 let mut cmd = Command::new(program);
@@ -1124,21 +1181,35 @@ impl BaaSigner for RemoteBaaSigner {
                     .map_err(|e| IMessageError::Network(format!("BAA HTTP GET /certs: {e}")))?;
                 read_bounded_response(resp, MAX_BAA_HTTP_BODY_BYTES)?
             }
+            RemoteBaaTransport::AuroraSocket { .. } => unreachable!(),
         };
 
         let val: serde_json::Value = serde_json::from_slice(&raw_json)
             .map_err(|e| IMessageError::Ids(format!("BAA certs JSON parse: {e}")))?;
         let b64 = base64::engine::general_purpose::STANDARD;
-        let leaf_b64 = val
-            .get("leaf_der_b64")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| IMessageError::Ids("BAA certs response missing leaf_der_b64".into()))?;
-        let interm_b64 = val
-            .get("intermediate_der_b64")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                IMessageError::Ids("BAA certs response missing intermediate_der_b64".into())
-            })?;
+        let (leaf_b64, interm_b64) = if let (Some(l), Some(i)) = (
+            val.get("leaf_der_b64").and_then(|v| v.as_str()),
+            val.get("intermediate_der_b64").and_then(|v| v.as_str()),
+        ) {
+            (l, i)
+        } else if let Some(arr) = val.get("certs").and_then(|v| v.as_array()) {
+            if arr.len() < 2 {
+                return Err(IMessageError::Ids(
+                    "BAA certs array must contain at least 2 certificates".into(),
+                ));
+            }
+            let l = arr[0]
+                .as_str()
+                .ok_or_else(|| IMessageError::Ids("BAA certs[0] not a string".into()))?;
+            let i = arr[1]
+                .as_str()
+                .ok_or_else(|| IMessageError::Ids("BAA certs[1] not a string".into()))?;
+            (l, i)
+        } else {
+            return Err(IMessageError::Ids(
+                "BAA certs response missing leaf_der_b64/intermediate_der_b64 or certs".into(),
+            ));
+        };
         let leaf_der = b64
             .decode(leaf_b64.trim())
             .map_err(|e| IMessageError::Ids(format!("BAA leaf_der_b64 decode: {e}")))?;
@@ -1152,6 +1223,11 @@ impl BaaSigner for RemoteBaaSigner {
     }
 
     fn sign_ecdsa_sha256(&self, data: &[u8]) -> Result<Vec<u8>> {
+        if let RemoteBaaTransport::AuroraSocket { socket_path } = &self.transport {
+            return AuroraBaaClient::new(socket_path.clone())
+                .sign_ecdsa_sha256(BaaProfile::Ids, data);
+        }
+
         let b64 = base64::engine::general_purpose::STANDARD;
         let data_b64 = b64.encode(data);
         let raw_json: Vec<u8> = match &self.transport {
@@ -1188,14 +1264,18 @@ impl BaaSigner for RemoteBaaSigner {
                     .map_err(|e| IMessageError::Network(format!("BAA HTTP POST /sign: {e}")))?;
                 read_bounded_response(resp, MAX_BAA_HTTP_BODY_BYTES)?
             }
+            RemoteBaaTransport::AuroraSocket { .. } => unreachable!(),
         };
 
         let val: serde_json::Value = serde_json::from_slice(&raw_json)
             .map_err(|e| IMessageError::Ids(format!("BAA sign JSON parse: {e}")))?;
         let sig_b64 = val
             .get("sig_der_b64")
+            .or_else(|| val.get("signature"))
             .and_then(|v| v.as_str())
-            .ok_or_else(|| IMessageError::Ids("BAA sign response missing sig_der_b64".into()))?;
+            .ok_or_else(|| {
+                IMessageError::Ids("BAA sign response missing sig_der_b64/signature".into())
+            })?;
         b64.decode(sig_b64.trim())
             .map_err(|e| IMessageError::Ids(format!("BAA sig_der_b64 decode: {e}")))
     }
@@ -1364,6 +1444,35 @@ pub struct RegisterRequest {
     pub headers: Vec<(String, String)>,
 }
 
+/// Format a multi-certificate push chain for the `x-push-cert` header
+/// (`IDSPEMFormatCertificatesForPushHeader`): single-line base64 PEM blocks
+/// separated by a blank line (`\n\n`), outer base64-encoded without DEFLATE.
+pub fn format_push_cert_chain_pem_b64(certs: &[Vec<u8>]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let pem = certs
+        .iter()
+        .map(|der| {
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                b64.encode(der)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    b64.encode(pem.as_bytes())
+}
+
+/// Format `x-push-cert` header value for a [`PushSignatureMaterial`]:
+/// - 2+ certs (BAA ECDSA): `IDSPEMFormatCertificatesForPushHeader` (outer base64 of PEM chain)
+/// - 1 cert (legacy RSA): raw `base64(cert_der)`
+pub fn format_push_cert_header(ps: &PushSignatureMaterial) -> String {
+    if ps.cert_chain_der.len() >= 2 {
+        format_push_cert_chain_pem_b64(&ps.cert_chain_der)
+    } else {
+        base64::engine::general_purpose::STANDARD.encode(&ps.cert_der)
+    }
+}
+
 impl RegisterRequest {
     /// Attach `x-push-*` and primary (`-0`) `x-auth-*` signature headers.
     pub fn with_signatures(
@@ -1374,7 +1483,7 @@ impl RegisterRequest {
         let b64 = base64::engine::general_purpose::STANDARD;
         if let Some(ps) = push_sig {
             set_or_push_header(&mut self.headers, "x-push-token", b64.encode(&ps.token));
-            set_or_push_header(&mut self.headers, "x-push-cert", b64.encode(&ps.cert_der));
+            set_or_push_header(&mut self.headers, "x-push-cert", format_push_cert_header(ps));
             set_or_push_header(&mut self.headers, "x-push-nonce", b64.encode(&ps.nonce));
             set_or_push_header(&mut self.headers, "x-push-sig", b64.encode(&ps.signature));
         }
@@ -1943,7 +2052,7 @@ impl IdsClient {
             ("x-auth-nonce".into(), b64.encode(&auth_sig.nonce)),
             ("x-auth-sig".into(), b64.encode(&auth_sig.signature)),
             ("x-push-token".into(), b64.encode(&push_sig.token)),
-            ("x-push-cert".into(), b64.encode(&push_sig.cert_der)),
+            ("x-push-cert".into(), format_push_cert_header(push_sig)),
             ("x-push-nonce".into(), b64.encode(&push_sig.nonce)),
             ("x-push-sig".into(), b64.encode(&push_sig.signature)),
             (
@@ -2521,7 +2630,7 @@ mod tests {
     fn register_request_builds_gzipped_plist_with_exact_types_and_signatures() {
         let key = RsaPrivateKey::generate(1024).unwrap();
         let push = crate::apns::PushIdentity {
-            key: key.clone(),
+            key: crate::apns::PushKey::Rsa(key.clone()),
             cert_der: vec![0x30, 1, 2, 3],
             token: vec![0x77; 32],
         };
@@ -2735,5 +2844,73 @@ mod tests {
         assert_eq!(loaded.auth_cert_der, mat.auth_cert_der);
         assert_eq!(loaded.reg_key.pkcs1_der(), mat.reg_key.pkcs1_der());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn format_push_cert_header_handles_single_rsa_and_two_cert_baa_chain() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let leaf = vec![0x30, 0x82, 0x00, 0x04, 0xAA, 0xBB, 0xCC, 0xDD];
+        let interm = vec![0x30, 0x82, 0x00, 0x04, 0x11, 0x22, 0x33, 0x44];
+
+        // Single-cert legacy RSA -> raw base64(cert_der)
+        let rsa_mat = PushSignatureMaterial {
+            token: vec![0x01; 32],
+            cert_der: leaf.clone(),
+            cert_chain_der: vec![leaf.clone()],
+            nonce: vec![0x01; 17],
+            signature: vec![0x01, 0x01, 0xAA],
+        };
+        assert_eq!(format_push_cert_header(&rsa_mat), b64.encode(&leaf));
+
+        // 2-cert BAA ECDSA -> IDSPEMFormatCertificatesForPushHeader (outer base64, no deflate)
+        let baa_mat = PushSignatureMaterial {
+            token: vec![0x01; 32],
+            cert_der: leaf.clone(),
+            cert_chain_der: vec![leaf.clone(), interm.clone()],
+            nonce: vec![0x01; 17],
+            signature: vec![0x01, 0x03, 0x30, 0x06],
+        };
+        let encoded = format_push_cert_header(&baa_mat);
+        let decoded = String::from_utf8(b64.decode(&encoded).unwrap()).unwrap();
+        let expected_pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n\n-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            b64.encode(&leaf),
+            b64.encode(&interm),
+        );
+        assert_eq!(decoded, expected_pem);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_baa_signer_aurora_socket_roundtrip() {
+        use crate::aurora_baa::rpc::{bind_socket, serve_listener};
+        use crate::aurora_baa::store::test_support::make_mock_store;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let mut suffix = [0u8; 6];
+        rand::rngs::OsRng.fill_bytes(&mut suffix);
+        let dir = std::env::temp_dir().join(format!("imsg-ids-baa-sock-{}", hex::encode(suffix)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sock");
+        let store = Arc::new(make_mock_store(
+            dir.join("state"),
+            Arc::new(AtomicUsize::new(0)),
+            90 * 86_400,
+        ));
+        let listener = bind_socket(&sock, None).unwrap();
+        let srv_store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let _ = serve_listener(listener, srv_store);
+        });
+
+        let signer = RemoteBaaSigner::aurora_socket(sock);
+        let st = signer.self_test().unwrap();
+        assert!(st.verified);
+        assert!(st.leaf_bytes > 0);
+        assert!(st.intermediate_bytes > 0);
+        assert!(st.sig_bytes > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

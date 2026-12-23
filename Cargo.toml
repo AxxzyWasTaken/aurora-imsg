@@ -54,6 +54,9 @@ thiserror = "1"
 log = "0.4"
 zeroize = { version = "1", features = ["derive"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
 getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
@@ -68,6 +71,11 @@ crate-type = ["rlib", "cdylib"]
 [[bin]]
 name = "imsg"
 path = "src/bin/imsg.rs"
+required-features = ["full"]
+
+[[bin]]
+name = "aurora-baa-signer"
+path = "src/bin/aurora_baa_signer.rs"
 required-features = ["full"]
 
 [[example]]

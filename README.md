@@ -12,6 +12,9 @@ Pure-Rust iMessage protocol client, CLI, and step-by-step protocol cookbook by [
 
 `imsg` reimplements the Apple iMessage stack in pure Rust. It needs no native Apple binaries and no emulators. Supported layers include ClearADI Anisette, NAC/Absinthe v5/v7, GrandSlam SRP-6a + 2FA, MME tokens, Albert APNs, and packed courier (`apns-pack-v1`). It also implements IDS registration with BAA headers, PQ3/Tetra, MMCS attachments, CloudKit PCS, Key Transparency, SenderKey, and StatusKit.
 
+> [!TIP]
+> **Aurora Linux on Apple Silicon (M1–M5):** Native Secure Enclave BAA signing (`aurora-baa-signer`) and 3-year SEP ECDSA APNs work out of the box with zero macOS boot and zero FairPlay keys. Run `./install.sh` and see [AURORA.md](AURORA.md).
+
 ![imsg Protocol Stack](media/architecture.svg)
 
 ## Quick Start

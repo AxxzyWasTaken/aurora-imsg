@@ -117,7 +117,8 @@ impl Client {
             &[],
             &push.token,
         );
-        let push_sig = push.push_signature_material_for(crate::ids::BAG_KEY_GET_HANDLES, "", &[]);
+        let push_sig =
+            push.try_push_signature_material_for(crate::ids::BAG_KEY_GET_HANDLES, "", &[])?;
         self.ids_client()
             .get_handles_signed(user_id, &auth_sig, &push_sig)
     }
