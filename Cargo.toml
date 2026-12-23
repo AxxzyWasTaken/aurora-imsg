@@ -1,6 +1,6 @@
 [package]
 name = "imsg"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.88"
 description = "Pure-Rust iMessage protocol client, CLI, and protocol reimplementation (ADI, GSA, MME, IDS, APNs, PQ3/Tetra, MMCS, CloudKit, Key Transparency)"

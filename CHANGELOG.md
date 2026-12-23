@@ -2,6 +2,12 @@
 
 All notable changes to `imsg` are documented in this file.
 
+## [0.1.1] - 2026-12-23
+
+### Security
+
+- Fixed path traversal (CWE-22, `GHSA-phgv-wj85-p9cv`) in `imsg listen --download-attachments` by sanitizing remote-controlled `msg.id`, hardening `sanitize_filename` against `/` and `\` separators and dot-only names, and enforcing single-component target paths inside the attachments directory. Reported by `@hobodave`.
+
 ## [0.1.0] - 2026-12-22
 
 ### Added
