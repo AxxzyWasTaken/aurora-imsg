@@ -1,8 +1,8 @@
-# Native Aurora Linux Support (Apple Silicon M1–M5)
+# Native Aurora Linux Support (Apple Silicon M1–M6)
 
 `imsg` includes native Secure Enclave BAA attestation (`aurora-baa-signer`) and native SEP ECDSA APNs support for Apple Silicon Macs running Aurora Linux.
 
-On any Apple Silicon Mac (M1, M2, M3, M4, or M5) with `/dev/sep-key` support:
+On any Apple Silicon Mac (M1, M2, M3, M4, M5, or M6) with `/dev/sep-key` support:
 
 - **Zero macOS boot required** — no secondary Mac, no iPhone dongle, and no SIP/AMFI toggles.
 - **Zero hardcoded hardware IDs** — `ChipID`, `ECID`, `BoardId`, and `AONSecurity` are discovered automatically at runtime from SEP DAK attestation (`oska(9, 2)`) combined with Linux Device Tree (`/sys/firmware/devicetree/base/serial-number`).
@@ -18,7 +18,7 @@ On any Apple Silicon Mac (M1, M2, M3, M4, or M5) with `/dev/sep-key` support:
    - Exposes a minimal newline-delimited JSON Unix socket at `/run/aurora-baa-signer/sock` (`0660`, group-accessible to `wheel` / `sudo`).
 2. **`imsg` automatic integration**:
    - Auto-detects `/run/aurora-baa-signer/sock` (or `$AURORA_BAA_SOCKET`) whenever explicit `--baa-cmd` / `--baa-url` flags are omitted.
-   - `imsg enroll-push` automatically enrolls a 3-year native SEP ECDSA APNs push identity (`--aurora-sep` forces this explicitly) and connects over mTLS using the 2-cert BAA chain.
+   - `imsg enroll-push` automatically enrolls a 3-year native SEP ECDSA APNs push identity (`--aurora-sep` forces this explicitly) and authenticates in-band over `apns-security-v3` (`0x07 Connect` with BAA presence flags, 2-cert chain, and SEP ECDSA signature).
    - `imsg register`, `imsg verify --baa-only`, `imsg setup`, and `imsg listen --auto-renew` automatically use the native SEP BAA signer with zero extra flags.
 
 ## Quick Install

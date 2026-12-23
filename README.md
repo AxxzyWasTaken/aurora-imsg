@@ -1,46 +1,54 @@
-# imsg
+# aurora-imsg
 
-[![CI](https://github.com/ehmo/imsg/actions/workflows/ci.yml/badge.svg)](https://github.com/ehmo/imsg/actions/workflows/ci.yml)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square)](https://www.rust-lang.org/)
 [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue?style=flat-square)](LICENSE)
-[![Platform: macOS | Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey?style=flat-square)](#quick-start)
-[![Cookbook: 14 Chapters](https://img.shields.io/badge/cookbook-14%20chapters-10b981?style=flat-square)](docs/README.md)
+[![Platform: Aurora Linux (Apple Silicon M1–M6)](https://img.shields.io/badge/platform-Aurora%20Linux%20(M1%E2%80%93M6)-10b981?style=flat-square)](#quick-start)
 
-Pure-Rust iMessage protocol client, CLI, and step-by-step protocol cookbook by [@synopsi](https://x.com/synopsi).
+**Native iMessage on Linux for Apple Silicon Macs (M1–M6)** — fork of [`ehmo/imsg`](https://github.com/ehmo/imsg) (by [@synopsi](https://x.com/synopsi)) that talks directly to your Mac's Secure Enclave over Linux `/dev/sep-key`, so iMessage works out of the box with **no macOS boot, no VM, no iPhone dongle, no SIP toggle, and no relay server**.
 
-[Quick Start](#quick-start) · [Hardware Requirement](#hardware-trust-requirement) · [Example Session](#example-session) · [FAQ](#faq) · [Cookbook](#protocol-cookbook-docs) · [CLI Reference](#cli-command-reference) · [License](#license)
+## How It Works
 
-`imsg` reimplements the Apple iMessage stack in pure Rust. It needs no native Apple binaries and no emulators. Supported layers include ClearADI Anisette, NAC/Absinthe v5/v7, GrandSlam SRP-6a + 2FA, MME tokens, Albert APNs, and packed courier (`apns-pack-v1`). It also implements IDS registration with BAA headers, PQ3/Tetra, MMCS attachments, CloudKit PCS, Key Transparency, SenderKey, and StatusKit.
+1. **Hardware attestation (`/dev/sep-key`):** `aurora-baa-signer` generates hardware-bound P-256 keys inside your Mac's Secure Enclave (private keys never leave SEP silicon) and reads your Mac's silicon identity (`ChipID`, `BoardId`, `ECID`, `AONSecurity`, Device Tree serial) dynamically at runtime.
+2. **Direct Apple BAA minting (`humb.apple.com`):** Using your SEP's factory-signed attestation, `aurora-baa-signer` mints real Apple-signed Basic Attestation Architecture (BAA) chains for both **APNs** (~3-year validity) and **IDS** (~100-day validity), caching and auto-renewing them locally.
+3. **Pure-Rust iMessage stack (`imsg`):** `imsg` talks to `aurora-baa-signer` over a local Unix socket (`/run/aurora-baa-signer/sock`) to authenticate directly with Apple's `apns-security-v3` courier and register `com.apple.madrid` with PQ3/Tetra end-to-end encryption.
 
-> [!TIP]
-> **Aurora Linux on Apple Silicon (M1–M5):** Native Secure Enclave BAA signing (`aurora-baa-signer`) and 3-year SEP ECDSA APNs work out of the box with zero macOS boot and zero FairPlay keys. Run `./install.sh` and see [AURORA.md](AURORA.md).
+## How It Differs from Upstream `ehmo/imsg`
+
+| Area | Upstream `ehmo/imsg` | `aurora-imsg` |
+| --- | --- | --- |
+| **IDS BAA signing** | Requires a separate jailbroken iOS device or SIP-disabled macOS helper (`--baa-url` / `--baa-cmd`) | Built-in `aurora-baa-signer` daemon talking natively to Linux `/dev/sep-key` on Apple Silicon **M1–M6** (auto-detected) |
+| **APNs push identity** | Legacy Albert RSA cert / FairPlay key enrollment | Native 3-year **SEP ECDSA BAA** APNs identity using `apns-security-v3` + in-band `0x07 Connect` (`0x5000` BAA presence) |
+| **AuthKit / GSA login** | Generic headers; can fail with `ec=-29004` environment mismatch | Sends your Mac's real Device Tree serial (`X-Apple-I-SRL-NO`), updated AuthKit headers, and automatic reprovision retry on `-29004` |
+| **Setup** | Multi-step manual BAA helper + `imsg setup` | Single `./install.sh` (installs binaries + systemd service) followed by `imsg setup` |
+
+See [AURORA.md](AURORA.md) for architecture details, systemd hardening, and environment overrides.
+
+---
+
+[Quick Start](#quick-start) · [Example Session](#example-session) · [Cookbook](#protocol-cookbook-docs) · [CLI Reference](#cli-command-reference) · [License](#license)
 
 ![imsg Protocol Stack](media/architecture.svg)
 
 ## Quick Start
 
+### Aurora Linux (Apple Silicon M1–M6)
+
+Requires Rust (`1.88+`), `protoc`, and a kernel exposing `/dev/sep-key`:
+
+```bash
+git clone https://github.com/AxxzyWasTaken/aurora-imsg.git
+cd aurora-imsg
+./install.sh
+imsg setup
+```
+
+`./install.sh` builds and installs `imsg` and `aurora-baa-signer` to `/usr/local/bin/`, enables `aurora-baa-signer.service`, and runs self-tests before you sign in.
+
 ### Install with Cargo
 
-Requires Rust (`1.88+`) and `protoc` (`brew install protobuf` on macOS or `sudo apt install protobuf-compiler` on Debian/Ubuntu):
-
 ```bash
-cargo install --git https://github.com/ehmo/imsg --locked
+cargo install --git https://github.com/AxxzyWasTaken/aurora-imsg --locked
 ```
-
-### Install with Homebrew
-
-Homebrew installs the `rust` and `protobuf` build dependencies automatically. Clone the repository and install from the bundled formula:
-
-```bash
-git clone https://github.com/ehmo/imsg.git
-brew install --HEAD ./imsg/Formula/imsg.rb
-```
-
-Or run the bundled install script after cloning (`./scripts/install.sh`).
-
-### Prebuilt Binaries
-
-Prebuilt macOS (`arm64`) and Linux (`x86_64`) release archives (`imsg-v*.tar.gz` plus `SHA256SUMS.txt`) are published on [GitHub Releases](https://github.com/ehmo/imsg/releases) starting with `v0.1.0`.
 
 ### Guided Setup
 

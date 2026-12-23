@@ -1,7 +1,7 @@
 //! Apple Silicon hardware identity discovery from SEP DAK attestation (`oska(9, 2)`)
 //! and Linux Device Tree (`/sys/firmware/devicetree/base`).
 //!
-//! Works across all Aurora Apple Silicon Macs (M1, M2, M3, M4, M5) with zero
+//! Works across all Aurora Apple Silicon Macs (M1, M2, M3, M4, M5, M6) with zero
 //! hardcoded hardware identifiers.
 
 use crate::aurora_baa::sep::{SepKeyBackend, ATTEST_GEN_COMMITTED, SYSKEY_DAK};
@@ -310,7 +310,7 @@ fn extract_meta_board_id(nodes: &[Asn1Node<'_>]) -> Result<Option<u32>> {
 /// a cleartext SEP DAK (`oska(9, 2)`) DER attestation response.
 ///
 /// Supports both Header v0 (`oskBlob` + `meta[18]`) and Header v3 (`aaBlob` +
-/// context params), covering all Apple Silicon generations (M1 through M5).
+/// context params), covering all Apple Silicon generations (M1 through M6).
 pub fn parse_dak_attestation_hw(der: &[u8]) -> Result<SepHardwareIds> {
     let root = parse_der(der)?;
     if root.tag_class != 0 || !root.constructed || root.tag != 0x10 {
