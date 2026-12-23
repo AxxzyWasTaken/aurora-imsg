@@ -2766,12 +2766,30 @@ struct ListenOptions {
     download_attachments_dir: Option<PathBuf>,
 }
 
+fn sanitize_message_id(id: &str) -> String {
+    let sanitized: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('_');
+    if trimmed.is_empty() {
+        return "msg".to_string();
+    }
+    trimmed[..trimmed.len().min(64)].to_string()
+}
+
 fn sanitize_filename(name: &str) -> String {
-    let base = Path::new(name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("attachment.bin");
-    base.chars()
+    let Some(base) = name.rsplit(['/', '\\']).find(|seg| !seg.is_empty()) else {
+        return "attachment.bin".to_string();
+    };
+    let sanitized: String = base
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
                 c
@@ -2779,7 +2797,42 @@ fn sanitize_filename(name: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    let trimmed = sanitized.trim_start_matches('.');
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '.' || c == '_') {
+        return "attachment.bin".to_string();
+    }
+    trimmed[..trimmed.len().min(128)].to_string()
+}
+
+fn save_downloaded_attachment(
+    att_dir: &Path,
+    msg_id: &str,
+    idx: usize,
+    att_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    let safe_id = sanitize_message_id(msg_id);
+    let safe_name = sanitize_filename(att_name);
+    let fname = format!("{safe_id}_{idx}_{safe_name}");
+    let mut comps = Path::new(&fname).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => {
+            return Err(IMessageError::Storage(format!(
+                "refusing unsafe attachment filename: {fname:?}"
+            )));
+        }
+    }
+    let out_path = att_dir.join(&fname);
+    if out_path.parent() != Some(att_dir) {
+        return Err(IMessageError::Storage(format!(
+            "refusing attachment write outside target directory: {}",
+            out_path.display()
+        )));
+    }
+    save_bytes_0600(&out_path, bytes)?;
+    Ok(out_path)
 }
 
 fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
@@ -2887,17 +2940,17 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
                         for (idx, att) in msg.attachments.iter().enumerate() {
                             match bundle.messenger.download_attachment(att, &mmcs_cfg) {
                                 Ok(bytes) => {
-                                    let safe_name = sanitize_filename(&att.name);
-                                    let fname = format!("{}_{}_{}", msg.id, idx, safe_name);
-                                    let out_path = att_dir.join(fname);
-                                    if let Err(e) = save_bytes_0600(&out_path, &bytes) {
-                                        eprintln!("[file] save failed: {e}");
-                                    } else {
-                                        println!(
-                                            "  [file-saved] {} ({} bytes)",
-                                            out_path.display(),
-                                            bytes.len()
-                                        );
+                                    match save_downloaded_attachment(
+                                        att_dir, &msg.id, idx, &att.name, &bytes,
+                                    ) {
+                                        Ok(out_path) => {
+                                            println!(
+                                                "  [file-saved] {} ({} bytes)",
+                                                out_path.display(),
+                                                bytes.len()
+                                            );
+                                        }
+                                        Err(e) => eprintln!("[file] save failed: {e}"),
                                     }
                                 }
                                 Err(e) => eprintln!("[file] download failed ({}): {e}", att.name),
@@ -3650,5 +3703,59 @@ mod tests {
             linked_uris: vec![],
         };
         assert!(find_self_target(&[target_other, target_self], &own_token).is_some());
+    }
+
+    #[test]
+    fn downloaded_attachments_stay_inside_target_dir() {
+        let mut suffix = [0u8; 6];
+        rand::rngs::OsRng.fill_bytes(&mut suffix);
+        let root = std::env::temp_dir().join(format!("imsg-att-trav-{}", hex::encode(suffix)));
+        let att_dir = root.join("nested").join("inbox");
+        std::fs::create_dir_all(&att_dir).unwrap();
+        let abs_escape = root.join("abs_escaped").to_string_lossy().into_owned();
+        let long_id = "A".repeat(200);
+        let long_name = format!("{}.plist", "B".repeat(200));
+
+        let cases: Vec<(&str, &str)> = vec![
+            ("../../rel_escaped", "payload.txt"),
+            (&abs_escape, "agent.plist"),
+            ("..\\..\\win_escaped", "..\\..\\evil.desktop"),
+            ("..", ".."),
+            (".", "."),
+            ("", ""),
+            ("///", "///"),
+            (&long_id, &long_name),
+        ];
+
+        for (i, (raw_id, raw_name)) in cases.iter().enumerate() {
+            let mut inner = plist::Dictionary::new();
+            inner.insert("r".into(), plist::Value::String((*raw_id).into()));
+            inner.insert("t".into(), plist::Value::String(String::new()));
+            let msg = imsg::messages::IMMessage::from_inner_dict(
+                &inner,
+                "FALLBACK",
+                "mailto:attacker@example.com",
+            )
+            .unwrap();
+
+            let saved =
+                save_downloaded_attachment(&att_dir, &msg.id, i, raw_name, b"payload").unwrap();
+            assert_eq!(
+                saved.parent(),
+                Some(att_dir.as_path()),
+                "attachment escaped att_dir for raw_id={raw_id:?}, raw_name={raw_name:?}: saved at {}",
+                saved.display()
+            );
+            assert_eq!(
+                saved.canonicalize().unwrap().parent(),
+                Some(att_dir.canonicalize().unwrap().as_path())
+            );
+            assert_eq!(std::fs::read(&saved).unwrap(), b"payload");
+        }
+
+        // Verify nothing was written to root or root/nested outside inbox.
+        assert!(!root.join("rel_escaped_0_payload.txt").exists());
+        assert!(!root.join("abs_escaped_1_agent.plist").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
