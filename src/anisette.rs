@@ -86,7 +86,7 @@ impl AnisetteData {
             return self.client_info.clone();
         }
         let (hw, ver, build) = crate::ids::device_hw_ver_build();
-        format!("<{hw}> <macOS;{ver};{build}> <com.apple.AuthKit/1 (com.apple.akd/1.0)>")
+        format!("<{hw}> <Mac OS X;{ver};{build}> <com.apple.AuthKit/1 (com.apple.akd/1.0)>")
     }
 
     /// Convert into the `cpd` (client-provided data) plist dictionary expected

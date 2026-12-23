@@ -99,7 +99,7 @@ impl DeviceHeaders {
                 &u[0..8], &u[8..12], &u[12..16], &u[16..20], &u[20..32]
             ),
             server_friendly_description: format!(
-                "<{hw}> <macOS;{ver};{build}> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+                "<{hw}> <Mac OS X;{ver};{build}> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
             ),
             local_user_uuid: h(&b32),
         }
@@ -126,15 +126,20 @@ impl ProvisioningSession {
     }
 
     fn base_headers(&self, req: ureq::Request) -> ureq::Request {
-        // AuthKit's header set, verbatim: plist body under a urlencoded
-        // Content-Type is intentional (see docs/02-adi-and-anisette.md).
-        req.set("User-Agent", "akd/1.0 CFNetwork/3860.600.21 Darwin/25.5.0")
-            .set("Content-Type", "application/x-www-form-urlencoded")
+        let mut r = req
+            .set("User-Agent", "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0")
+            .set("Content-Type", "text/x-xml-plist")
             .set("Connection", "keep-alive")
             .set("X-Mme-Device-Id", &self.headers.unique_device_id)
             .set("X-MMe-Client-Info", &self.headers.server_friendly_description)
             .set("X-Apple-I-MD-LU", &self.headers.local_user_uuid)
             .set("X-Apple-Client-App-Name", "Setup")
+            .set("X-Apple-I-TimeZone", "UTC")
+            .set("X-Apple-Locale", "en_US");
+        if let Some(serial) = crate::ids::local_hardware_serial() {
+            r = r.set("X-Apple-I-SRL-NO", &serial);
+        }
+        r
     }
 
     fn client_time() -> String {
@@ -334,7 +339,7 @@ fn civil_from_days(secs: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
         y,
         m,
         d,

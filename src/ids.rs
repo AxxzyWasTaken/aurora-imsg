@@ -135,22 +135,50 @@ const APPLE_EPOCH_OFFSET_SECS: f64 = 978_307_200.0;
 
 /// Return `(hardware_model, os_version, os_build)` for IDS, AuthKit, and MMCS headers.
 ///
-/// Defaults to `("MacBookPro18,3", "13.4.1", "22F82")`, overridable via
+/// Defaults to `("Mac16,5", "27.2.1", "26B131")`, overridable via
 /// `IMSG_HW_MODEL`, `IMSG_OS_VERSION`, and `IMSG_OS_BUILD`.
 pub fn device_hw_ver_build() -> (String, String, String) {
     let hw = std::env::var("IMSG_HW_MODEL")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "MacBookPro18,3".to_owned());
+        .unwrap_or_else(|| "Mac16,5".to_owned());
     let ver = std::env::var("IMSG_OS_VERSION")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "13.4.1".to_owned());
+        .unwrap_or_else(|| "27.2.1".to_owned());
     let build = std::env::var("IMSG_OS_BUILD")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "22F82".to_owned());
+        .unwrap_or_else(|| "26B131".to_owned());
     (hw, ver, build)
+}
+
+/// Read the local Apple Silicon hardware serial number when available
+/// (`IMSG_SERIAL_NUMBER` env override or Linux Device Tree `serial-number`),
+/// used as `X-Apple-I-SRL-NO` during AuthKit provisioning and GrandSlam login.
+pub fn local_hardware_serial() -> Option<String> {
+    if let Ok(v) = std::env::var("IMSG_SERIAL_NUMBER") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for path in [
+            "/sys/firmware/devicetree/base/serial-number",
+            "/proc/device-tree/serial-number",
+        ] {
+            if let Ok(bytes) = std::fs::read(path) {
+                let raw = bytes.split(|&b| b == 0).next().unwrap_or(&bytes);
+                let s = String::from_utf8_lossy(raw).trim().to_owned();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Return Apple's bracketed IDS/Madrid user-agent string:

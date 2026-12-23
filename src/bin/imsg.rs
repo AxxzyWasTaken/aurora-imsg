@@ -313,7 +313,7 @@ fn anisette(dir: &Path, adi_identifier: &str) -> Result<Box<dyn AnisetteProvider
             .unwrap_or_else(|_| dh["rinfo"].as_str().unwrap_or("").into()),
         local_user_uuid: dh["local_user_uuid"].as_str().unwrap_or("").into(),
         device_id: dh["unique_device_id"].as_str().unwrap_or("").into(),
-        serial_number: String::new(),
+        serial_number: imsg::ids::local_hardware_serial().unwrap_or_default(),
         timezone: "UTC".into(),
         locale: "en_US".into(),
         client_info: dh["server_friendly_description"].as_str().unwrap_or("").into(),
@@ -631,7 +631,7 @@ fn cmd_provision(dir: &Path) -> Result<()> {
         routing_info: dh["rinfo"].as_str().unwrap_or("").into(),
         local_user_uuid: dh["local_user_uuid"].as_str().unwrap_or("").into(),
         device_id: dh["unique_device_id"].as_str().unwrap_or("").into(),
-        serial_number: String::new(),
+        serial_number: imsg::ids::local_hardware_serial().unwrap_or_default(),
         timezone: "UTC".into(),
         locale: "en_US".into(),
         client_info: dh["server_friendly_description"].as_str().unwrap_or("").into(),
@@ -640,6 +640,42 @@ fn cmd_provision(dir: &Path) -> Result<()> {
     provider.save_state(&state_path)?;
     println!("provisioned direct ClearADI state: {}", state_path.display());
     Ok(())
+}
+
+fn is_gsa_env_mismatch(err: &IMessageError) -> bool {
+    matches!(err, IMessageError::Auth(msg) if msg.contains("ec=-29004"))
+}
+
+fn login_with_reprovision_retry(
+    dir: &Path,
+    email: &str,
+    password: &str,
+) -> Result<(
+    Client,
+    AuthOutcome,
+    imsg::adi_provision::DeviceHeaders,
+    Box<dyn AnisetteProvider>,
+)> {
+    const MAX_ATTEMPTS: usize = 5;
+    let using_external_anisette = MacAnisetteProvider::from_env().is_ok();
+    for attempt in 1..=MAX_ATTEMPTS {
+        let (headers, adi_identifier) = device_identity(dir)?;
+        let mut ani = anisette(dir, &adi_identifier)?;
+        let mut client = Client::new();
+        match client.login(email, password, &mut *ani) {
+            Ok(outcome) => return Ok((client, outcome, headers, ani)),
+            Err(e) if !using_external_anisette && is_gsa_env_mismatch(&e) && attempt < MAX_ATTEMPTS => {
+                eprintln!(
+                    "GSA rejected provisioned identity with ec=-29004 (attempt {attempt}/{MAX_ATTEMPTS}); reprovisioning fresh identity..."
+                );
+                let _ = std::fs::remove_file(dir.join("direct-state.json"));
+                let _ = std::fs::remove_file(dir.join("device.json"));
+                cmd_provision(dir)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("loop always returns on final attempt")
 }
 
 fn cmd_login(dir: &Path) -> Result<i32> {
@@ -651,10 +687,8 @@ fn cmd_login(dir: &Path) -> Result<i32> {
         Ok(p) if !p.is_empty() => p,
         _ => prompt_password("Apple ID password: ")?,
     };
-    let (headers, adi_identifier) = device_identity(dir)?;
-    let mut ani = anisette(dir, &adi_identifier)?;
-    let mut client = Client::new();
-    let outcome = client.login(&email, &password, &mut *ani)?;
+    let (mut client, outcome, headers, mut ani) =
+        login_with_reprovision_retry(dir, &email, &password)?;
     let mut cfg = load_config(dir);
     cfg.apple_id_email = Some(email.clone());
     let _ = save_config(dir, &cfg);
@@ -1133,10 +1167,8 @@ fn cmd_setup(dir: &Path) -> Result<()> {
 }
 
 fn setup_login_flow(dir: &Path, email: &str, password: &str, cfg: &mut CliConfig) -> Result<()> {
-    let (headers, adi_identifier) = device_identity(dir)?;
-    let mut ani = anisette(dir, &adi_identifier)?;
-    let mut client = Client::new();
-    let outcome = client.login(email, password, &mut *ani)?;
+    let (mut client, outcome, headers, mut ani) =
+        login_with_reprovision_retry(dir, email, password)?;
     cfg.apple_id_email = Some(email.to_string());
     save_config(dir, cfg)?;
     if outcome == AuthOutcome::NeedsTwoFactor {
