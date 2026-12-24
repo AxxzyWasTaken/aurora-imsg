@@ -2174,7 +2174,7 @@ pub fn pack_encode_attr(
         PackedKey::FieldId(id) => {
             let kb = [*id];
             if let Some(kidx) = cache.find_key(&kb) {
-                write_tagged(4, val_flags | 0x20, kidx, out);
+                write_tagged(5, val_flags | 0x20, kidx, out);
             } else {
                 write_tagged(4, val_flags | 0x10, 0, out); // len - 1 = 0 => len = 1
                 out.push(*id);
@@ -2187,7 +2187,7 @@ pub fn pack_encode_attr(
         }
         PackedKey::Bytes(kb) => {
             if let Some(kidx) = cache.find_key(kb) {
-                write_tagged(4, val_flags | 0x20, kidx, out);
+                write_tagged(5, val_flags | 0x20, kidx, out);
             } else {
                 write_tagged(4, val_flags | 0x10, kb.len() - 1, out);
                 out.extend_from_slice(kb);
@@ -2348,43 +2348,26 @@ pub fn pack_decode_attr(
         .ok_or_else(|| IMessageError::Apns("truncated packed attr tag".into()))?;
     *input = rest;
 
-    // Decode key according to bits 5..4 (`0x20` = 4-bit kcache ref, `0x10` = literal key + insert,
-    // `0x30` = literal key without kcache insert, `0x00` = inline 4-bit field ID).
-    let key = match tag & 0x30 {
-        0x20 => {
-            let idx = read_tagged(4, tag, input)?;
-            PackedKey::Bytes(cache.get_key(idx)?)
+    // Decode key according to bits 5..4 (`0x20` = 5-bit kcache ref, `0x10` = literal, `0x00` = inline 4-bit ID).
+    let key = if tag & 0x20 != 0 {
+        let idx = read_tagged(5, tag, input)?;
+        PackedKey::Bytes(cache.get_key(idx)?)
+    } else if tag & 0x10 != 0 {
+        let len = read_tagged(4, tag, input)?
+            .checked_add(1)
+            .ok_or_else(|| IMessageError::Apns("packed key length overflow".into()))?;
+        if len > input.len() {
+            return Err(IMessageError::Apns(format!(
+                "packed key len {len} exceeds remaining {}",
+                input.len()
+            )));
         }
-        0x10 => {
-            let len = read_tagged(4, tag, input)?
-                .checked_add(1)
-                .ok_or_else(|| IMessageError::Apns("packed key length overflow".into()))?;
-            if len > input.len() {
-                return Err(IMessageError::Apns(format!(
-                    "packed key len {len} exceeds remaining {}",
-                    input.len()
-                )));
-            }
-            let kb = input[..len].to_vec();
-            *input = &input[len..];
-            cache.push_key(kb.clone());
-            PackedKey::Bytes(kb)
-        }
-        0x30 => {
-            let len = read_tagged(4, tag, input)?
-                .checked_add(1)
-                .ok_or_else(|| IMessageError::Apns("packed key length overflow".into()))?;
-            if len > input.len() {
-                return Err(IMessageError::Apns(format!(
-                    "packed uncached key len {len} exceeds remaining {}",
-                    input.len()
-                )));
-            }
-            let kb = input[..len].to_vec();
-            *input = &input[len..];
-            PackedKey::Bytes(kb)
-        }
-        _ => PackedKey::FieldId(tag & 0x0F),
+        let kb = input[..len].to_vec();
+        *input = &input[len..];
+        cache.push_key(kb.clone());
+        PackedKey::Bytes(kb)
+    } else {
+        PackedKey::FieldId(tag & 0x0F)
     };
 
     // Decode value according to bits 7..6 (`0x80` = vcache ref, `0x40` = cache literal).
@@ -3500,6 +3483,18 @@ impl Courier {
                 Ok(a) => attrs.push(a),
                 Err(e) => {
                     self.poisoned = true;
+                    let off = body.len().saturating_sub(cursor.len());
+                    let start = off.saturating_sub(4);
+                    let end = (off + 8).min(body.len());
+                    log::warn!(
+                        "APNs packed decode failed (cmd=0x{command:02x} alpn={} body_len={} off={} klen={} vlen={} bytes={}): {e}",
+                        self.alpn,
+                        body.len(),
+                        off,
+                        self.recv_cache.kcache.len(),
+                        self.recv_cache.vcache.len(),
+                        hex::encode(&body[start..end]),
+                    );
                     return Err(e);
                 }
             }
