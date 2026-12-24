@@ -245,7 +245,7 @@ impl EscrowProxyClient {
 
         let auth_raw = format!("{}:{}", self.dsid, self.pet_token);
         let auth_header = format!(
-            "Basic {}",
+            "X-MobileMe-AuthToken {}",
             base64::engine::general_purpose::STANDARD.encode(auth_raw.as_bytes())
         );
 
