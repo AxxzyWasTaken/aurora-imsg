@@ -208,11 +208,32 @@ pub fn unwrap_key_hierarchy(
         }
     }
 
-    let tlk_rec = parsed
+    let tlk_candidates: Vec<&CkksSyncKeyRecord> = parsed
         .iter()
-        .find(|sk| sk.key_class == CkksKeyClass::Tlk)
-        .ok_or_else(|| ckks_err(format!("zone {zone_name} missing TLK synckey")))?;
-    verify_self_wrapped_tlk(&tlk_rec.wrapped_key, candidate_tlk)?;
+        .filter(|sk| sk.key_class == CkksKeyClass::Tlk)
+        .collect();
+    if tlk_candidates.is_empty() {
+        return Err(ckks_err(format!("zone {zone_name} missing TLK synckey")));
+    }
+    let mut matched_tlk: Option<&CkksSyncKeyRecord> = None;
+    let mut last_err: Option<IMessageError> = None;
+    for candidate in &tlk_candidates {
+        match verify_self_wrapped_tlk(&candidate.wrapped_key, candidate_tlk) {
+            Ok(()) => {
+                matched_tlk = Some(*candidate);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tlk_rec = match matched_tlk {
+        Some(rec) => rec,
+        None => {
+            return Err(last_err.unwrap_or_else(|| {
+                ckks_err(format!("zone {zone_name} TLK verification failed"))
+            }));
+        }
+    };
 
     let mut class_a_uuid = None;
     let mut class_a = None;

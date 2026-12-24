@@ -246,6 +246,15 @@ impl EscrowSrpClient {
         &self.public_a_padded
     }
 
+    /// Replace the PBKDF2-derived secret before [`Self::process_challenge`],
+    /// preserving the exact ephemeral `(a, A)` already sent in `STARTRECOVERY`.
+    ///
+    /// Zeroizes the previous secret bytes in place.
+    pub fn set_secret(&mut self, secret: Vec<u8>) {
+        self.secret.zeroize();
+        self.secret = secret;
+    }
+
     /// Process the server's `(salt, B)` challenge from `STARTRECOVERY`,
     /// computing `(M1, expected_M2, K)`.
     ///

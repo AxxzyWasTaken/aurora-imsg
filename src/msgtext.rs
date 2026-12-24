@@ -209,7 +209,7 @@ pub struct ParsedMessageV3 {
     pub extra_protos: Vec<(String, Vec<(u64, Vec<u8>)>)>,
 }
 
-/// Decoded `chatEncryptedv2` record from Messages-in-iCloud (`Chat` zone).
+/// Decoded `chatEncryptedv2` record from Messages-in-iCloud (`chatManateeZone`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedChatRecord {
     pub record_name: String,
@@ -217,6 +217,8 @@ pub struct ParsedChatRecord {
     pub chat_identifier: Option<String>,
     pub display_name: Option<String>,
     pub service_name: Option<String>,
+    pub group_id: Option<String>,
+    pub participants: Vec<String>,
     pub properties: Option<plist::Value>,
     pub proto_fields: Vec<(u64, Vec<u8>)>,
 }
@@ -343,7 +345,48 @@ pub fn decode_message_v3_record(
     Ok(out)
 }
 
-/// Decode a decrypted `chatEncryptedv2` record (`guid`, `proto001`, `prop001`).
+fn decode_ck_string(v: &[u8]) -> Option<String> {
+    if v.len() > 2 && v[0] == 0x32 {
+        let mut l: usize = 0;
+        let mut sh = 0u32;
+        let mut pos = 1;
+        loop {
+            let b = *v.get(pos)?;
+            pos += 1;
+            if sh >= usize::BITS {
+                return None;
+            }
+            l |= ((b & 0x7f) as usize) << sh;
+            sh += 7;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        if pos.checked_add(l)? <= v.len() {
+            if let Ok(s) = String::from_utf8(v[pos..pos + l].to_vec()) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    let s = std::str::from_utf8(v).ok()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn push_unique_participant(out: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !out.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+        out.push(trimmed.to_string());
+    }
+}
+
+/// Decode a decrypted `chatEncryptedv2` record (`guid`, `proto001`, `prop001`,
+/// `displayName`, `groupID`, `participants`).
 pub fn decode_chat_record(
     record_name: &str,
     fields: &[(String, Vec<u8>)],
@@ -353,13 +396,86 @@ pub fn decode_chat_record(
         ..Default::default()
     };
     if let Some(g) = find_field(fields, "guid") {
-        out.guid = String::from_utf8(g.to_vec()).ok();
+        out.guid = decode_ck_string(g);
+    }
+    if let Some(cid) = find_field(fields, "chatID").or_else(|| find_field(fields, "chatIdentifier")) {
+        out.chat_identifier = decode_ck_string(cid);
+    }
+    if let Some(dn) = find_field(fields, "displayName").or_else(|| find_field(fields, "dn")) {
+        out.display_name = decode_ck_string(dn);
+    }
+    if let Some(gid) = find_field(fields, "groupID").or_else(|| find_field(fields, "groupId")) {
+        out.group_id = decode_ck_string(gid);
+    }
+    if let Some(parts) = find_field(fields, "participants").or_else(|| find_field(fields, "p")) {
+        if let Ok(val) = plist::from_bytes::<plist::Value>(parts) {
+            if let Some(arr) = val.as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_string() {
+                        push_unique_participant(&mut out.participants, s);
+                    }
+                }
+            }
+        } else if let Some(s) = decode_ck_string(parts) {
+            for tok in s.split([',', ';']) {
+                push_unique_participant(&mut out.participants, tok);
+            }
+        }
     }
     if let Some(prop) = find_field(fields, "prop001") {
         if let Ok(val) = plist::from_bytes::<plist::Value>(prop) {
             if let Some(d) = val.as_dictionary() {
-                if let Some(name) = d.get("displayName").and_then(plist::Value::as_string) {
-                    out.display_name = Some(name.to_string());
+                if out.display_name.is_none() {
+                    if let Some(name) = d
+                        .get("displayName")
+                        .or_else(|| d.get("dn"))
+                        .and_then(plist::Value::as_string)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.display_name = Some(name.to_string());
+                    }
+                }
+                if out.group_id.is_none() {
+                    if let Some(gid) = d
+                        .get("groupID")
+                        .or_else(|| d.get("groupId"))
+                        .and_then(plist::Value::as_string)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.group_id = Some(gid.to_string());
+                    }
+                }
+                if out.chat_identifier.is_none() {
+                    if let Some(cid) = d
+                        .get("chatIdentifier")
+                        .or_else(|| d.get("chatID"))
+                        .and_then(plist::Value::as_string)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.chat_identifier = Some(cid.to_string());
+                    }
+                }
+                if out.guid.is_none() {
+                    if let Some(g) = d
+                        .get("guid")
+                        .and_then(plist::Value::as_string)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.guid = Some(g.to_string());
+                    }
+                }
+                for key in ["participants", "handleIDs", "handles", "p"] {
+                    if let Some(arr) = d.get(key).and_then(plist::Value::as_array) {
+                        for item in arr {
+                            if let Some(s) = item.as_string() {
+                                push_unique_participant(&mut out.participants, s);
+                            }
+                        }
+                    }
                 }
             }
             out.properties = Some(val);
@@ -370,13 +486,61 @@ pub fn decode_chat_record(
         for f in parse_wire(&inner)? {
             if let WireValue::Bytes(b) = f.value {
                 if f.number == 1 && out.guid.is_none() {
-                    out.guid = std::str::from_utf8(b).ok().map(str::to_owned);
+                    out.guid = std::str::from_utf8(b)
+                        .ok()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
                 } else if f.number == 2 && out.chat_identifier.is_none() {
-                    out.chat_identifier = std::str::from_utf8(b).ok().map(str::to_owned);
+                    out.chat_identifier = std::str::from_utf8(b)
+                        .ok()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
                 } else if f.number == 3 && out.service_name.is_none() {
-                    out.service_name = std::str::from_utf8(b).ok().map(str::to_owned);
+                    out.service_name = std::str::from_utf8(b)
+                        .ok()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
                 } else if f.number == 4 && out.display_name.is_none() {
-                    out.display_name = std::str::from_utf8(b).ok().map(str::to_owned);
+                    out.display_name = std::str::from_utf8(b)
+                        .ok()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                } else if f.number == 5 && out.group_id.is_none() {
+                    out.group_id = std::str::from_utf8(b)
+                        .ok()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                } else if f.number >= 6 {
+                    if let Ok(s) = std::str::from_utf8(b) {
+                        let t = s.trim();
+                        if t.contains('@')
+                            || t.starts_with('+')
+                            || t.starts_with("tel:")
+                            || t.starts_with("mailto:")
+                        {
+                            push_unique_participant(&mut out.participants, t);
+                        }
+                    } else if let Ok(sub) = parse_wire(b) {
+                        for sf in sub {
+                            if let WireValue::Bytes(sb) = sf.value {
+                                if let Ok(s) = std::str::from_utf8(sb) {
+                                    let t = s.trim();
+                                    if t.contains('@')
+                                        || t.starts_with('+')
+                                        || t.starts_with("tel:")
+                                        || t.starts_with("mailto:")
+                                    {
+                                        push_unique_participant(&mut out.participants, t);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 out.proto_fields.push((f.number, b.to_vec()));
             }

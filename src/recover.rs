@@ -177,16 +177,13 @@ pub fn recover_escrow_bottle(
     let mut srp = EscrowSrpClient::new(config.dsid.as_bytes().to_vec(), initial_srp_secret)?;
     let start = client.start_recovery(headers, &chosen.record_id, &config.label, srp.public_a())?;
 
-    // If STARTRECOVERY returned a different salt or iteration count, re-derive
-    // the PBKDF2 secret while reusing the exact ephemeral `a` already sent as `A`.
+    // If STARTRECOVERY returned a different salt or iteration count (or GETRECORDS
+    // omitted srpSalt), re-derive the PBKDF2 secret while reusing the exact
+    // ephemeral `(a, A)` already sent in STARTRECOVERY.
     let rounds = start.pbkdf2_rounds.unwrap_or(initial_rounds);
     if chosen.srp_salt.as_deref() != Some(start.srp_salt.as_slice()) || rounds != initial_rounds {
         let derived = derive_passcode_key(&normalized_secret, &start.srp_salt, rounds, 32)?;
-        // Note: re-instantiating with a fresh ephemeral would change A, so when
-        // salt was unknown prior to STARTRECOVERY, callers should perform
-        // STARTRECOVERY with the derived secret or pass salt from GETRECORDS.
-        // We proceed cleanly when salt matches GETRECORDS (standard Apple flow).
-        let _ = derived;
+        srp.set_secret(derived);
     }
     normalized_secret.zeroize();
 

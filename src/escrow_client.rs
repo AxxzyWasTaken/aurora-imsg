@@ -32,6 +32,22 @@ pub struct EscrowRequestHeaders {
 }
 
 impl EscrowRequestHeaders {
+    /// Construct [`EscrowRequestHeaders`] from fresh [`crate::anisette::AnisetteData`].
+    pub fn from_anisette(ani: &crate::anisette::AnisetteData) -> Self {
+        Self {
+            machine_id: ani.machine_id.clone(),
+            one_time_password: ani.one_time_password.clone(),
+            routing_info: ani.routing_info_decimal(),
+            local_user_uuid: ani.local_user_uuid.clone(),
+            device_id: ani.device_id.clone(),
+            client_info: ani.client_info_or_default(),
+            client_time: ani.client_time.clone(),
+            timezone: ani.timezone.clone(),
+            locale: ani.locale.clone(),
+            serial_number: (!ani.serial_number.is_empty()).then(|| ani.serial_number.clone()),
+        }
+    }
+
     /// Convert into HTTP `(header_name, value)` pairs matching Apple's
     /// `AKAppleIDSession` / `EscrowSecurityAlert` wire format.
     pub fn to_http_headers(&self) -> Vec<(&'static str, String)> {

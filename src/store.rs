@@ -478,6 +478,56 @@ impl LocalStore {
         self.data.conversations.values().collect()
     }
 
+    /// Look up one tracked conversation by ID.
+    pub fn get_conversation(&self, chat_id: &str) -> Option<&StoredConversation> {
+        self.data.conversations.get(chat_id)
+    }
+
+    /// Insert or update conversation metadata (display name, participants, and
+    /// optional group ID mapping) — used by `chatManateeZone` CloudKit sync.
+    pub fn upsert_conversation_metadata(
+        &mut self,
+        chat_id: &str,
+        display_name: Option<String>,
+        participants: &[String],
+        group_id: Option<&str>,
+    ) {
+        let conv = self
+            .data
+            .conversations
+            .entry(chat_id.to_string())
+            .or_insert_with(|| StoredConversation {
+                id: chat_id.to_string(),
+                ..Default::default()
+            });
+        if let Some(name) = display_name {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                conv.display_name = Some(trimmed.to_string());
+            }
+        }
+        for p in participants {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !conv
+                .participants
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                conv.participants.push(trimmed.to_string());
+            }
+        }
+        let all_parts = conv.participants.clone();
+        if let Some(gid) = group_id {
+            let trimmed_gid = gid.trim();
+            if !trimmed_gid.is_empty() && !all_parts.is_empty() {
+                self.set_group_id(&all_parts, trimmed_gid);
+            }
+        }
+    }
+
     /// Look up one message by GUID (case-insensitive).
     pub fn get_message(&self, guid: &str) -> Option<&StoredMessage> {
         self.data.messages.get(&guid.to_uppercase())

@@ -34,6 +34,15 @@
 //! - See `docs/11-cloudkit-messages-and-pcs.md` for the full zone and PCS spec.
 
 use crate::error::{IMessageError, Result};
+use crate::store::{LocalStore, StoredAttachment, StoredMessage};
+use std::collections::{HashMap, HashSet};
+
+/// CloudKit zones storing Messages-in-iCloud chat metadata (`ChatRecord`).
+pub const CHAT_MANATEE_ZONES: &[&str] = &["chatManateeZone", "chat1ManateeZone"];
+/// CloudKit zone storing Messages-in-iCloud message records (`MessageRecord`).
+pub const MESSAGE_MANATEE_ZONE: &str = "messageManateeZone";
+/// Seconds between Unix epoch (1970-01-01) and Apple CoreData/Cocoa epoch (2001-01-01).
+const APPLE_EPOCH_OFFSET_SECS: u64 = 978_307_200;
 
 /// An unencrypted CloudKit record field value preserved alongside decrypted
 /// PCS fields.
@@ -331,6 +340,548 @@ pub fn decrypt_zone_records_since(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Shared Messages-in-iCloud sync (`chatManateeZone` + `messageManateeZone`)
+// ---------------------------------------------------------------------------
+
+/// Result summary returned by [`sync_messages_from_icloud`].
+#[derive(Clone, Debug, Default)]
+pub struct MessagesCloudSyncSummary {
+    pub synced_chats: usize,
+    pub synced_messages: usize,
+    pub new_messages: usize,
+    pub touched_chat_ids: Vec<String>,
+    pub messages: Vec<StoredMessage>,
+}
+
+/// Normalize a raw email or phone handle from CloudKit into a canonical IDS URI
+/// (`mailto:` or `tel:`), preserving group chat IDs untouched.
+pub fn normalize_cloud_handle(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.starts_with("mailto:") || s.starts_with("tel:") {
+        return s.to_string();
+    }
+    if s.contains('@') {
+        return format!("mailto:{}", s.to_ascii_lowercase());
+    }
+    if s.starts_with('+')
+        || (s.len() >= 7
+            && s.chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | ' ' | '(' | ')')))
+    {
+        let digits: String = s
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '+')
+            .collect();
+        if !digits.is_empty() {
+            if digits.starts_with('+') {
+                return format!("tel:{digits}");
+            }
+            return format!("tel:+{digits}");
+        }
+    }
+    s.to_string()
+}
+
+/// Canonicalize a Messages-in-iCloud chat identifier (`iMessage;-;+1555...`,
+/// `iMessage;+;chat12345`, raw handle, or group UUID) so `chatManateeZone` and
+/// `messageManateeZone` converge on the same `LocalStore` conversation key.
+pub fn canonical_cloud_chat_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((_, peer)) = trimmed.split_once(";-;") {
+        return normalize_cloud_handle(peer);
+    }
+    if let Some((_, group_ident)) = trimmed.split_once(";+;") {
+        return group_ident.trim().to_string();
+    }
+    normalize_cloud_handle(trimmed)
+}
+
+/// Convert an Apple CoreData/Cocoa timestamp (seconds or nanoseconds since
+/// 2001-01-01) into Unix epoch nanoseconds (idempotent if already Unix ns).
+pub fn normalize_apple_timestamp_ns(ts: u64) -> u64 {
+    if ts == 0 {
+        return 0;
+    }
+    if ts < 10_000_000_000 {
+        // Seconds since Apple epoch (2001-01-01)
+        ts.saturating_add(APPLE_EPOCH_OFFSET_SECS)
+            .saturating_mul(1_000_000_000)
+    } else if ts < 1_500_000_000_000_000_000 {
+        // Nanoseconds since Apple epoch (2001-01-01)
+        ts.saturating_add(APPLE_EPOCH_OFFSET_SECS.saturating_mul(1_000_000_000))
+    } else {
+        ts
+    }
+}
+
+fn unproto_string(v: &[u8]) -> Option<String> {
+    if v.len() > 2 && v[0] == 0x32 {
+        let mut l: usize = 0;
+        let mut sh = 0u32;
+        let mut pos = 1;
+        loop {
+            let b = *v.get(pos)?;
+            pos += 1;
+            if sh >= usize::BITS {
+                return None;
+            }
+            l |= ((b & 0x7f) as usize) << sh;
+            sh += 7;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        if pos.checked_add(l)? <= v.len() {
+            if let Ok(s) = String::from_utf8(v[pos..pos + l].to_vec()) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    let s = std::str::from_utf8(v).ok()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn unproto_time(data: &[u8]) -> Option<u64> {
+    if data.is_empty() || data[0] != 0x18 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    let mut sh = 0u32;
+    for &b in &data[1..] {
+        if sh >= 64 {
+            return None;
+        }
+        v |= ((b & 0x7f) as u64) << sh;
+        sh += 7;
+        if b & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn combined_record_fields(rec: &DecryptedRecord) -> Vec<(String, Vec<u8>)> {
+    let mut all = rec.fields.clone();
+    for (k, v) in &rec.unencrypted_fields {
+        match v {
+            UnencryptedFieldValue::String(s) => all.push((k.clone(), s.as_bytes().to_vec())),
+            UnencryptedFieldValue::Bytes(b) => all.push((k.clone(), b.clone())),
+            _ => {}
+        }
+    }
+    all
+}
+
+/// Project one decrypted `chatManateeZone` / `chat1ManateeZone` record into
+/// [`LocalStore`], updating display names, participants, group IDs, and
+/// `chat_id_aliases` so subsequent `messageManateeZone` records map into the
+/// exact same conversation.
+pub fn project_chat_record_into_store(
+    rec: &DecryptedRecord,
+    store: &mut LocalStore,
+    chat_id_aliases: &mut HashMap<String, String>,
+) -> Option<String> {
+    let all_fields = combined_record_fields(rec);
+    let parsed = crate::msgtext::decode_chat_record(&rec.record_name, &all_fields).ok()?;
+
+    let is_group_guid = parsed
+        .guid
+        .as_deref()
+        .is_some_and(|g| g.contains(";+;"));
+    let raw_primary = if is_group_guid {
+        parsed
+            .group_id
+            .as_deref()
+            .or(parsed.chat_identifier.as_deref())
+            .or(parsed.guid.as_deref())
+            .unwrap_or(&rec.record_name)
+    } else {
+        parsed
+            .chat_identifier
+            .as_deref()
+            .or(parsed.guid.as_deref())
+            .or(parsed.group_id.as_deref())
+            .unwrap_or(&rec.record_name)
+    };
+    let canonical_id = canonical_cloud_chat_id(raw_primary);
+    if canonical_id.is_empty() {
+        return None;
+    }
+
+    let mut participants: Vec<String> = parsed
+        .participants
+        .iter()
+        .map(|p| normalize_cloud_handle(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if !is_group_guid && participants.is_empty() && (canonical_id.starts_with("mailto:") || canonical_id.starts_with("tel:")) {
+        participants.push(canonical_id.clone());
+    }
+
+    // Record all alias keys (`record_name`, `guid`, `chat_identifier`, `group_id`)
+    // pointing to `canonical_id` so message records referencing any form unify cleanly.
+    for alias in [
+        Some(rec.record_name.as_str()),
+        parsed.guid.as_deref(),
+        parsed.chat_identifier.as_deref(),
+        parsed.group_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = alias.trim();
+        if !trimmed.is_empty() {
+            chat_id_aliases.insert(trimmed.to_string(), canonical_id.clone());
+            let canon_alias = canonical_cloud_chat_id(trimmed);
+            if !canon_alias.is_empty() {
+                chat_id_aliases.insert(canon_alias, canonical_id.clone());
+            }
+        }
+    }
+
+    store.upsert_conversation_metadata(
+        &canonical_id,
+        parsed.display_name,
+        &participants,
+        parsed.group_id.as_deref(),
+    );
+    Some(canonical_id)
+}
+
+/// Project one decrypted `messageManateeZone` record into [`LocalStore`],
+/// preserving message text, sender, normalized Unix timestamp, reply GUID,
+/// `is_from_me`, and attachment metadata.
+pub fn project_message_record_into_store(
+    rec: &DecryptedRecord,
+    store: &mut LocalStore,
+    chat_id_aliases: &HashMap<String, String>,
+    self_handle: Option<&str>,
+) -> Option<(StoredMessage, bool)> {
+    let all_fields = combined_record_fields(rec);
+    let mut text: Option<String> = None;
+    let mut chat_raw: Option<String> = None;
+    let mut sender_raw: Option<String> = None;
+    let mut guid: Option<String> = None;
+    let mut time_ns: Option<u64> = None;
+    let mut reply_to_guid: Option<String> = None;
+    let mut flags: Option<u64> = None;
+    let mut attachments: Vec<StoredAttachment> = Vec::new();
+
+    for (fname, pt) in &all_fields {
+        match fname.as_str() {
+            "msgProto" => {
+                if let Ok(Some(t)) = crate::msgtext::msgproto_text(pt) {
+                    text = Some(t);
+                }
+            }
+            "chatID" | "chatGuid" | "chatGUID" => {
+                if chat_raw.is_none() {
+                    chat_raw = unproto_string(pt);
+                }
+            }
+            "sender" => {
+                sender_raw = unproto_string(pt);
+            }
+            "dcId" if sender_raw.is_none() => {
+                sender_raw = unproto_string(pt);
+            }
+            "guid" => {
+                guid = unproto_string(pt);
+            }
+            "replyToGuid" | "threadOriginatorGuid" | "reply_to_guid" => {
+                if reply_to_guid.is_none() {
+                    reply_to_guid = unproto_string(pt);
+                }
+            }
+            "time" => {
+                if let Some(t) = unproto_time(pt) {
+                    time_ns = Some(t);
+                }
+            }
+            "attachments" | "attachmentGuids" | "cm" => {
+                if let Ok(att) = crate::msgtext::decode_attachment_record(&rec.record_name, &[(fname.clone(), pt.clone())]) {
+                    if let Some(aguid) = att.guid {
+                        attachments.push(StoredAttachment {
+                            guid: aguid,
+                            filename: att.filename.or(att.transfer_name),
+                            mime_type: att.mime_type,
+                            uti: att.uti,
+                            ..Default::default()
+                        });
+                    }
+                } else if let Ok(val) = plist::from_bytes::<plist::Value>(pt) {
+                    if let Some(arr) = val.as_array() {
+                        for item in arr {
+                            if let Some(s) = item.as_string() {
+                                if !s.trim().is_empty() {
+                                    attachments.push(StoredAttachment {
+                                        guid: s.trim().to_string(),
+                                        ..Default::default()
+                                    });
+                                }
+                            } else if let Some(d) = item.as_dictionary() {
+                                if let Some(g) = d
+                                    .get("guid")
+                                    .or_else(|| d.get("g"))
+                                    .and_then(plist::Value::as_string)
+                                {
+                                    attachments.push(StoredAttachment {
+                                        guid: g.to_string(),
+                                        filename: d
+                                            .get("filename")
+                                            .or_else(|| d.get("f"))
+                                            .or_else(|| d.get("transferName"))
+                                            .and_then(plist::Value::as_string)
+                                            .map(str::to_owned),
+                                        mime_type: d
+                                            .get("mimeType")
+                                            .or_else(|| d.get("m"))
+                                            .and_then(plist::Value::as_string)
+                                            .map(str::to_owned),
+                                        uti: d
+                                            .get("uti")
+                                            .or_else(|| d.get("u"))
+                                            .and_then(plist::Value::as_string)
+                                            .map(str::to_owned),
+                                        size: d
+                                            .get("size")
+                                            .and_then(plist::Value::as_unsigned_integer),
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Ok(parsed) = crate::msgtext::decode_message_v3_record(&rec.record_name, &all_fields) {
+        if text.is_none() {
+            text = parsed.text;
+        }
+        if guid.is_none() {
+            guid = parsed.guid;
+        }
+        if sender_raw.is_none() {
+            sender_raw = parsed.sender;
+        }
+        if chat_raw.is_none() {
+            chat_raw = parsed.chat_guid;
+        }
+        if time_ns.is_none() {
+            time_ns = parsed.timestamp;
+        }
+        if reply_to_guid.is_none() {
+            reply_to_guid = parsed.reply_to_guid;
+        }
+        if flags.is_none() {
+            flags = parsed.flags;
+        }
+    }
+
+    if text.is_none() && chat_raw.is_none() && attachments.is_empty() {
+        return None;
+    }
+
+    let sender = sender_raw
+        .as_deref()
+        .map(normalize_cloud_handle)
+        .unwrap_or_default();
+
+    let resolved_chat = chat_raw
+        .as_deref()
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            chat_id_aliases
+                .get(trimmed)
+                .cloned()
+                .or_else(|| {
+                    let canon = canonical_cloud_chat_id(trimmed);
+                    chat_id_aliases.get(&canon).cloned().or(Some(canon))
+                })
+        })
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!sender.is_empty()).then(|| sender.clone()))
+        .unwrap_or_else(|| "unknown".into());
+
+    let self_norm = self_handle.map(normalize_cloud_handle);
+    let is_from_me_flag = flags.is_some_and(|f| (f & 0x04) != 0);
+    let is_from_me = is_from_me_flag
+        || self_norm
+            .as_deref()
+            .is_some_and(|me| !sender.is_empty() && sender.eq_ignore_ascii_case(me));
+
+    let normalized_ts = time_ns.map(normalize_apple_timestamp_ns);
+    let stored = StoredMessage {
+        guid: guid
+            .unwrap_or_else(|| rec.record_name.clone())
+            .to_uppercase(),
+        chat_id: resolved_chat,
+        sender,
+        text,
+        timestamp_ns: normalized_ts,
+        is_from_me,
+        reply_to_guid,
+        attachments,
+        ..Default::default()
+    };
+
+    let is_new = store.upsert_message(stored.clone());
+    Some((stored, is_new))
+}
+
+/// Shared Messages-in-iCloud incremental sync used by both `imsg read` /
+/// `imsg recover-pcs` and Aurora Messages' live backend.
+///
+/// 1. Pulls `chatManateeZone` (falling back to `chat1ManateeZone`) for display
+///    names, participants, and group IDs into `store`.
+/// 2. Pulls `messageManateeZone` page by page, persisting the server change
+///    token after each page and invoking `on_progress(total, running, status)`.
+pub fn sync_messages_from_icloud<F>(
+    ck: &crate::cloudkit::CloudKitClient,
+    pcs_key_bytes: &[u8],
+    store: &mut LocalStore,
+    self_handle: Option<&str>,
+    anisette: &mut dyn crate::anisette::AnisetteProvider,
+    mut on_progress: F,
+) -> Result<MessagesCloudSyncSummary>
+where
+    F: FnMut(usize, bool, &str),
+{
+    let (_pubx, svc_priv) = crate::pcs_zone::parse_pcs_private_key(pcs_key_bytes)?;
+    let owner = ck.owner_id();
+
+    let mut summary = MessagesCloudSyncSummary::default();
+    let mut touched_set: HashSet<String> = HashSet::new();
+    let mut chat_id_aliases: HashMap<String, String> = HashMap::new();
+
+    // 1. Sync chat metadata from `chatManateeZone` (or `chat1ManateeZone`).
+    on_progress(0, true, "Syncing iCloud conversation list...");
+    for &chat_zone in CHAT_MANATEE_ZONES {
+        let since = store.sync_token(chat_zone);
+        match decrypt_zone_records_since(ck, &svc_priv, chat_zone, &owner, since.as_deref(), anisette)
+        {
+            Ok(res) => {
+                for rec in &res.records {
+                    if let Some(cid) =
+                        project_chat_record_into_store(rec, store, &mut chat_id_aliases)
+                    {
+                        touched_set.insert(cid);
+                        summary.synced_chats += 1;
+                    }
+                }
+                if let Some(tok) = res.next_token.filter(|t| !t.is_empty()) {
+                    store.set_sync_token(chat_zone, &tok);
+                }
+                break;
+            }
+            Err(err) => {
+                log::debug!("chat zone {chat_zone} sync skipped: {err}");
+            }
+        }
+    }
+
+    // 2. Unwrap `messageManateeZone` once, then stream pages with incremental tokens.
+    let msg_zone = ck.fetch_zone(anisette, MESSAGE_MANATEE_ZONE, &owner)?;
+    let zone_pi = msg_zone
+        .protection_info
+        .as_ref()
+        .and_then(|p| p.protection_info.clone())
+        .ok_or_else(|| {
+            IMessageError::CloudKit("messageManateeZone has no protection info".into())
+        })?;
+    let (zone_master, zone_ec_priv) = crate::pcs_zone::unwrap_zone(&zone_pi, &svc_priv)?;
+    let zone_record_key: Option<Vec<u8>> = msg_zone
+        .record_protection_info
+        .as_ref()
+        .and_then(|p| p.protection_info.clone())
+        .and_then(|der| crate::pcs_zone::unwrap_record(&der, &zone_ec_priv).ok());
+
+    let max_records: usize = std::env::var("KC_MAX_RECORDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(usize::MAX);
+    const MAX_PAGES: usize = 10_000;
+
+    let mut token = store.sync_token(MESSAGE_MANATEE_ZONE);
+    for _ in 0..MAX_PAGES {
+        let page = ck.retrieve_changes(anisette, MESSAGE_MANATEE_ZONE, &owner, token.as_deref())?;
+        let more_coming = match page.status {
+            1 => true,
+            2 => false,
+            _ => !page.changes.is_empty(),
+        };
+
+        for change in &page.changes {
+            let Some(rec) = &change.record else { continue };
+            let decrypted = decrypt_record_fields(
+                rec,
+                MESSAGE_MANATEE_ZONE,
+                &zone_master,
+                &zone_ec_priv,
+                zone_record_key.as_deref(),
+            );
+            if let Some((stored, is_new)) = project_message_record_into_store(
+                &decrypted,
+                store,
+                &chat_id_aliases,
+                self_handle,
+            ) {
+                touched_set.insert(stored.chat_id.clone());
+                summary.synced_messages += 1;
+                if is_new {
+                    summary.new_messages += 1;
+                }
+                summary.messages.push(stored);
+            }
+            if summary.synced_messages >= max_records {
+                break;
+            }
+        }
+
+        let unchanged = page.continuation_token.as_deref() == token.as_deref();
+        if let Some(t) = page.continuation_token.filter(|t| !t.is_empty()) {
+            store.set_sync_token(MESSAGE_MANATEE_ZONE, &t);
+            token = Some(t);
+        } else {
+            on_progress(
+                summary.synced_messages,
+                false,
+                &format!("Synced {} message(s)", summary.synced_messages),
+            );
+            break;
+        }
+
+        let keep_going = more_coming && !unchanged && summary.synced_messages < max_records;
+        on_progress(
+            summary.synced_messages,
+            keep_going,
+            &format!("Synced {} message(s)...", summary.synced_messages),
+        );
+        if !keep_going {
+            break;
+        }
+    }
+
+    let mut touched_chat_ids: Vec<String> = touched_set.into_iter().collect();
+    touched_chat_ids.sort();
+    summary.touched_chat_ids = touched_chat_ids;
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +909,138 @@ mod tests {
             dec.unencrypted_fields,
             vec![("syncTag".into(), UnencryptedFieldValue::String("v3".into()))]
         );
+    }
+
+    #[test]
+    fn chat_and_message_manatee_records_project_cleanly_into_local_store() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "imsg-cloud-proj-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = LocalStore::open(&dir).unwrap();
+        let mut aliases = HashMap::new();
+
+        // 1. Group chat record from `chatManateeZone` with `prop001` displayName, groupID, participants
+        let mut prop = plist::Dictionary::new();
+        prop.insert("displayName".into(), plist::Value::String("Aurora Kernel Team".into()));
+        prop.insert("groupID".into(), plist::Value::String("GROUP-UUID-42".into()));
+        prop.insert(
+            "participants".into(),
+            plist::Value::Array(vec![
+                plist::Value::String("alice@example.com".into()),
+                plist::Value::String("+14085550199".into()),
+                plist::Value::String("me@icloud.com".into()),
+            ]),
+        );
+        let mut prop_bytes = Vec::new();
+        plist::to_writer_binary(&mut prop_bytes, &plist::Value::Dictionary(prop)).unwrap();
+
+        let chat_rec = DecryptedRecord {
+            record_name: "chat-rec-1".into(),
+            record_type: "chatEncryptedv2".into(),
+            fields: vec![
+                ("guid".into(), b"iMessage;+;chat998877".to_vec()),
+                ("prop001".into(), prop_bytes),
+            ],
+            unencrypted_fields: vec![],
+        };
+        let chat_id = project_chat_record_into_store(&chat_rec, &mut store, &mut aliases).unwrap();
+        assert_eq!(chat_id, "GROUP-UUID-42");
+
+        let conv = store.get_conversation("GROUP-UUID-42").unwrap();
+        assert_eq!(conv.display_name.as_deref(), Some("Aurora Kernel Team"));
+        assert_eq!(conv.participants.len(), 3);
+        assert!(conv.participants.contains(&"mailto:alice@example.com".to_string()));
+        assert!(conv.participants.contains(&"tel:+14085550199".to_string()));
+
+        // 2. Message record from `messageManateeZone` referencing `iMessage;+;chat998877`,
+        //    with gzipped `msgProto` (guid, timestamp, text, sender), `msgProto2` (reply_to_guid),
+        //    and attachment `cm` bplist.
+        let mut msg_proto = Vec::new();
+        // field 1: guid = "MSG-CLOUD-001"
+        msg_proto.extend_from_slice(&[0x0a, 13]);
+        msg_proto.extend_from_slice(b"MSG-CLOUD-001");
+        // field 2: timestamp = 700_000_000_000_000_000 (Apple Cocoa ns)
+        let mut ts_val = 700_000_000_000_000_000u64;
+        msg_proto.push(0x10);
+        while ts_val >= 0x80 {
+            msg_proto.push((ts_val as u8 & 0x7f) | 0x80);
+            ts_val >>= 7;
+        }
+        msg_proto.push(ts_val as u8);
+        // field 3: text = "Recovered from Messages in iCloud!"
+        let body = b"Recovered from Messages in iCloud!";
+        msg_proto.extend_from_slice(&[0x1a, body.len() as u8]);
+        msg_proto.extend_from_slice(body);
+        // field 5: sender = "alice@example.com"
+        let sender = b"alice@example.com";
+        msg_proto.extend_from_slice(&[0x2a, sender.len() as u8]);
+        msg_proto.extend_from_slice(sender);
+        // field 7: chat_guid = "iMessage;+;chat998877"
+        let cguid = b"iMessage;+;chat998877";
+        msg_proto.extend_from_slice(&[0x3a, cguid.len() as u8]);
+        msg_proto.extend_from_slice(cguid);
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&msg_proto).unwrap();
+        let msg_proto_gz = gz.finish().unwrap();
+
+        // msgProto2 field 1: reply_to_guid = "MSG-PARENT-000"
+        let mut msg_proto2 = vec![0x0a, 14];
+        msg_proto2.extend_from_slice(b"MSG-PARENT-000");
+
+        // Attachment `cm` bplist
+        let mut cm = plist::Dictionary::new();
+        cm.insert("g".into(), plist::Value::String("ATT-CLOUD-9".into()));
+        cm.insert("f".into(), plist::Value::String("diagram.png".into()));
+        cm.insert("m".into(), plist::Value::String("image/png".into()));
+        let mut cm_bytes = Vec::new();
+        plist::to_writer_binary(&mut cm_bytes, &plist::Value::Dictionary(cm)).unwrap();
+
+        let msg_rec = DecryptedRecord {
+            record_name: "msg-rec-1".into(),
+            record_type: "MessageEncryptedV3".into(),
+            fields: vec![
+                ("msgProto".into(), msg_proto_gz),
+                ("msgProto2".into(), msg_proto2),
+                ("cm".into(), cm_bytes),
+            ],
+            unencrypted_fields: vec![],
+        };
+
+        let (stored, is_new) = project_message_record_into_store(
+            &msg_rec,
+            &mut store,
+            &aliases,
+            Some("mailto:me@icloud.com"),
+        )
+        .unwrap();
+        assert!(is_new);
+        assert_eq!(stored.guid, "MSG-CLOUD-001");
+        assert_eq!(stored.chat_id, "GROUP-UUID-42");
+        assert_eq!(stored.sender, "mailto:alice@example.com");
+        assert_eq!(stored.text.as_deref(), Some("Recovered from Messages in iCloud!"));
+        assert_eq!(stored.reply_to_guid.as_deref(), Some("MSG-PARENT-000"));
+        assert!(!stored.is_from_me);
+        assert_eq!(
+            stored.timestamp_ns,
+            Some(700_000_000_000_000_000 + APPLE_EPOCH_OFFSET_SECS * 1_000_000_000)
+        );
+        assert_eq!(stored.attachments.len(), 1);
+        assert_eq!(stored.attachments[0].guid, "ATT-CLOUD-9");
+        assert_eq!(stored.attachments[0].filename.as_deref(), Some("diagram.png"));
+        assert_eq!(stored.attachments[0].mime_type.as_deref(), Some("image/png"));
+
+        // Verify LocalStore persisted the message under the group conversation
+        let msgs = store.messages_for_chat("GROUP-UUID-42");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].guid, "MSG-CLOUD-001");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

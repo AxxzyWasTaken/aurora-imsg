@@ -8,6 +8,10 @@
 //! The final `v_Data` parser is `pcs_zone::parse_pcs_private_key`, which
 //! returns the P-256 public x coordinate and private scalar.
 
+pub use crate::keychain_recovery::{
+    list_escrow_devices, recover_messages3_pcs_key, EscrowDeviceInfo,
+};
+
 use crate::cloudkit_proto::{
     ckcode_record_transport::Contents, CkcodeRecordTransport,
     DirectPcsIdentityFetchResponse as Response, Record,

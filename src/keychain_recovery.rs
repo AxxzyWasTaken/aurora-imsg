@@ -6,14 +6,24 @@
 //! `TlkShare.wrapped_key`, TLK share unwrapping, and end-to-end PCS service
 //! key extraction across CKKS zones and DirectPCS fetch responses.
 
-use crate::ckks::{decrypt_zone_records, extract_pcs_service_keys, PcsServiceKey};
+use crate::anisette::AnisetteProvider;
+use crate::ckks::{
+    decrypt_zone_records, extract_pcs_service_keys, PcsServiceKey, ZONE_MANATEE,
+    ZONE_PROTECTED_CLOUD_STORAGE,
+};
+use crate::client::Client;
+use crate::cloudkit::CloudKitClient;
 use crate::cloudkit_proto::{
-    CuttlefishSerializedKey, DirectPcsIdentityFetchResponse, Record, TlkShare,
+    CuttlefishSerializedKey, DirectPcsIdentityFetchResponse, OtBottle, Record, TlkShare,
 };
 use crate::error::{IMessageError, Result};
-use crate::escrow::RecoveredBottleKeys;
+use crate::escrow::{decrypt_ot_bottle, RecoveredBottleKeys};
+use crate::escrow_client::{
+    EscrowProxyClient, EscrowRecordSummary, EscrowRequestHeaders, DEFAULT_PCS_ESCROW_LABEL,
+};
 use crate::keychain::{SivKey, AES256_SIV_KEY_LEN};
 use crate::p384;
+use crate::recover::{recover_escrow_bottle, EscrowRecoveryConfig, RecoverySecret};
 use aes_gcm::aead::generic_array::typenum::U16;
 use aes_gcm::aead::{Aead, Nonce, Payload};
 use aes_gcm::aes::Aes256;
@@ -422,6 +432,732 @@ pub fn recover_direct_pcs_key(
     crate::pcs_sync::recover_pcs_private_key(direct_response, tlk.as_bytes())
 }
 
+// ---------------------------------------------------------------------------
+// High-Level Escrow Device Enumeration & Messages3 PCS Key Recovery
+// ---------------------------------------------------------------------------
+
+/// PCS service identifier for Messages in iCloud (`Messages3` / `iMessage`).
+pub const PCS_SERVICE_MESSAGES3: i64 = 10;
+
+/// Default CloudKit Keychain zones searched for CKKS `TLKShare` / `synckey` / `item` records.
+const DEFAULT_KEYCHAIN_ZONES: &[&str] = &[
+    ZONE_PROTECTED_CLOUD_STORAGE,
+    ZONE_MANATEE,
+    "Engram",
+    "Backups",
+    "LimitedPeersAllowed",
+];
+
+/// Human-friendly, secret-free summary of an iCloud Keychain Escrow device record
+/// returned by a safe read-only `GETRECORDS` call.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EscrowDeviceInfo {
+    pub record_id: String,
+    pub label: String,
+    pub device_name: Option<String>,
+    pub numeric_passcode: Option<bool>,
+    pub passcode_length: Option<u64>,
+    pub remaining_attempts: Option<u64>,
+    pub silent_attempt_allowed: bool,
+}
+
+impl EscrowDeviceInfo {
+    /// Extract human-friendly device & passcode metadata from a `GETRECORDS` [`EscrowRecordSummary`].
+    pub fn from_record_summary(rec: &EscrowRecordSummary) -> Self {
+        let meta = &rec.metadata;
+        let client_meta_owned = extract_nested_dict(meta, "client_metadata")
+            .or_else(|| extract_nested_dict(meta, "clientMetadata"));
+        let client_meta = client_meta_owned.as_ref();
+
+        let device_name = first_nonempty_str(
+            meta,
+            &[
+                "device_name",
+                "deviceName",
+                "com.apple.securebackup.record.device_name",
+                "device_model_name",
+                "deviceModelName",
+                "device_model",
+                "deviceModel",
+            ],
+        )
+        .or_else(|| {
+            client_meta.and_then(|cm| {
+                first_nonempty_str(
+                    cm,
+                    &[
+                        "device_name",
+                        "deviceName",
+                        "device_model_name",
+                        "deviceModelName",
+                        "device_model",
+                        "deviceModel",
+                    ],
+                )
+            })
+        });
+
+        let explicit_numeric = first_bool(
+            meta,
+            &[
+                "UsesNumericPassphrase",
+                "usesNumericPassphrase",
+                "numeric_passcode",
+                "com.apple.securebackup.uses_numeric_passphrase",
+            ],
+        )
+        .or_else(|| {
+            client_meta.and_then(|cm| {
+                first_bool(
+                    cm,
+                    &[
+                        "UsesNumericPassphrase",
+                        "usesNumericPassphrase",
+                        "numeric_passcode",
+                    ],
+                )
+            })
+        });
+
+        let uses_complex = first_bool(
+            meta,
+            &[
+                "UsesComplexPassphrase",
+                "usesComplexPassphrase",
+                "com.apple.securebackup.uses_complex_passphrase",
+            ],
+        )
+        .or_else(|| {
+            client_meta
+                .and_then(|cm| first_bool(cm, &["UsesComplexPassphrase", "usesComplexPassphrase"]))
+        });
+
+        let uses_random = first_bool(
+            meta,
+            &[
+                "UsesRandomPassphrase",
+                "usesRandomPassphrase",
+                "com.apple.securebackup.uses_random_passphrase",
+            ],
+        );
+
+        let numeric_passcode = match (explicit_numeric, uses_complex, uses_random) {
+            (Some(v), _, _) => Some(v),
+            (None, _, Some(true)) => Some(false),
+            (None, Some(complex), _) => Some(!complex),
+            (None, None, _) => None,
+        };
+
+        let passcode_length = first_u64(
+            meta,
+            &[
+                "PassphraseLength",
+                "passphraseLength",
+                "passcode_length",
+                "com.apple.securebackup.passphrase_length",
+                "NumericPassphraseLength",
+            ],
+        )
+        .or_else(|| {
+            client_meta.and_then(|cm| {
+                first_u64(
+                    cm,
+                    &[
+                        "PassphraseLength",
+                        "passphraseLength",
+                        "passcode_length",
+                        "passphrase_length",
+                    ],
+                )
+            })
+        });
+
+        Self {
+            record_id: rec.record_id.clone(),
+            label: rec.label.clone(),
+            device_name,
+            numeric_passcode,
+            passcode_length,
+            remaining_attempts: rec.remaining_attempts.map(u64::from),
+            silent_attempt_allowed: rec.silent_attempt_allowed,
+        }
+    }
+}
+
+fn extract_nested_dict(dict: &plist::Dictionary, key: &str) -> Option<plist::Dictionary> {
+    let val = dict.get(key)?;
+    if let Some(d) = val.as_dictionary() {
+        return Some(d.clone());
+    }
+    if let Some(bytes) = val.as_data() {
+        if let Ok(inner) = plist::from_bytes::<plist::Value>(bytes) {
+            if let Some(d) = inner.into_dictionary() {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+fn first_nonempty_str(dict: &plist::Dictionary, keys: &[&str]) -> Option<String> {
+    for &k in keys {
+        if let Some(s) = dict.get(k).and_then(plist::Value::as_string) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn first_bool(dict: &plist::Dictionary, keys: &[&str]) -> Option<bool> {
+    for &k in keys {
+        let Some(v) = dict.get(k) else { continue };
+        if let Some(b) = v.as_boolean() {
+            return Some(b);
+        }
+        if let Some(i) = v.as_signed_integer() {
+            return Some(i != 0);
+        }
+        if let Some(s) = v.as_string() {
+            if s.eq_ignore_ascii_case("true") || s == "1" {
+                return Some(true);
+            }
+            if s.eq_ignore_ascii_case("false") || s == "0" {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+fn first_u64(dict: &plist::Dictionary, keys: &[&str]) -> Option<u64> {
+    for &k in keys {
+        let Some(v) = dict.get(k) else { continue };
+        if let Some(u) = v.as_unsigned_integer() {
+            return Some(u);
+        }
+        if let Some(i) = v.as_signed_integer() {
+            if i >= 0 {
+                return Some(i as u64);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the account's `escrowProxyUrl`, DSID, and auth tokens from [`Client`].
+fn resolve_escrow_connection(
+    client: &mut Client,
+    anisette: &mut dyn AnisetteProvider,
+) -> Result<(String, String, String, Option<String>)> {
+    let ck = client
+        .cloudkit_session()
+        .ok_or_else(|| IMessageError::Auth("escrow recovery requires an active MME session".into()))?;
+    let dsid = ck.dsid.clone();
+    let mme_auth_token = ck.mme_auth_token.clone();
+    let fallback_url = ck.escrow_proxy_url.clone();
+    let pet_token = client
+        .login_session()
+        .map(|l| l.pet_token.clone())
+        .filter(|s| !s.is_empty());
+
+    let escrow_url = match client.fetch_account_settings(anisette) {
+        Ok(bundle) => bundle.escrow_proxy_url.or(fallback_url),
+        Err(err) => {
+            if let Some(url) = fallback_url {
+                log::debug!("fetch_account_settings failed ({err}); using cached escrowProxyUrl");
+                Some(url)
+            } else {
+                return Err(err);
+            }
+        }
+    }
+    .ok_or_else(|| {
+        IMessageError::Escrow(
+            "account settings did not advertise an escrowProxyUrl (iCloud Keychain may be disabled)"
+                .into(),
+        )
+    })?;
+
+    Ok((escrow_url, dsid, mme_auth_token, pet_token))
+}
+
+/// Build an [`EscrowProxyClient`] and fetch `GETRECORDS` safely (read-only,
+/// ZERO recovery attempts consumed). Falls back from `mmeAuthToken` to `PET`
+/// only for this read-only metadata query if the first token is rejected with
+/// HTTP 401/403.
+fn open_escrow_and_get_records(
+    escrow_url: &str,
+    dsid: &str,
+    mme_auth_token: &str,
+    pet_token: Option<&str>,
+    headers: &EscrowRequestHeaders,
+) -> Result<(EscrowProxyClient, Vec<EscrowRecordSummary>)> {
+    let primary = EscrowProxyClient::new(escrow_url, dsid, mme_auth_token)?;
+    match primary.get_records(headers, DEFAULT_PCS_ESCROW_LABEL) {
+        Ok(records) => Ok((primary, records)),
+        Err(primary_err) => {
+            let auth_rejected = {
+                let msg = primary_err.to_string();
+                msg.contains("401") || msg.contains("403")
+            };
+            if auth_rejected {
+                if let Some(pet) = pet_token.filter(|p| !p.is_empty() && *p != mme_auth_token) {
+                    let secondary = EscrowProxyClient::new(escrow_url, dsid, pet)?;
+                    if let Ok(records) = secondary.get_records(headers, DEFAULT_PCS_ESCROW_LABEL) {
+                        return Ok((secondary, records));
+                    }
+                }
+            }
+            Err(primary_err)
+        }
+    }
+}
+
+/// Safely enumerate iCloud Keychain Escrow device records via read-only
+/// `GETRECORDS`.
+///
+/// Never consumes a SecureBackup recovery attempt.
+pub fn list_escrow_devices(
+    client: &mut Client,
+    anisette: &mut dyn AnisetteProvider,
+) -> Result<Vec<EscrowDeviceInfo>> {
+    let (escrow_url, dsid, mme_auth_token, pet_token) =
+        resolve_escrow_connection(client, anisette)?;
+    let ani_data = anisette.get_data()?;
+    let headers = EscrowRequestHeaders::from_anisette(&ani_data);
+    let (_escrow_client, records) = open_escrow_and_get_records(
+        &escrow_url,
+        &dsid,
+        &mme_auth_token,
+        pet_token.as_deref(),
+        &headers,
+    )?;
+    Ok(records
+        .iter()
+        .map(EscrowDeviceInfo::from_record_summary)
+        .collect())
+}
+
+/// Parse a CloudKit CKKS `tlkshare` [`Record`] into a [`TlkShare`] struct ready
+/// for [`unwrap_tlk_share`].
+pub fn parse_tlk_share_record(record: &Record, zone_name: &str) -> Option<TlkShare> {
+    let rtype = record
+        .r#type
+        .as_ref()
+        .and_then(|t| t.name.as_deref())
+        .unwrap_or("");
+    let has_wrapped = record_field_bytes_or_b64_string(record, "wrappedkey").is_some()
+        || record_field_bytes_or_b64_string(record, "wrappedKey").is_some();
+    if !rtype.eq_ignore_ascii_case("tlkshare") && !(has_wrapped && record_field_str(record, "receiver").is_some()) {
+        return None;
+    }
+
+    let wrapped_key = record_field_bytes_or_b64_string(record, "wrappedkey")
+        .or_else(|| record_field_bytes_or_b64_string(record, "wrappedKey"))?;
+    let receiver = record_field_str(record, "receiver")
+        .or_else(|| record_field_str(record, "recv"));
+    let sender = record_field_str(record, "sender");
+    let receiver_pub = record_field_bytes_or_b64_string(record, "receiverPublicEncryptionKey")
+        .or_else(|| record_field_bytes_or_b64_string(record, "recvpubenc"))
+        .or_else(|| record_field_bytes_or_b64_string(record, "receiverpubenc"));
+    let signature = record_field_bytes_or_b64_string(record, "signature");
+    let key_id = record_ref_uuid(record, "parentkeyref")
+        .or_else(|| record_field_str(record, "keyid"))
+        .or_else(|| record_field_str(record, "keyId"))
+        .or_else(|| {
+            record
+                .record_identifier
+                .as_ref()
+                .and_then(|id| id.value.as_ref())
+                .and_then(|v| v.name.clone())
+        });
+    let service = record_field_str(record, "service")
+        .or_else(|| record_field_str(record, "view"))
+        .unwrap_or_else(|| zone_name.to_string());
+
+    Some(TlkShare {
+        service: Some(service),
+        curve: record_field_u64(record, "curve"),
+        epoch: record_field_u64(record, "epoch"),
+        key_id,
+        poisoned: record_field_u64(record, "poisoned").and_then(|v| u32::try_from(v).ok()),
+        receiver,
+        receiver_public_encryption_key: receiver_pub,
+        sender,
+        signature,
+        version: record_field_u64(record, "version").and_then(|v| u32::try_from(v).ok()),
+        wrapped_key: Some(wrapped_key),
+    })
+}
+
+fn find_record_field<'a>(
+    record: &'a Record,
+    name: &str,
+) -> Option<&'a crate::cloudkit_proto::record::Field> {
+    record.record_field.iter().find(|f| {
+        f.identifier
+            .as_ref()
+            .and_then(|id| id.name.as_deref())
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    })
+}
+
+fn record_field_str(record: &Record, name: &str) -> Option<String> {
+    find_record_field(record, name)?
+        .value
+        .as_ref()?
+        .string_value
+        .clone()
+}
+
+fn record_field_bytes_or_b64_string(record: &Record, name: &str) -> Option<String> {
+    let val = find_record_field(record, name)?.value.as_ref()?;
+    if let Some(s) = &val.string_value {
+        if !s.trim().is_empty() {
+            return Some(s.trim().to_string());
+        }
+    }
+    if let Some(b) = &val.bytes_value {
+        if !b.is_empty() {
+            return Some(base64::engine::general_purpose::STANDARD.encode(b));
+        }
+    }
+    None
+}
+
+fn record_field_u64(record: &Record, name: &str) -> Option<u64> {
+    let i = find_record_field(record, name)?
+        .value
+        .as_ref()?
+        .signed_value?;
+    u64::try_from(i).ok()
+}
+
+fn record_ref_uuid(record: &Record, name: &str) -> Option<String> {
+    find_record_field(record, name)?
+        .value
+        .as_ref()?
+        .reference_value
+        .as_ref()?
+        .record_identifier
+        .as_ref()?
+        .value
+        .as_ref()?
+        .name
+        .clone()
+}
+
+/// Select the Messages3 (`iMessage`) PCS service key from recovered CKKS PCS
+/// keys, validate it with [`crate::pcs_zone::parse_pcs_private_key`], and encode
+/// it in canonical 96-byte `pub_x(32) || pub_y(32) || priv_scalar(32)` format
+/// for `pcs_messages3.bin`.
+pub fn select_and_encode_messages3_pcs_key(keys: &[PcsServiceKey]) -> Result<Vec<u8>> {
+    let chosen = keys
+        .iter()
+        .find(|k| k.service_id == Some(PCS_SERVICE_MESSAGES3))
+        .or_else(|| {
+            keys.iter().find(|k| {
+                let lower = k.service_name.to_ascii_lowercase();
+                lower.contains("imessage")
+                    || lower.contains("messages3")
+                    || lower.contains("messages")
+            })
+        })
+        .ok_or_else(|| {
+            IMessageError::CloudKit(format!(
+                "no Messages3 PCS service key found among {} recovered PCS key(s)",
+                keys.len()
+            ))
+        })?;
+
+    encode_validated_pcs_key(&chosen.raw_v_data)
+}
+
+/// Validate raw PCS key bytes via [`crate::pcs_zone::parse_pcs_private_key`] and
+/// encode them into canonical 96-byte `pub_x(32) || pub_y(32) || priv_scalar(32)`
+/// bytes suitable for saving to `pcs_messages3.bin`.
+pub fn encode_validated_pcs_key(raw_key: &[u8]) -> Result<Vec<u8>> {
+    let (pub_x, mut priv_scalar) = crate::pcs_zone::parse_pcs_private_key(raw_key)?;
+    let pub_uncompressed = crate::p256::public_from_scalar(&priv_scalar);
+    if pub_uncompressed.len() != 65 || pub_uncompressed[0] != 0x04 {
+        priv_scalar.zeroize();
+        return Err(IMessageError::Crypto(
+            "recovered PCS private scalar failed P-256 public key derivation".into(),
+        ));
+    }
+    let mut canonical = Vec::with_capacity(96);
+    canonical.extend_from_slice(&pub_uncompressed[1..33]);
+    canonical.extend_from_slice(&pub_uncompressed[33..65]);
+    canonical.extend_from_slice(&priv_scalar);
+    priv_scalar.zeroize();
+
+    // Round-trip validation through parse_pcs_private_key.
+    let (check_x, mut check_d) = crate::pcs_zone::parse_pcs_private_key(&canonical)?;
+    let matches_pub = check_x == pub_uncompressed[1..33]
+        && (pub_x.len() != 32 || pub_x == pub_uncompressed[1..33]);
+    check_d.zeroize();
+    if !matches_pub {
+        canonical.zeroize();
+        return Err(IMessageError::Crypto(
+            "recovered PCS key failed round-trip validation".into(),
+        ));
+    }
+    Ok(canonical)
+}
+
+fn fetch_all_zone_records(
+    kc: &CloudKitClient,
+    anisette: &mut dyn AnisetteProvider,
+    zone_name: &str,
+    owner_id: &str,
+) -> Result<Vec<Record>> {
+    const MAX_PAGES: usize = 256;
+    let mut records = Vec::new();
+    let mut token: Option<Vec<u8>> = None;
+    for _ in 0..MAX_PAGES {
+        let page = kc.retrieve_changes(anisette, zone_name, owner_id, token.as_deref())?;
+        for ch in page.changes {
+            if let Some(rec) = ch.record {
+                records.push(rec);
+            }
+        }
+        let more_coming = match page.status {
+            1 => true,
+            2 => false,
+            _ => false,
+        };
+        let unchanged = page.continuation_token.as_deref() == token.as_deref();
+        if let Some(next) = page.continuation_token.filter(|t| !t.is_empty()) {
+            token = Some(next);
+        } else {
+            break;
+        }
+        if !more_coming || unchanged {
+            break;
+        }
+    }
+    Ok(records)
+}
+
+fn find_external_ot_bottle(
+    zone_records: &[(String, Vec<Record>)],
+    bottle_id: Option<&str>,
+) -> Option<OtBottle> {
+    for (_zone, recs) in zone_records {
+        for rec in recs {
+            let rec_name = rec
+                .record_identifier
+                .as_ref()
+                .and_then(|id| id.value.as_ref())
+                .and_then(|v| v.name.as_deref())
+                .unwrap_or("");
+            let rtype = rec
+                .r#type
+                .as_ref()
+                .and_then(|t| t.name.as_deref())
+                .unwrap_or("");
+            let id_matches = bottle_id.is_some_and(|bid| {
+                rec_name == bid || record_field_str(rec, "bottleID").as_deref() == Some(bid)
+            });
+            if !id_matches && !rtype.to_ascii_lowercase().contains("bottle") {
+                continue;
+            }
+            for fname in ["bottle", "otBottle", "contents", "data"] {
+                if let Some(raw) = find_record_field(rec, fname)
+                    .and_then(|f| f.value.as_ref())
+                    .and_then(|v| v.bytes_value.as_deref())
+                {
+                    if let Ok(b) = OtBottle::decode(raw) {
+                        if b.ciphertext.is_some() {
+                            return Some(b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// End-to-end one-shot iCloud Keychain Escrow recovery for the `Messages3` PCS
+/// service private key (`pcs_messages3.bin`).
+///
+/// # Safety
+/// - **NEVER retries automatically** on wrong passcode or recovery key (Apple
+///   SecureBackup enforces a ~10-attempt lockout counter).
+/// - Enforces `min_remaining_attempts = 1` so the final attempt is never spent
+///   accidentally.
+/// - Refuses empty secrets before contacting Escrow Proxy.
+/// - Never logs the user's secret or recovered private key bytes.
+pub fn recover_messages3_pcs_key(
+    client: &mut Client,
+    anisette: &mut dyn AnisetteProvider,
+    record_id: Option<String>,
+    secret: RecoverySecret,
+) -> Result<Vec<u8>> {
+    let mut check_bytes = secret.normalized_bytes();
+    let is_empty = check_bytes.is_empty();
+    check_bytes.zeroize();
+    if is_empty {
+        return Err(IMessageError::Escrow(
+            "refusing escrow recovery with an empty secret".into(),
+        ));
+    }
+
+    let (escrow_url, dsid, mme_auth_token, pet_token) =
+        resolve_escrow_connection(client, anisette)?;
+    let ani_data = anisette.get_data()?;
+    let headers = EscrowRequestHeaders::from_anisette(&ani_data);
+
+    // 1. Validate escrow proxy auth via safe read-only GETRECORDS first so we
+    //    know which token works without wasting an SRP attempt.
+    let (escrow_client, _preview_records) = open_escrow_and_get_records(
+        &escrow_url,
+        &dsid,
+        &mme_auth_token,
+        pet_token.as_deref(),
+        &headers,
+    )?;
+
+    // 2. Single-shot Escrow SRP-4096 recovery (NEVER retried on failure!).
+    let mut cfg = EscrowRecoveryConfig::new(dsid, secret);
+    cfg.record_id = record_id;
+    cfg.min_remaining_attempts = 1;
+    let escrow_res = recover_escrow_bottle(&escrow_client, &headers, &cfg)?;
+
+    // 3. Connect to CloudKit Keychain container (`com.apple.security.keychain`)
+    //    and fetch CKKS zones (`ProtectedCloudStorage`, `Manatee`, `Engram`, `Backups`).
+    let mut kc = client.cloudkit_keychain_client()?;
+    let kc_ani = anisette.get_data()?;
+    kc.ck_app_init(&mme_auth_token, &kc_ani)?;
+    let owner_id = kc.owner_id();
+
+    let discovered_zones = kc.list_zones(anisette).unwrap_or_default();
+    let mut target_zones: Vec<String> = Vec::new();
+    for &z in DEFAULT_KEYCHAIN_ZONES {
+        if discovered_zones.is_empty() || discovered_zones.iter().any(|dz| dz == z) {
+            target_zones.push(z.to_string());
+        }
+    }
+    for dz in &discovered_zones {
+        let lower = dz.to_ascii_lowercase();
+        if (lower.contains("pcs")
+            || lower.contains("protectedcloudstorage")
+            || lower.contains("manatee")
+            || lower.contains("engram")
+            || lower.contains("backup")
+            || lower.contains("message"))
+            && !target_zones.iter().any(|z| z == dz)
+        {
+            target_zones.push(dz.clone());
+        }
+    }
+    if target_zones.is_empty() {
+        target_zones = DEFAULT_KEYCHAIN_ZONES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+    }
+
+    let mut fetched_zones: Vec<(String, Vec<Record>)> = Vec::new();
+    for zone_name in &target_zones {
+        match fetch_all_zone_records(&kc, anisette, zone_name, &owner_id) {
+            Ok(recs) if !recs.is_empty() => fetched_zones.push((zone_name.clone(), recs)),
+            Ok(_) => {}
+            Err(err) => log::debug!("CKKS zone {zone_name} fetch skipped: {err}"),
+        }
+    }
+
+    // 4. Obtain RecoveredBottleKeys (inline from escrow plist or external OTBottle in CloudKit).
+    let bottle_keys = if let Some(keys) = escrow_res.bottle_keys.clone() {
+        keys
+    } else if let Some(entropy) = escrow_res.escrow_bottle.bottle_entropy.as_deref() {
+        let bottle_id = escrow_res.escrow_bottle.bottle_id.as_deref();
+        let ot_bottle = find_external_ot_bottle(&fetched_zones, bottle_id).ok_or_else(|| {
+            IMessageError::Escrow(
+                "escrow record recovered entropy but no matching OTBottle was found in CloudKit Keychain"
+                    .into(),
+            )
+        })?;
+        decrypt_ot_bottle(&ot_bottle, entropy)?
+    } else {
+        return Err(IMessageError::Escrow(
+            "escrow recovery completed but record contained neither OTBottle nor bottle entropy"
+                .into(),
+        ));
+    };
+
+    // 5. Extract & unwrap all CKKS TLKShare records using the recovered peer encryption key.
+    let mut shares: Vec<TlkShare> = Vec::new();
+    for (zone_name, recs) in &fetched_zones {
+        for rec in recs {
+            if let Some(share) = parse_tlk_share_record(rec, zone_name) {
+                shares.push(share);
+            }
+        }
+    }
+
+    let mut tlks_by_zone: BTreeMap<String, Vec<SivKey>> = BTreeMap::new();
+    let mut all_tlks: Vec<SivKey> = Vec::new();
+    for share in &shares {
+        if let Ok(tlk) = unwrap_tlk_share(share, &bottle_keys) {
+            let service = share
+                .service
+                .as_deref()
+                .unwrap_or(ZONE_PROTECTED_CLOUD_STORAGE)
+                .to_string();
+            tlks_by_zone.entry(service).or_default().push(tlk.clone());
+            all_tlks.push(tlk);
+        }
+    }
+
+    if all_tlks.is_empty() {
+        return Err(IMessageError::CloudKit(format!(
+            "unlocked escrow bottle for peer {}, but no CKKS TLKShare could be unwrapped across {} zone(s)",
+            bottle_keys.peer_id,
+            fetched_zones.len()
+        )));
+    }
+
+    // 6. Decrypt CKKS zones & extract PCS service private keys.
+    let mut pcs_keys: Vec<PcsServiceKey> = Vec::new();
+    for (zone_name, recs) in &fetched_zones {
+        let mut decrypted_ok = false;
+        if let Some(zone_tlks) = tlks_by_zone.get(zone_name) {
+            for tlk in zone_tlks {
+                if let Ok((_hier, items)) = decrypt_zone_records(zone_name, recs, tlk) {
+                    pcs_keys.extend(extract_pcs_service_keys(&items));
+                    decrypted_ok = true;
+                    break;
+                }
+            }
+        }
+        if !decrypted_ok {
+            for tlk in &all_tlks {
+                if let Ok((_hier, items)) = decrypt_zone_records(zone_name, recs, tlk) {
+                    pcs_keys.extend(extract_pcs_service_keys(&items));
+                    break;
+                }
+            }
+        }
+    }
+
+    for k in &mut all_tlks {
+        k.zeroize();
+    }
+    for list in tlks_by_zone.values_mut() {
+        for k in list {
+            k.zeroize();
+        }
+    }
+
+    // 7. Select & validate the Messages3 PCS service key.
+    select_and_encode_messages3_pcs_key(&pcs_keys)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,5 +1239,154 @@ mod tests {
 
         let recovered_tlk = unwrap_tlk_share(&share, &bottle_keys).unwrap();
         assert_eq!(recovered_tlk, tlk);
+    }
+
+    #[test]
+    fn escrow_device_info_parses_flat_and_nested_client_metadata() {
+        // 1. Flat metadata (numeric 6-digit passcode)
+        let mut flat_meta = plist::Dictionary::new();
+        flat_meta.insert("device_name".into(), plist::Value::String("Deniz's iPhone 16 Pro".into()));
+        flat_meta.insert("UsesNumericPassphrase".into(), plist::Value::Boolean(true));
+        flat_meta.insert("PassphraseLength".into(), plist::Value::Integer(6.into()));
+        let rec1 = EscrowRecordSummary {
+            record_id: "REC-IPHONE-01".into(),
+            label: DEFAULT_PCS_ESCROW_LABEL.into(),
+            bottle_id: Some("bottle-1".into()),
+            remaining_attempts: Some(9),
+            silent_attempt_allowed: false,
+            srp_salt: None,
+            pbkdf2_rounds: Some(20_000),
+            club_cert_der: None,
+            metadata: flat_meta,
+        };
+        let info1 = EscrowDeviceInfo::from_record_summary(&rec1);
+        assert_eq!(info1.record_id, "REC-IPHONE-01");
+        assert_eq!(info1.device_name.as_deref(), Some("Deniz's iPhone 16 Pro"));
+        assert_eq!(info1.numeric_passcode, Some(true));
+        assert_eq!(info1.passcode_length, Some(6));
+        assert_eq!(info1.remaining_attempts, Some(9));
+        assert!(!info1.silent_attempt_allowed);
+
+        // 2. Binary-plist encoded nested `client_metadata` + complex passcode
+        let mut nested = plist::Dictionary::new();
+        nested.insert("device_model_name".into(), plist::Value::String("MacBook Pro (M4 Max)".into()));
+        nested.insert("UsesComplexPassphrase".into(), plist::Value::Boolean(true));
+        nested.insert("passcode_length".into(), plist::Value::Integer(12.into()));
+        let mut nested_bplist = Vec::new();
+        plist::to_writer_binary(&mut nested_bplist, &plist::Value::Dictionary(nested)).unwrap();
+
+        let mut outer_meta = plist::Dictionary::new();
+        outer_meta.insert("client_metadata".into(), plist::Value::Data(nested_bplist));
+        let rec2 = EscrowRecordSummary {
+            record_id: "REC-MAC-02".into(),
+            label: DEFAULT_PCS_ESCROW_LABEL.into(),
+            bottle_id: None,
+            remaining_attempts: Some(10),
+            silent_attempt_allowed: true,
+            srp_salt: None,
+            pbkdf2_rounds: None,
+            club_cert_der: None,
+            metadata: outer_meta,
+        };
+        let info2 = EscrowDeviceInfo::from_record_summary(&rec2);
+        assert_eq!(info2.device_name.as_deref(), Some("MacBook Pro (M4 Max)"));
+        assert_eq!(info2.numeric_passcode, Some(false));
+        assert_eq!(info2.passcode_length, Some(12));
+        assert_eq!(info2.remaining_attempts, Some(10));
+        assert!(info2.silent_attempt_allowed);
+    }
+
+    #[test]
+    fn parse_tlk_share_record_and_encode_messages3_pcs_key_roundtrip() {
+        use crate::cloudkit_proto::{
+            record::field::{Identifier as FieldId, Value as FieldValue},
+            record::Type as RecordType,
+            Identifier, RecordIdentifier, Reference,
+        };
+        let rec = Record {
+            record_identifier: Some(RecordIdentifier {
+                value: Some(Identifier {
+                    name: Some("share-1".into()),
+                    r#type: None,
+                }),
+                zone_identifier: None,
+            }),
+            r#type: Some(RecordType {
+                name: Some("tlkshare".into()),
+            }),
+            record_field: vec![
+                crate::cloudkit_proto::record::Field {
+                    identifier: Some(FieldId {
+                        name: Some("receiver".into()),
+                    }),
+                    value: Some(FieldValue {
+                        string_value: Some("SHA256:peer-a".into()),
+                        ..Default::default()
+                    }),
+                },
+                crate::cloudkit_proto::record::Field {
+                    identifier: Some(FieldId {
+                        name: Some("wrappedkey".into()),
+                    }),
+                    value: Some(FieldValue {
+                        bytes_value: Some(vec![0x01, 0x02, 0x03, 0x04]),
+                        ..Default::default()
+                    }),
+                },
+                crate::cloudkit_proto::record::Field {
+                    identifier: Some(FieldId {
+                        name: Some("parentkeyref".into()),
+                    }),
+                    value: Some(FieldValue {
+                        reference_value: Some(Reference {
+                            r#type: None,
+                            record_identifier: Some(RecordIdentifier {
+                                value: Some(Identifier {
+                                    name: Some("tlk-uuid-99".into()),
+                                    r#type: None,
+                                }),
+                                zone_identifier: None,
+                            }),
+                        }),
+                        ..Default::default()
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+        let share = parse_tlk_share_record(&rec, ZONE_PROTECTED_CLOUD_STORAGE).unwrap();
+        assert_eq!(share.service.as_deref(), Some(ZONE_PROTECTED_CLOUD_STORAGE));
+        assert_eq!(share.receiver.as_deref(), Some("SHA256:peer-a"));
+        assert_eq!(share.key_id.as_deref(), Some("tlk-uuid-99"));
+        assert_eq!(share.wrapped_key.as_deref(), Some("AQIDBA=="));
+
+        // Canonical 96-byte PCS Messages3 key encoding + validation
+        let priv_scalar: Vec<u8> = (10u8..42).collect();
+        let pub_x = crate::p256::public_x_from_scalar(&priv_scalar);
+        let mut raw_v_data = vec![0x30, 0x42, 0x04, 0x40];
+        raw_v_data.extend_from_slice(&pub_x);
+        raw_v_data.extend_from_slice(&priv_scalar);
+
+        let keys = vec![
+            PcsServiceKey {
+                service_name: "PCS Photos - 1".into(),
+                service_id: Some(7),
+                public_x: vec![0u8; 32],
+                private_scalar: vec![0u8; 32],
+                raw_v_data: vec![0u8; 32],
+            },
+            PcsServiceKey {
+                service_name: "PCS iMessage - 10".into(),
+                service_id: Some(PCS_SERVICE_MESSAGES3),
+                public_x: pub_x.clone(),
+                private_scalar: priv_scalar.clone(),
+                raw_v_data,
+            },
+        ];
+        let encoded = select_and_encode_messages3_pcs_key(&keys).unwrap();
+        assert_eq!(encoded.len(), 96);
+        let (parsed_x, parsed_d) = crate::pcs_zone::parse_pcs_private_key(&encoded).unwrap();
+        assert_eq!(parsed_x, pub_x);
+        assert_eq!(parsed_d, priv_scalar);
     }
 }

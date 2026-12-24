@@ -935,7 +935,7 @@ fn cmd_doctor(dir: &Path) -> Result<i32> {
     if dir.join("pcs_messages3.bin").exists() {
         println!("[OK]      Optional PCS Messages3 key present (CloudKit history ready)");
     } else {
-        println!("[INFO]    Optional PCS Messages3 key not set (only needed for `imsg read`)");
+        println!("[INFO]    Optional PCS Messages3 key not set — run: imsg recover-pcs (to sync past iCloud chats)");
     }
 
     if let Some(cmd) = cfg.baa_cmd.as_deref() {
@@ -1158,6 +1158,30 @@ fn cmd_setup(dir: &Path) -> Result<()> {
                 false,
                 false,
             )?;
+        }
+    }
+
+    println!();
+    // Optional Step 7: Messages in iCloud Past Chat Sync
+    let pcs_key_path = std::env::var("KC_MSG_KEY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| dir.join("pcs_messages3.bin"));
+    let default_out = dir.join("messages.jsonl").to_string_lossy().into_owned();
+    if pcs_key_path.exists() {
+        println!("[iCloud] PCS Messages3 key already present — syncing past Messages in iCloud...");
+        if let Err(e) = cmd_read(dir, &default_out) {
+            eprintln!("[iCloud] Past chat sync skipped ({e}); run `imsg read` later to retry.");
+        }
+    } else {
+        println!("[Optional] Messages in iCloud — Past Chat History");
+        let answer = prompt_line("Sync past chats from Messages in iCloud now? [Y/n]: ")?;
+        if answer.is_empty()
+            || answer.eq_ignore_ascii_case("y")
+            || answer.eq_ignore_ascii_case("yes")
+        {
+            if let Err(e) = cmd_recover_pcs(dir, false, None, false, false) {
+                eprintln!("[iCloud] Recovery did not complete ({e}); run `imsg recover-pcs` later.");
+            }
         }
     }
 
@@ -1918,37 +1942,213 @@ fn open_private_append(path: &str) -> Result<std::fs::File> {
     Ok(opts.open(path)?)
 }
 
+fn ensure_mme_client(dir: &Path) -> Result<(Client, Box<dyn AnisetteProvider>, String)> {
+    let (headers, adi_identifier) = device_identity(dir)?;
+    let mut ani = anisette(dir, &adi_identifier)?;
+    let mut client = load_client(dir)?;
+    let mme_token = if let Some(ck_sess) = client.cloudkit_session() {
+        ck_sess.mme_auth_token.clone()
+    } else {
+        let email = resolve_email(dir)?;
+        let tok = client
+            .mme_login(&email, &headers.unique_device_id, &mut *ani)?
+            .mme_auth_token
+            .clone();
+        client.save_state(&client_state_path(dir))?;
+        tok
+    };
+    Ok((client, ani, mme_token))
+}
+
+fn format_escrow_device_line(idx: usize, dev: &imsg::keychain_recovery::EscrowDeviceInfo) -> String {
+    let name = dev
+        .device_name
+        .as_deref()
+        .unwrap_or("iCloud Keychain Escrow Record");
+    let passcode_desc = match (dev.numeric_passcode, dev.passcode_length) {
+        (Some(true), Some(len)) => format!("{len}-digit numeric passcode"),
+        (Some(true), None) => "numeric passcode".to_string(),
+        (Some(false), Some(len)) => format!("{len}-char alphanumeric/recovery secret"),
+        (Some(false), None) => "alphanumeric passcode / recovery key".to_string(),
+        (None, Some(len)) => format!("{len}-char passcode"),
+        (None, None) => "passcode or recovery key".to_string(),
+    };
+    let attempts = match dev.remaining_attempts {
+        Some(n) => format!("{n} attempt(s) left"),
+        None => "attempts unknown".to_string(),
+    };
+    format!(
+        "  {}) {} [id={}] — {}, {} (silent={})",
+        idx + 1,
+        name,
+        dev.record_id,
+        passcode_desc,
+        attempts,
+        dev.silent_attempt_allowed
+    )
+}
+
+fn cmd_recover_pcs(
+    dir: &Path,
+    list_only: bool,
+    record_id: Option<&str>,
+    use_recovery_key: bool,
+    no_sync: bool,
+) -> Result<()> {
+    let (mut client, mut ani, _mme_token) = ensure_mme_client(dir)?;
+    let devices = imsg::keychain_recovery::list_escrow_devices(&mut client, &mut *ani)?;
+
+    if devices.is_empty() {
+        println!("No iCloud Keychain Escrow records found for this Apple ID.");
+        return Ok(());
+    }
+
+    println!("iCloud Keychain Escrow devices ({} record(s), read-only):", devices.len());
+    for (idx, dev) in devices.iter().enumerate() {
+        println!("{}", format_escrow_device_line(idx, dev));
+    }
+
+    if list_only {
+        return Ok(());
+    }
+
+    let chosen_record_id = match record_id {
+        Some(id) => Some(id.to_string()),
+        None if devices.len() == 1 => Some(devices[0].record_id.clone()),
+        None => {
+            let pick = prompt_line("Select device number or press Enter for [1]: ")?;
+            if pick.is_empty() {
+                Some(devices[0].record_id.clone())
+            } else if let Ok(n) = pick.parse::<usize>() {
+                devices
+                    .get(n.saturating_sub(1))
+                    .map(|d| d.record_id.clone())
+                    .ok_or_else(|| IMessageError::Escrow(format!("invalid device index {n}")))?
+                    .into()
+            } else {
+                Some(pick)
+            }
+        }
+    };
+
+    println!();
+    println!("Note: Apple limits escrow unlock attempts (~10). This command tries ONCE and never retries automatically.");
+    let prompt_text = if use_recovery_key {
+        "Enter 28-character Apple Recovery Key (input hidden): "
+    } else {
+        "Enter device passcode / iCloud Security Code (input hidden): "
+    };
+    let mut raw_secret = prompt_password(prompt_text)?;
+    if raw_secret.trim().is_empty() {
+        zeroize::Zeroize::zeroize(&mut raw_secret);
+        return Err(IMessageError::Escrow("aborted: empty secret entered".into()));
+    }
+    let secret = if use_recovery_key {
+        imsg::recover::RecoverySecret::RecoveryKey(raw_secret.clone())
+    } else {
+        imsg::recover::RecoverySecret::Passcode(raw_secret.clone())
+    };
+    zeroize::Zeroize::zeroize(&mut raw_secret);
+
+    println!("Unlocking iCloud Keychain Escrow and extracting Messages3 PCS key...");
+    let mut pcs_bytes = imsg::keychain_recovery::recover_messages3_pcs_key(
+        &mut client,
+        &mut *ani,
+        chosen_record_id,
+        secret,
+    )?;
+
+    let out_key_path = std::env::var("KC_MSG_KEY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| dir.join("pcs_messages3.bin"));
+    let save_res = save_bytes_0600(&out_key_path, &pcs_bytes);
+    zeroize::Zeroize::zeroize(&mut pcs_bytes);
+    save_res?;
+    println!(
+        "Saved validated PCS Messages3 key -> {} (mode 0600)",
+        out_key_path.display()
+    );
+
+    if !no_sync {
+        let out_jsonl = dir.join("messages.jsonl").to_string_lossy().into_owned();
+        println!("Syncing past Messages in iCloud...");
+        cmd_read(dir, &out_jsonl)?;
+    }
+    Ok(())
+}
+
 fn cmd_read(dir: &Path, out_path: &str) -> Result<()> {
     let mut store = LocalStore::open(dir)?;
-    let mut r = open_reader(dir)?;
-    let mut token: Option<Vec<u8>> = store
-        .sync_token(MSG_ZONE)
-        .or_else(|| std::fs::read(dir.join("sync_token")).ok());
-    let mut out = open_private_append(out_path)?;
-    use std::io::Write as _;
-    let mut total = 0usize;
-    loop {
-        let (msgs, next, more_coming) = r.sync_page(token.as_deref())?;
-        for m in &msgs {
-            println!("{}", m.readable());
-            writeln!(out, "{}", m.jsonl())?;
-            store.upsert_message(m.to_stored());
-            total += 1;
-        }
-        let unchanged = next.as_deref() == token.as_deref();
-        if let Some(t) = next.filter(|t| !t.is_empty()) {
-            store.set_sync_token(MSG_ZONE, &t);
-            let _ = std::fs::write(dir.join("sync_token"), &t);
-            token = Some(t);
-        } else {
-            break;
-        }
-        if !more_coming || unchanged {
-            break;
+    let (client, mut ani, mme_token) = ensure_mme_client(dir)?;
+    let mut ck = client.cloudkit_messages_client()?;
+    let ani_data = ani.get_data()?;
+    ck.ck_app_init(&mme_token, &ani_data)?;
+
+    let key_path = std::env::var("KC_MSG_KEY")
+        .unwrap_or_else(|_| dir.join("pcs_messages3.bin").to_string_lossy().into_owned());
+    let mut raw_key = std::fs::read(&key_path).map_err(|e| {
+        IMessageError::CloudKit(format!(
+            "PCS Messages3 key at {}: {} (run: imsg recover-pcs)",
+            key_path, e
+        ))
+    })?;
+
+    // Migrate legacy standalone sync_token file into LocalStore if present.
+    if store.sync_token(MSG_ZONE).is_none() {
+        if let Ok(legacy_tok) = std::fs::read(dir.join("sync_token")) {
+            if !legacy_tok.is_empty() {
+                store.set_sync_token(MSG_ZONE, &legacy_tok);
+            }
         }
     }
+
+    let self_handle = resolve_handle(dir).ok();
+    let sync_res = imsg::cloud_records::sync_messages_from_icloud(
+        &ck,
+        &raw_key,
+        &mut store,
+        self_handle.as_deref(),
+        &mut *ani,
+        |_count, _running, _status| {},
+    );
+    zeroize::Zeroize::zeroize(&mut raw_key);
+    let summary = sync_res?;
+
+    if let Some(tok) = store.sync_token(MSG_ZONE) {
+        let _ = save_bytes_0600(&dir.join("sync_token"), &tok);
+    }
+
+    let mut out = open_private_append(out_path)?;
+    use std::io::Write as _;
+    for m in &summary.messages {
+        let secs = m
+            .timestamp_ns
+            .map(|n| (n / 1_000_000_000) as i64)
+            .unwrap_or(0);
+        let sender = if m.sender.is_empty() { "?" } else { m.sender.as_str() };
+        let text = m.text.as_deref().unwrap_or("<non-text>");
+        let first = text.lines().next().unwrap_or("");
+        println!("[{}] {} | {}: {}", secs, m.chat_id, sender, first);
+        writeln!(
+            out,
+            "{}",
+            json!({
+                "guid": m.guid,
+                "chat": m.chat_id,
+                "sender": m.sender,
+                "text": m.text,
+                "time_ns": m.timestamp_ns,
+                "reply_to_guid": m.reply_to_guid,
+                "attachments": m.attachments.len(),
+            })
+        )?;
+    }
+
     store.save()?;
-    println!("done: {} message(s) -> {}", total, out_path);
+    println!(
+        "done: {} chat(s), {} message(s) ({} new) -> {}",
+        summary.synced_chats, summary.synced_messages, summary.new_messages, out_path
+    );
     Ok(())
 }
 
@@ -3282,7 +3482,9 @@ fn print_help(dir: &Path) {
     eprintln!("  chats                              List locally stored conversations");
     eprintln!("  history <chat_id>                  Show stored messages for a conversation");
     eprintln!("  zones                              List live CloudKit zones and account policy");
-    eprintln!("  read   [--out FILE]                Sync Messages-in-iCloud backlog into store + JSONL");
+    eprintln!("  recover-pcs [--list] [--record-id ID] [--recovery-key] [--no-sync]");
+    eprintln!("                                     List escrow devices or recover pcs_messages3.bin and sync history");
+    eprintln!("  read   [--out FILE]                Sync Messages-in-iCloud chats & messages into store + JSONL");
     eprintln!("  attachment <rec> --out FILE        Download and decrypt a Messages-in-iCloud attachment");
     eprintln!("  poll   [--interval N] [--out FILE] Follow new Messages-in-iCloud records");
     eprintln!("  photos [--deleted]                 List iCloud Photos records (or Recently Deleted)");
@@ -3396,6 +3598,20 @@ fn main() {
             )),
         },
         "zones" => cmd_zones(&dir).map(|_| 0),
+        "recover-pcs" => {
+            let list_only = args.iter().any(|a| a == "--list");
+            let record_id = flag_value(&args, "--record-id");
+            let use_recovery_key = args.iter().any(|a| a == "--recovery-key");
+            let no_sync = args.iter().any(|a| a == "--no-sync");
+            cmd_recover_pcs(
+                &dir,
+                list_only,
+                record_id.as_deref(),
+                use_recovery_key,
+                no_sync,
+            )
+            .map(|_| 0)
+        }
         "chats" => cmd_chats(&dir).map(|_| 0),
         "history" => match args.get(2) {
             Some(chat) => cmd_history(&dir, chat).map(|_| 0),
