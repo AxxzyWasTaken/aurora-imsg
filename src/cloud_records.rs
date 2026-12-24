@@ -49,6 +49,7 @@ const APPLE_EPOCH_OFFSET_SECS: u64 = 978_307_200;
 #[derive(Clone, Debug, PartialEq)]
 pub enum UnencryptedFieldValue {
     String(String),
+    StringList(Vec<String>),
     Bytes(Vec<u8>),
     Int64(i64),
     Double(f64),
@@ -121,6 +122,18 @@ pub fn decrypt_record_fields(
         if value.is_encrypted != Some(true) {
             let uv = if let Some(s) = &value.string_value {
                 UnencryptedFieldValue::String(s.clone())
+            } else if !value.list_values.is_empty() {
+                let items: Vec<String> = value
+                    .list_values
+                    .iter()
+                    .filter_map(|lv| lv.string_value.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                if !items.is_empty() {
+                    UnencryptedFieldValue::StringList(items)
+                } else {
+                    UnencryptedFieldValue::Other
+                }
             } else if let Some(b) = &value.bytes_value {
                 UnencryptedFieldValue::Bytes(b.clone())
             } else if let Some(i) = value.signed_value {
@@ -287,7 +300,14 @@ pub fn decrypt_zone_records_since(
     let mut deleted_record_names = Vec::new();
     let mut token: Option<Vec<u8>> = since_token.map(|t| t.to_vec());
     for _ in 0..MAX_PAGES {
-        let page = ck.retrieve_changes(anisette, zone_name, owner_id, token.as_deref())?;
+        let page = ck.retrieve_changes_opts(
+            anisette,
+            zone_name,
+            owner_id,
+            token.as_deref(),
+            500,
+            None,
+        )?;
         for change in &page.changes {
             if let Some(rec) = &change.record {
                 records.push(rec.clone());
@@ -301,7 +321,7 @@ pub fn decrypt_zone_records_since(
         }
         let more_coming = match page.status {
             1 => true,
-            2 => false,
+            3 => false,
             _ => !page.changes.is_empty(),
         };
         let unchanged = page.continuation_token.as_deref() == token.as_deref();
@@ -404,17 +424,23 @@ pub fn canonical_cloud_chat_id(raw: &str) -> String {
 }
 
 /// Convert an Apple CoreData/Cocoa timestamp (seconds or nanoseconds since
-/// 2001-01-01) into Unix epoch nanoseconds (idempotent if already Unix ns).
+/// 2001-01-01) or Unix timestamp (s/ms/ns) into Unix epoch nanoseconds.
 pub fn normalize_apple_timestamp_ns(ts: u64) -> u64 {
     if ts == 0 {
         return 0;
     }
-    if ts < 10_000_000_000 {
-        // Seconds since Apple epoch (2001-01-01)
+    if ts < 1_200_000_000 {
+        // Seconds since Apple epoch (2001-01-01 .. ~2039)
         ts.saturating_add(APPLE_EPOCH_OFFSET_SECS)
             .saturating_mul(1_000_000_000)
+    } else if ts < 10_000_000_000 {
+        // Unix seconds (2008 .. 2286)
+        ts.saturating_mul(1_000_000_000)
+    } else if ts < 10_000_000_000_000 {
+        // Unix milliseconds
+        ts.saturating_mul(1_000_000)
     } else if ts < 1_500_000_000_000_000_000 {
-        // Nanoseconds since Apple epoch (2001-01-01)
+        // Nanoseconds since Apple epoch (2001-01-01 .. ~2048)
         ts.saturating_add(APPLE_EPOCH_OFFSET_SECS.saturating_mul(1_000_000_000))
     } else {
         ts
@@ -422,7 +448,10 @@ pub fn normalize_apple_timestamp_ns(ts: u64) -> u64 {
 }
 
 fn unproto_string(v: &[u8]) -> Option<String> {
-    if v.len() > 2 && v[0] == 0x32 {
+    if v.is_empty() {
+        return None;
+    }
+    if v[0] == 0x32 {
         let mut l: usize = 0;
         let mut sh = 0u32;
         let mut pos = 1;
@@ -438,6 +467,9 @@ fn unproto_string(v: &[u8]) -> Option<String> {
                 break;
             }
         }
+        if l == 0 {
+            return None;
+        }
         if pos.checked_add(l)? <= v.len() {
             if let Ok(s) = String::from_utf8(v[pos..pos + l].to_vec()) {
                 let trimmed = s.trim();
@@ -446,13 +478,20 @@ fn unproto_string(v: &[u8]) -> Option<String> {
                 }
             }
         }
+        return None;
+    }
+    if v.iter().any(|&b| b == 0) {
+        return None;
     }
     let s = std::str::from_utf8(v).ok()?.trim();
-    (!s.is_empty()).then(|| s.to_string())
+    if s.is_empty() || s.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+        return None;
+    }
+    Some(s.to_string())
 }
 
-fn unproto_time(data: &[u8]) -> Option<u64> {
-    if data.is_empty() || data[0] != 0x18 {
+fn unproto_varint(data: &[u8]) -> Option<u64> {
+    if data.len() < 2 || !matches!(data[0], 0x18 | 0x20) {
         return None;
     }
     let mut v: u64 = 0;
@@ -470,11 +509,18 @@ fn unproto_time(data: &[u8]) -> Option<u64> {
     None
 }
 
+fn unproto_time(data: &[u8]) -> Option<u64> {
+    unproto_varint(data)
+}
+
 fn combined_record_fields(rec: &DecryptedRecord) -> Vec<(String, Vec<u8>)> {
     let mut all = rec.fields.clone();
     for (k, v) in &rec.unencrypted_fields {
         match v {
             UnencryptedFieldValue::String(s) => all.push((k.clone(), s.as_bytes().to_vec())),
+            UnencryptedFieldValue::StringList(list) => {
+                all.push((k.clone(), list.join(",").into_bytes()));
+            }
             UnencryptedFieldValue::Bytes(b) => all.push((k.clone(), b.clone())),
             _ => {}
         }
@@ -571,8 +617,11 @@ pub fn project_message_record_into_store(
     let mut text: Option<String> = None;
     let mut chat_raw: Option<String> = None;
     let mut sender_raw: Option<String> = None;
+    let mut dc_id_raw: Option<String> = None;
     let mut guid: Option<String> = None;
     let mut time_ns: Option<u64> = None;
+    let mut date_delivered_ns: Option<u64> = None;
+    let mut date_read_ns: Option<u64> = None;
     let mut reply_to_guid: Option<String> = None;
     let mut flags: Option<u64> = None;
     let mut attachments: Vec<StoredAttachment> = Vec::new();
@@ -592,8 +641,13 @@ pub fn project_message_record_into_store(
             "sender" => {
                 sender_raw = unproto_string(pt);
             }
-            "dcId" if sender_raw.is_none() => {
-                sender_raw = unproto_string(pt);
+            "dcId" => {
+                dc_id_raw = unproto_string(pt);
+            }
+            "flags" => {
+                if let Some(f) = unproto_varint(pt) {
+                    flags = Some(f);
+                }
             }
             "guid" => {
                 guid = unproto_string(pt);
@@ -690,16 +744,48 @@ pub fn project_message_record_into_store(
         if flags.is_none() {
             flags = parsed.flags;
         }
+        if date_delivered_ns.is_none() {
+            date_delivered_ns = parsed.date_delivered;
+        }
+        if date_read_ns.is_none() {
+            date_read_ns = parsed.date_read;
+        }
     }
 
     if text.is_none() && chat_raw.is_none() && attachments.is_empty() {
         return None;
     }
 
-    let sender = sender_raw
+    let self_norm = self_handle.map(normalize_cloud_handle);
+    let dc_id_norm = dc_id_raw
         .as_deref()
         .map(normalize_cloud_handle)
-        .unwrap_or_default();
+        .filter(|s| !s.is_empty());
+    let parsed_sender = sender_raw
+        .as_deref()
+        .map(normalize_cloud_handle)
+        .filter(|s| !s.is_empty());
+
+    // Apple MessageEncryptedV3 sets bit 0x04 (`is_from_me`) in `flags` and encodes
+    // `sender` as empty `[0x32, 0x00]` on outgoing messages while putting our own
+    // handle in `dcId`.
+    let is_from_me_flag = flags.is_some_and(|f| (f & 0x04) != 0);
+    let is_from_me = is_from_me_flag
+        || (parsed_sender.is_none() && dc_id_norm.is_some())
+        || self_norm
+            .as_deref()
+            .zip(parsed_sender.as_deref())
+            .is_some_and(|(me, s)| s.eq_ignore_ascii_case(me));
+
+    let sender = if is_from_me {
+        self_norm
+            .clone()
+            .or(dc_id_norm.clone())
+            .or(parsed_sender)
+            .unwrap_or_default()
+    } else {
+        parsed_sender.unwrap_or_default()
+    };
 
     let resolved_chat = chat_raw
         .as_deref()
@@ -714,15 +800,19 @@ pub fn project_message_record_into_store(
                 })
         })
         .filter(|s| !s.is_empty())
-        .or_else(|| (!sender.is_empty()).then(|| sender.clone()))
+        .or_else(|| (!is_from_me && !sender.is_empty()).then(|| sender.clone()))
         .unwrap_or_else(|| "unknown".into());
 
-    let self_norm = self_handle.map(normalize_cloud_handle);
-    let is_from_me_flag = flags.is_some_and(|f| (f & 0x04) != 0);
-    let is_from_me = is_from_me_flag
-        || self_norm
-            .as_deref()
-            .is_some_and(|me| !sender.is_empty() && sender.eq_ignore_ascii_case(me));
+    let delivered_by = if is_from_me && date_delivered_ns.is_some() {
+        vec![resolved_chat.clone()]
+    } else {
+        Vec::new()
+    };
+    let read_by = if is_from_me && date_read_ns.is_some() {
+        vec![resolved_chat.clone()]
+    } else {
+        Vec::new()
+    };
 
     let normalized_ts = time_ns.map(normalize_apple_timestamp_ns);
     let stored = StoredMessage {
@@ -736,10 +826,12 @@ pub fn project_message_record_into_store(
         is_from_me,
         reply_to_guid,
         attachments,
+        delivered_by,
+        read_by,
         ..Default::default()
     };
 
-    let is_new = store.upsert_message(stored.clone());
+    let is_new = store.upsert_message_with_options(stored.clone(), false);
     Some((stored, is_new))
 }
 
@@ -768,7 +860,7 @@ where
     let mut touched_set: HashSet<String> = HashSet::new();
     let mut chat_id_aliases: HashMap<String, String> = HashMap::new();
 
-    // 1. Sync chat metadata from `chatManateeZone` (or `chat1ManateeZone`).
+    // 1. Sync chat metadata from ALL chat zones (`chatManateeZone` + `chat1ManateeZone`).
     on_progress(0, true, "Syncing iCloud conversation list...");
     for &chat_zone in CHAT_MANATEE_ZONES {
         let since = store.sync_token(chat_zone);
@@ -786,7 +878,6 @@ where
                 if let Some(tok) = res.next_token.filter(|t| !t.is_empty()) {
                     store.set_sync_token(chat_zone, &tok);
                 }
-                break;
             }
             Err(err) => {
                 log::debug!("chat zone {chat_zone} sync skipped: {err}");
@@ -818,10 +909,17 @@ where
 
     let mut token = store.sync_token(MESSAGE_MANATEE_ZONE);
     for _ in 0..MAX_PAGES {
-        let page = ck.retrieve_changes(anisette, MESSAGE_MANATEE_ZONE, &owner, token.as_deref())?;
+        let page = ck.retrieve_changes_opts(
+            anisette,
+            MESSAGE_MANATEE_ZONE,
+            &owner,
+            token.as_deref(),
+            500,
+            None,
+        )?;
         let more_coming = match page.status {
             1 => true,
-            2 => false,
+            3 => false,
             _ => !page.changes.is_empty(),
         };
 
@@ -1040,6 +1138,113 @@ mod tests {
         let msgs = store.messages_for_chat("GROUP-UUID-42");
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].guid, "MSG-CLOUD-001");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_protobuf_sender_and_flags_classify_outgoing_without_literal_two() {
+        let dir = std::env::temp_dir().join(format!(
+            "imsg-cloud-flags-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = LocalStore::open(&dir).unwrap();
+        let aliases = HashMap::new();
+
+        // Outgoing MessageEncryptedV3 matching live Apple CloudKit wire bytes:
+        // sender = [0x32, 0x00] (empty stringValue), flags = [0x18, 0x85, 0xe0, 0x42] (0x10b005, bit 0x04 set),
+        // dcId = "me@example.com", chatID = "iMessage;-;+15551234567".
+        let mut msg_proto_raw = Vec::new();
+        msg_proto_raw.extend_from_slice(&[0x1a, 0x05]); // field 3: "hello"
+        msg_proto_raw.extend_from_slice(b"hello");
+        msg_proto_raw.extend_from_slice(&[0x48, 0x80, 0x01]); // field 9 (date_delivered = 128)
+        msg_proto_raw.extend_from_slice(&[0x68, 0x80, 0x01]); // field 13 (date_read = 128)
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, &msg_proto_raw).unwrap();
+        let msg_proto_gz = gz.finish().unwrap();
+
+        let mk_ck_str = |s: &str| -> Vec<u8> {
+            let mut out = vec![0x32, s.len() as u8];
+            out.extend_from_slice(s.as_bytes());
+            out
+        };
+
+        let out_rec = DecryptedRecord {
+            record_name: "REC-OUT-1".into(),
+            record_type: "MessageEncryptedV3".into(),
+            fields: vec![
+                ("msgProto".into(), msg_proto_gz.clone()),
+                ("chatID".into(), mk_ck_str("iMessage;-;+15551234567")),
+                ("sender".into(), vec![0x32, 0x00]),
+                ("dcId".into(), mk_ck_str("me@example.com")),
+                ("flags".into(), vec![0x18, 0x85, 0xe0, 0x42]),
+                ("guid".into(), mk_ck_str("OUT-GUID-1")),
+                (
+                    "time".into(),
+                    vec![0x18, 0x80, 0xe9, 0xfe, 0xb4, 0xdd, 0xb5, 0xf1, 0xa6, 0x0b],
+                ),
+            ],
+            unencrypted_fields: vec![],
+        };
+        let (out_msg, _) = project_message_record_into_store(
+            &out_rec,
+            &mut store,
+            &aliases,
+            Some("mailto:me@example.com"),
+        )
+        .unwrap();
+        assert!(out_msg.is_from_me);
+        assert_eq!(out_msg.sender, "mailto:me@example.com");
+        assert_eq!(out_msg.chat_id, "tel:+15551234567");
+        assert!(!out_msg.delivered_by.is_empty());
+        assert!(!out_msg.read_by.is_empty());
+        assert!(!store.has_corrupt_placeholder_senders());
+
+        // Incoming message with flags = 0x103001 (bit 0x04 clear) and real peer sender.
+        let in_rec = DecryptedRecord {
+            record_name: "REC-IN-1".into(),
+            record_type: "MessageEncryptedV3".into(),
+            fields: vec![
+                ("msgProto".into(), msg_proto_gz),
+                ("chatID".into(), mk_ck_str("iMessage;-;+15551234567")),
+                ("sender".into(), mk_ck_str("+15551234567")),
+                ("dcId".into(), mk_ck_str("me@example.com")),
+                ("flags".into(), vec![0x18, 0x81, 0xe0, 0x40]),
+                ("guid".into(), mk_ck_str("IN-GUID-1")),
+            ],
+            unencrypted_fields: vec![],
+        };
+        let (in_msg, _) = project_message_record_into_store(
+            &in_rec,
+            &mut store,
+            &aliases,
+            Some("mailto:me@example.com"),
+        )
+        .unwrap();
+        assert!(!in_msg.is_from_me);
+        assert_eq!(in_msg.sender, "tel:+15551234567");
+
+        let conv = store.get_conversation("tel:+15551234567").unwrap();
+        assert_eq!(conv.participants, vec!["tel:+15551234567".to_string()]);
+        assert_eq!(conv.unread_count, 0);
+
+        // Chat record with empty `name: [0x32, 0x00]` must NOT set display_name to "2".
+        let chat_rec = DecryptedRecord {
+            record_name: "CHAT-REC-1".into(),
+            record_type: "chatEncryptedv2".into(),
+            fields: vec![
+                ("cid".into(), mk_ck_str("+15551234567")),
+                ("name".into(), vec![0x32, 0x00]),
+                ("guid".into(), mk_ck_str("iMessage;-;+15551234567")),
+            ],
+            unencrypted_fields: vec![],
+        };
+        let mut chat_aliases = HashMap::new();
+        let cid = project_chat_record_into_store(&chat_rec, &mut store, &mut chat_aliases).unwrap();
+        assert_eq!(cid, "tel:+15551234567");
+        let conv2 = store.get_conversation("tel:+15551234567").unwrap();
+        assert_eq!(conv2.display_name, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

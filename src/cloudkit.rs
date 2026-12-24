@@ -939,6 +939,19 @@ impl CloudKitClient {
         owner_id: &str,
         sync_token: Option<&[u8]>,
     ) -> Result<RetrieveChangesPage> {
+        self.retrieve_changes_opts(anisette, zone_name, owner_id, sync_token, 200, None)
+    }
+
+    /// Fetch one page of record changes with explicit `max_changes` and optional `newest_first`.
+    pub fn retrieve_changes_opts(
+        &self,
+        anisette: &mut dyn AnisetteProvider,
+        zone_name: &str,
+        owner_id: &str,
+        sync_token: Option<&[u8]>,
+        max_changes: u32,
+        newest_first: Option<bool>,
+    ) -> Result<RetrieveChangesPage> {
         let op = ckdp::RequestOperation {
             request: Some(ckdp::Operation {
                 operation_uuid: Some(crate::mmcs::random_uuid_v4()),
@@ -949,8 +962,9 @@ impl CloudKitClient {
             retrieve_changes_request: Some(ckdp::RetrieveChangesRequest {
                 sync_continuation_token: sync_token.map(|t| t.to_vec()),
                 zone_identifier: Some(build_zone_identifier(zone_name, owner_id)),
-                max_changes: Some(200),
+                max_changes: Some(max_changes),
                 requested_changes_types: Some(1),
+                newest_first,
                 ..Default::default()
             }),
             ..Default::default()

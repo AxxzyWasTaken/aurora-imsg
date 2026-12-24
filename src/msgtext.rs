@@ -204,6 +204,8 @@ pub struct ParsedMessageV3 {
     pub sender: Option<String>,
     pub chat_guid: Option<String>,
     pub timestamp: Option<u64>,
+    pub date_delivered: Option<u64>,
+    pub date_read: Option<u64>,
     pub flags: Option<u64>,
     pub reply_to_guid: Option<String>,
     pub extra_protos: Vec<(String, Vec<(u64, Vec<u8>)>)>,
@@ -302,6 +304,8 @@ pub fn decode_message_v3_record(
                         out.chat_guid = Some(s.to_string());
                     }
                 }
+                (9, WireValue::Varint(v)) if v > 0 => out.date_delivered = Some(v),
+                (13, WireValue::Varint(v)) if v > 0 => out.date_read = Some(v),
                 _ => {}
             }
         }
@@ -346,7 +350,10 @@ pub fn decode_message_v3_record(
 }
 
 fn decode_ck_string(v: &[u8]) -> Option<String> {
-    if v.len() > 2 && v[0] == 0x32 {
+    if v.is_empty() {
+        return None;
+    }
+    if v[0] == 0x32 {
         let mut l: usize = 0;
         let mut sh = 0u32;
         let mut pos = 1;
@@ -362,6 +369,9 @@ fn decode_ck_string(v: &[u8]) -> Option<String> {
                 break;
             }
         }
+        if l == 0 {
+            return None;
+        }
         if pos.checked_add(l)? <= v.len() {
             if let Ok(s) = String::from_utf8(v[pos..pos + l].to_vec()) {
                 let trimmed = s.trim();
@@ -370,9 +380,16 @@ fn decode_ck_string(v: &[u8]) -> Option<String> {
                 }
             }
         }
+        return None;
+    }
+    if v.iter().any(|&b| b == 0) {
+        return None;
     }
     let s = std::str::from_utf8(v).ok()?.trim();
-    (!s.is_empty()).then(|| s.to_string())
+    if s.is_empty() || s.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 fn push_unique_participant(out: &mut Vec<String>, candidate: &str) {
@@ -398,16 +415,32 @@ pub fn decode_chat_record(
     if let Some(g) = find_field(fields, "guid") {
         out.guid = decode_ck_string(g);
     }
-    if let Some(cid) = find_field(fields, "chatID").or_else(|| find_field(fields, "chatIdentifier")) {
+    if let Some(cid) = find_field(fields, "cid")
+        .or_else(|| find_field(fields, "chatID"))
+        .or_else(|| find_field(fields, "chatIdentifier"))
+    {
         out.chat_identifier = decode_ck_string(cid);
     }
-    if let Some(dn) = find_field(fields, "displayName").or_else(|| find_field(fields, "dn")) {
+    if let Some(dn) = find_field(fields, "displayName")
+        .or_else(|| find_field(fields, "dn"))
+        .or_else(|| find_field(fields, "name"))
+    {
         out.display_name = decode_ck_string(dn);
     }
-    if let Some(gid) = find_field(fields, "groupID").or_else(|| find_field(fields, "groupId")) {
+    if let Some(gid) = find_field(fields, "groupID")
+        .or_else(|| find_field(fields, "groupId"))
+        .or_else(|| find_field(fields, "gid"))
+        .or_else(|| find_field(fields, "ogid"))
+    {
         out.group_id = decode_ck_string(gid);
     }
-    if let Some(parts) = find_field(fields, "participants").or_else(|| find_field(fields, "p")) {
+    if let Some(svc) = find_field(fields, "svc").or_else(|| find_field(fields, "serviceName")) {
+        out.service_name = decode_ck_string(svc);
+    }
+    if let Some(parts) = find_field(fields, "participants")
+        .or_else(|| find_field(fields, "ptcpts"))
+        .or_else(|| find_field(fields, "p"))
+    {
         if let Ok(val) = plist::from_bytes::<plist::Value>(parts) {
             if let Some(arr) = val.as_array() {
                 for item in arr {
@@ -422,63 +455,67 @@ pub fn decode_chat_record(
             }
         }
     }
-    if let Some(prop) = find_field(fields, "prop001") {
-        if let Ok(val) = plist::from_bytes::<plist::Value>(prop) {
-            if let Some(d) = val.as_dictionary() {
-                if out.display_name.is_none() {
-                    if let Some(name) = d
-                        .get("displayName")
-                        .or_else(|| d.get("dn"))
-                        .and_then(plist::Value::as_string)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        out.display_name = Some(name.to_string());
+    for prop_key in ["prop001", "prop"] {
+        if let Some(prop) = find_field(fields, prop_key) {
+            if let Ok(val) = plist::from_bytes::<plist::Value>(prop) {
+                if let Some(d) = val.as_dictionary() {
+                    if out.display_name.is_none() {
+                        if let Some(name) = d
+                            .get("displayName")
+                            .or_else(|| d.get("dn"))
+                            .and_then(plist::Value::as_string)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.display_name = Some(name.to_string());
+                        }
                     }
-                }
-                if out.group_id.is_none() {
-                    if let Some(gid) = d
-                        .get("groupID")
-                        .or_else(|| d.get("groupId"))
-                        .and_then(plist::Value::as_string)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        out.group_id = Some(gid.to_string());
+                    if out.group_id.is_none() {
+                        if let Some(gid) = d
+                            .get("groupID")
+                            .or_else(|| d.get("groupId"))
+                            .and_then(plist::Value::as_string)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.group_id = Some(gid.to_string());
+                        }
                     }
-                }
-                if out.chat_identifier.is_none() {
-                    if let Some(cid) = d
-                        .get("chatIdentifier")
-                        .or_else(|| d.get("chatID"))
-                        .and_then(plist::Value::as_string)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        out.chat_identifier = Some(cid.to_string());
+                    if out.chat_identifier.is_none() {
+                        if let Some(cid) = d
+                            .get("chatIdentifier")
+                            .or_else(|| d.get("chatID"))
+                            .and_then(plist::Value::as_string)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.chat_identifier = Some(cid.to_string());
+                        }
                     }
-                }
-                if out.guid.is_none() {
-                    if let Some(g) = d
-                        .get("guid")
-                        .and_then(plist::Value::as_string)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        out.guid = Some(g.to_string());
+                    if out.guid.is_none() {
+                        if let Some(g) = d
+                            .get("guid")
+                            .and_then(plist::Value::as_string)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.guid = Some(g.to_string());
+                        }
                     }
-                }
-                for key in ["participants", "handleIDs", "handles", "p"] {
-                    if let Some(arr) = d.get(key).and_then(plist::Value::as_array) {
-                        for item in arr {
-                            if let Some(s) = item.as_string() {
-                                push_unique_participant(&mut out.participants, s);
+                    for key in ["participants", "handleIDs", "handles", "p"] {
+                        if let Some(arr) = d.get(key).and_then(plist::Value::as_array) {
+                            for item in arr {
+                                if let Some(s) = item.as_string() {
+                                    push_unique_participant(&mut out.participants, s);
+                                }
                             }
                         }
                     }
                 }
+                if out.properties.is_none() {
+                    out.properties = Some(val);
+                }
             }
-            out.properties = Some(val);
         }
     }
     if let Some(raw) = find_field(fields, "proto001") {

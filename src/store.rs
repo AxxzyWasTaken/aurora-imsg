@@ -244,6 +244,12 @@ impl LocalStore {
     /// this was a new message GUID, `false` if it updated/deduplicated an
     /// existing one.
     pub fn upsert_message(&mut self, msg: StoredMessage) -> bool {
+        self.upsert_message_with_options(msg, true)
+    }
+
+    /// Insert or update a message, controlling whether new incoming messages
+    /// increment `unread_count` (`false` for historical CloudKit imports).
+    pub fn upsert_message_with_options(&mut self, msg: StoredMessage, mark_unread: bool) -> bool {
         let guid = msg.guid.to_uppercase();
         let is_new = !self.data.messages.contains_key(&guid);
         let chat_id = msg.chat_id.clone();
@@ -259,7 +265,14 @@ impl LocalStore {
                 id: chat_id,
                 ..Default::default()
             });
-        if !sender.is_empty() && !conv.participants.contains(&sender) {
+        if !is_from_me
+            && !sender.is_empty()
+            && !sender.chars().any(|c| c.is_control())
+            && !conv
+                .participants
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&sender))
+        {
             conv.participants.push(sender);
         }
         if let Some(t) = ts {
@@ -267,7 +280,7 @@ impl LocalStore {
                 conv.last_message_ns = Some(t);
             }
         }
-        if is_new && !is_from_me {
+        if mark_unread && is_new && !is_from_me {
             conv.unread_count = conv.unread_count.saturating_add(1);
         }
         let mut stored = msg;
@@ -569,6 +582,32 @@ impl LocalStore {
             .sync_tokens_b64
             .get(zone_name)
             .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+    }
+
+    /// Detect messages or participants polluted by the legacy `[0x32, 0x00]` -> `"2"`
+    /// empty-string protobuf fallback so callers can trigger a clean CloudKit resync.
+    pub fn has_corrupt_placeholder_senders(&self) -> bool {
+        let is_bogus = |s: &str| {
+            s == "2" || s == "2\0" || s.contains('\0')
+        };
+        self.data
+            .conversations
+            .values()
+            .any(|c| c.participants.iter().any(|p| is_bogus(p)) || c.display_name.as_deref().is_some_and(is_bogus))
+            || self
+                .data
+                .messages
+                .values()
+                .any(|m| is_bogus(&m.sender))
+    }
+
+    /// Reset CloudKit-synced messages, conversations, and zone tokens for a clean
+    /// re-sync while preserving messenger ratchet state, IDS bags, peer caches,
+    /// registration timestamps, and thread group IDs.
+    pub fn reset_cloud_history_for_resync(&mut self) {
+        self.data.conversations.clear();
+        self.data.messages.clear();
+        self.data.sync_tokens_b64.clear();
     }
 
     /// Cache resolved IDS device targets for a set of participants.
