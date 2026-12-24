@@ -73,6 +73,54 @@ pub struct MmcsDownloadAuth {
     pub requestor_id: Option<String>,
 }
 
+fn compute_v1_file_signature(ciphertext: &[u8]) -> [u8; 21] {
+    let mut hasher = Sha1::new();
+    hasher.update(crate::mmcs_upload::FILE_SIG_SALTS);
+    hasher.update(ciphertext);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 21];
+    out[0] = 0x81;
+    out[1..21].copy_from_slice(&digest);
+    out
+}
+
+fn has_recognized_media_magic(data: &[u8]) -> bool {
+    if data.len() < 4 {
+        return false;
+    }
+    // PNG, JPEG, GIF, PDF, ZIP, OGG, BMP, TIFF, AMR, CAF, MP3
+    if data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || data.starts_with(&[0xFF, 0xD8, 0xFF])
+        || data.starts_with(b"GIF8")
+        || data.starts_with(b"%PDF")
+        || data.starts_with(b"PK\x03\x04")
+        || data.starts_with(b"OggS")
+        || data.starts_with(b"#!AMR")
+        || data.starts_with(b"caff")
+        || data.starts_with(b"ID3")
+        || data.starts_with(b"II*\x00")
+        || data.starts_with(b"MM\x00*")
+        || (data[0] == 0xFF && (data[1] & 0xE0) == 0xE0)
+    {
+        return true;
+    }
+    // RIFF (WEBP / WAVE / AVI)
+    if data.len() >= 12
+        && data.starts_with(b"RIFF")
+        && (&data[8..12] == b"WEBP" || &data[8..12] == b"WAVE" || &data[8..12] == b"AVI ")
+    {
+        return true;
+    }
+    // ISOBMFF / QuickTime MOV / MP4 / M4A / HEIC / HEIF
+    if data.len() >= 12 {
+        let box_type = &data[4..8];
+        if matches!(box_type, b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Complete an MMCS attachment download and decryption using an authorization
 /// obtained from [`Messenger::request_attachment_download_auth`].
 pub fn finish_attachment_download(
@@ -80,38 +128,42 @@ pub fn finish_attachment_download(
     mmcs_cfg: &MmcsConfig,
     auth: &MmcsDownloadAuth,
 ) -> Result<Vec<u8>> {
-    let agent = crate::mmcs::mmcs_agent();
-    let pt = if let Some(cb) = &auth.inline_cb {
-        let auth_resp = prost::Message::decode(cb.as_slice()).map_err(|e| {
-            IMessageError::Protocol(format!("MMCS c=151 AuthorizeGetResponse decode: {e}"))
-        })?;
-        crate::mmcs::download_attachment_from_response(
-            &agent,
-            mmcs_cfg,
-            &auth_resp,
-            &att.decryption_key,
-        )?
-    } else {
-        let token = auth.auth_token.as_deref().ok_or_else(|| {
-            IMessageError::Network("timed out waiting for c=151 MMCS download token".into())
-        })?;
-        let owner = auth.requestor_id.as_deref().unwrap_or(&att.mmcs_owner);
-        crate::mmcs::download_attachment(
-            &agent,
-            mmcs_cfg,
-            &att.mmcs_url,
-            owner,
-            &att.signature,
-            token,
-            &att.decryption_key,
-        )?
-    };
-    if att.file_size > 0 && pt.len() as u64 != att.file_size {
+    let ct = finish_attachment_download_raw(att, mmcs_cfg, auth)?;
+    let sig_matches = att.signature.len() == 21
+        && att.signature[0] == 0x81
+        && compute_v1_file_signature(&ct).as_slice() == att.signature.as_slice();
+    let mut pt = crate::mmcs::decrypt_v1_attachment(&att.decryption_key, &ct);
+    let is_gzip_mime = att
+        .mime_type
+        .as_deref()
+        .is_some_and(|m| m.to_ascii_lowercase().contains("gzip"));
+    if !is_gzip_mime && pt.starts_with(&[0x1f, 0x8b]) {
+        if let Ok(unpacked) = gzip_decompress(&pt) {
+            if !unpacked.is_empty() {
+                pt = unpacked;
+            }
+        }
+    }
+    let size_ok = att.file_size == 0 || pt.len() as u64 == att.file_size;
+    let magic_ok = has_recognized_media_magic(&pt);
+    if !size_ok && !sig_matches && !magic_ok {
+        let head_hex = hex::encode(&pt[..pt.len().min(8)]);
         return Err(IMessageError::Crypto(format!(
-            "MMCS decrypted size {} != expected datasize {}",
+            "MMCS decrypted size {} != expected datasize {} (sig_ok={}, magic_hex={})",
             pt.len(),
-            att.file_size
+            att.file_size,
+            sig_matches,
+            head_hex
         )));
+    }
+    if !size_ok {
+        log::info!(
+            "MMCS authentic attachment size {} differs from XML file_size {} (sig_ok={}, magic_ok={})",
+            pt.len(),
+            att.file_size,
+            sig_matches,
+            magic_ok
+        );
     }
     Ok(pt)
 }

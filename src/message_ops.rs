@@ -1267,7 +1267,7 @@ pub fn parse_attachments_xml(xml: &str) -> Vec<AttachmentXml> {
             })
             .unwrap_or([0u8; 32]);
 
-        let parsed_sizes: Vec<u64> = ["datasize", "file-size", "file_size"]
+        let parsed_sizes: Vec<u64> = ["file-size", "file_size", "datasize"]
             .iter()
             .filter_map(|k| attrs.get(*k).and_then(|s| parse_u64_attr(s)))
             .collect();
