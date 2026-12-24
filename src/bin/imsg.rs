@@ -961,11 +961,280 @@ fn cmd_doctor(dir: &Path) -> Result<i32> {
     }
 }
 
-fn cmd_setup(dir: &Path) -> Result<()> {
+const AURORA_MESSAGES_REPO_URL: &str = "https://github.com/AxxzyWasTaken/aurora-messages";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupMode {
+    Prompt,
+    Ui,
+    Cli,
+}
+
+fn parse_setup_mode(args: &[String]) -> Result<SetupMode> {
+    let mut ui = false;
+    let mut cli = false;
+    for arg in args.iter().skip(2) {
+        match arg.as_str() {
+            "--ui" | "--gui" => ui = true,
+            "--cli" | "--terminal" => cli = true,
+            other => {
+                return Err(IMessageError::Protocol(format!(
+                    "unknown `imsg setup` option '{other}' (expected --ui or --cli)"
+                )));
+            }
+        }
+    }
+    if ui && cli {
+        return Err(IMessageError::Protocol(
+            "cannot combine --ui and --cli on `imsg setup`".into(),
+        ));
+    }
+    if ui {
+        Ok(SetupMode::Ui)
+    } else if cli {
+        Ok(SetupMode::Cli)
+    } else {
+        Ok(SetupMode::Prompt)
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_aurora_messages_bin_in(
+    override_bin: Option<PathBuf>,
+    sibling_dir: Option<PathBuf>,
+    path_env: Option<&std::ffi::OsStr>,
+    home_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(p) = override_bin {
+        if is_executable_file(&p) {
+            return Some(p);
+        }
+    }
+    if let Some(dir) = sibling_dir {
+        let candidate = dir.join("aurora-messages");
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join("aurora-messages");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for fixed in ["/usr/local/bin/aurora-messages", "/usr/bin/aurora-messages"] {
+        let p = PathBuf::from(fixed);
+        if is_executable_file(&p) {
+            return Some(p);
+        }
+    }
+    if let Some(home) = home_dir {
+        let p = home.join(".local/bin/aurora-messages");
+        if is_executable_file(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_aurora_messages_bin() -> Option<PathBuf> {
+    let override_bin = std::env::var_os("AURORA_MESSAGES_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let sibling_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let path_env = std::env::var_os("PATH");
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    find_aurora_messages_bin_in(override_bin, sibling_dir, path_env.as_deref(), home_dir)
+}
+
+fn has_graphical_display() -> bool {
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    for var in ["WAYLAND_DISPLAY", "DISPLAY"] {
+        if std::env::var(var).ok().is_some_and(|v| !v.trim().is_empty()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn launch_aurora_messages_ui(bin: &Path, dir: &Path) -> Result<()> {
+    println!(
+        "Launching Aurora Messages UI setup ({})...",
+        bin.display()
+    );
+    let status = std::process::Command::new(bin)
+        .arg("--setup")
+        .arg("--state-dir")
+        .arg(dir)
+        .status()
+        .map_err(|e| {
+            IMessageError::Io(std::io::Error::new(
+                e.kind(),
+                format!("failed to launch {}: {e}", bin.display()),
+            ))
+        })?;
+    if !status.success() {
+        return Err(IMessageError::Protocol(format!(
+            "aurora-messages exited with status {status}"
+        )));
+    }
+    Ok(())
+}
+
+fn install_aurora_messages_ui() -> Result<Option<PathBuf>> {
+    let mut suffix = [0u8; 6];
+    rand::rngs::OsRng.fill_bytes(&mut suffix);
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    let tmp_dir = base.join(format!("aurora-messages-install-{}", hex::encode(suffix)));
+    println!("Cloning {AURORA_MESSAGES_REPO_URL}...");
+    let clone_status = std::process::Command::new("git")
+        .args(["clone", "--depth", "1", AURORA_MESSAGES_REPO_URL])
+        .arg(&tmp_dir)
+        .status()
+        .map_err(|e| {
+            IMessageError::Io(std::io::Error::new(
+                e.kind(),
+                format!("failed to run git clone: {e}"),
+            ))
+        })?;
+    if !clone_status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(IMessageError::Protocol(format!(
+            "git clone {AURORA_MESSAGES_REPO_URL} failed ({clone_status})"
+        )));
+    }
+    println!("Building and installing Aurora Messages (this may take a few minutes)...");
+    let install_status = std::process::Command::new("bash")
+        .arg(tmp_dir.join("install.sh"))
+        .current_dir(&tmp_dir)
+        .status();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let status = install_status.map_err(|e| {
+        IMessageError::Io(std::io::Error::new(
+            e.kind(),
+            format!("failed to run install.sh: {e}"),
+        ))
+    })?;
+    if !status.success() {
+        return Err(IMessageError::Protocol(format!(
+            "aurora-messages install.sh failed ({status})"
+        )));
+    }
+    Ok(find_aurora_messages_bin())
+}
+
+fn cmd_setup(dir: &Path, mode: SetupMode) -> Result<()> {
     println!("imsg {} guided setup", VERSION);
     println!("State directory: {}", dir.display());
     println!();
 
+    let chosen = match mode {
+        SetupMode::Ui => SetupMode::Ui,
+        SetupMode::Cli => SetupMode::Cli,
+        SetupMode::Prompt => {
+            let ui_bin = find_aurora_messages_bin();
+            let has_gui = has_graphical_display();
+            let ui_status = match &ui_bin {
+                Some(p) => format!("installed at {}", p.display()),
+                None => "not installed yet".to_owned(),
+            };
+            println!("Choose setup interface:");
+            println!("  1) Desktop UI — Aurora Messages ({ui_status})");
+            println!("  2) Terminal CLI — guided 6-step text setup");
+            if !has_gui {
+                println!("  (no graphical display detected — defaulting to Terminal CLI)");
+            }
+            let default_num = if has_gui { "1" } else { "2" };
+            let pick = prompt_line(&format!("Select [{default_num}]: "))?;
+            let choice = if pick.trim().is_empty() {
+                default_num
+            } else {
+                pick.trim()
+            };
+            println!();
+            if choice == "1"
+                || choice.eq_ignore_ascii_case("ui")
+                || choice.eq_ignore_ascii_case("gui")
+            {
+                SetupMode::Ui
+            } else if choice == "2"
+                || choice.eq_ignore_ascii_case("cli")
+                || choice.eq_ignore_ascii_case("text")
+                || choice.eq_ignore_ascii_case("terminal")
+            {
+                SetupMode::Cli
+            } else {
+                return Err(IMessageError::Protocol(format!(
+                    "unrecognized selection '{choice}' (enter 1 for Desktop UI or 2 for Terminal CLI)"
+                )));
+            }
+        }
+    };
+
+    if chosen == SetupMode::Ui {
+        if let Some(bin) = find_aurora_messages_bin() {
+            return launch_aurora_messages_ui(&bin, dir);
+        }
+        println!("Aurora Messages desktop app was not found on PATH.");
+        println!("Repo: {AURORA_MESSAGES_REPO_URL}");
+        if mode == SetupMode::Ui {
+            return Err(IMessageError::Protocol(format!(
+                "aurora-messages binary not found; install from {AURORA_MESSAGES_REPO_URL} or run `imsg setup --cli`"
+            )));
+        }
+        let ans = prompt_line("Clone and install Aurora Messages now (requires git + cargo)? [Y/n]: ")?;
+        if ans.is_empty() || ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes") {
+            match install_aurora_messages_ui()? {
+                Some(bin) => return launch_aurora_messages_ui(&bin, dir),
+                None => {
+                    return Err(IMessageError::Protocol(
+                        "Aurora Messages installed, but `aurora-messages` was not found on PATH — add ~/.local/bin to PATH or set AURORA_MESSAGES_BIN".into(),
+                    ));
+                }
+            }
+        }
+        let fallback = prompt_line("Continue with Terminal CLI setup instead? [Y/n]: ")?;
+        if fallback.is_empty()
+            || fallback.eq_ignore_ascii_case("y")
+            || fallback.eq_ignore_ascii_case("yes")
+        {
+            println!();
+            return cmd_setup_cli(dir);
+        }
+        return Ok(());
+    }
+
+    cmd_setup_cli(dir)
+}
+
+fn cmd_setup_cli(dir: &Path) -> Result<()> {
     // Step 1: ClearADI provisioning
     println!("[Step 1/6] Device identity and ClearADI provisioning");
     cmd_provision(dir)?;
@@ -3639,7 +3908,7 @@ fn print_help(dir: &Path) {
     eprintln!("state dir: {} (override via IMSG_STATE_DIR)", dir.display());
     eprintln!();
     eprintln!("Getting started:");
-    eprintln!("  setup                              Interactive guided setup wizard");
+    eprintln!("  setup [--ui | --cli]               Interactive setup (Desktop UI or Terminal CLI)");
     eprintln!("  doctor                             Check local certs, keys, and setup readiness");
     eprintln!("  verify [--baa-only] [--loopback] [--baa-cmd CMD | --baa-url URL]");
     eprintln!("                                     Live-verify BAA signer, IDS reachability, and delivery");
@@ -3711,7 +3980,7 @@ fn main() {
     let _ = LocalStore::open(&dir);
 
     let result: Result<i32> = match args[1].as_str() {
-        "setup" => cmd_setup(&dir).map(|_| 0),
+        "setup" => parse_setup_mode(&args).and_then(|mode| cmd_setup(&dir, mode)).map(|_| 0),
         "doctor" => cmd_doctor(&dir),
         "verify" => {
             let cfg = load_config(&dir);
@@ -4322,6 +4591,78 @@ mod tests {
         // Verify nothing was written to root or root/nested outside inbox.
         assert!(!root.join("rel_escaped_0_payload.txt").exists());
         assert!(!root.join("abs_escaped_1_agent.plist").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn setup_mode_parses_ui_cli_and_default() {
+        assert_eq!(
+            parse_setup_mode(&["imsg".into(), "setup".into()]).unwrap(),
+            SetupMode::Prompt
+        );
+        assert_eq!(
+            parse_setup_mode(&["imsg".into(), "setup".into(), "--ui".into()]).unwrap(),
+            SetupMode::Ui
+        );
+        assert_eq!(
+            parse_setup_mode(&["imsg".into(), "setup".into(), "--gui".into()]).unwrap(),
+            SetupMode::Ui
+        );
+        assert_eq!(
+            parse_setup_mode(&["imsg".into(), "setup".into(), "--cli".into()]).unwrap(),
+            SetupMode::Cli
+        );
+        assert!(parse_setup_mode(&[
+            "imsg".into(),
+            "setup".into(),
+            "--ui".into(),
+            "--cli".into()
+        ])
+        .is_err());
+        assert!(parse_setup_mode(&["imsg".into(), "setup".into(), "--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn find_aurora_messages_bin_prefers_override_then_sibling_then_path() {
+        let mut suffix = [0u8; 6];
+        rand::rngs::OsRng.fill_bytes(&mut suffix);
+        let root = std::env::temp_dir().join(format!("imsg-ui-find-{}", hex::encode(suffix)));
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let bin_a = dir_a.join("aurora-messages");
+        let bin_b = dir_b.join("aurora-messages");
+        std::fs::write(&bin_a, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&bin_b, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&bin_a, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&bin_b, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Override wins over sibling & PATH.
+        assert_eq!(
+            find_aurora_messages_bin_in(
+                Some(bin_a.clone()),
+                Some(dir_b.clone()),
+                Some(dir_b.as_os_str()),
+                None
+            ),
+            Some(bin_a.clone())
+        );
+        // Sibling wins over PATH.
+        assert_eq!(
+            find_aurora_messages_bin_in(None, Some(dir_b.clone()), Some(dir_a.as_os_str()), None),
+            Some(bin_b.clone())
+        );
+        // PATH lookup works when no override/sibling.
+        assert_eq!(
+            find_aurora_messages_bin_in(None, None, Some(dir_a.as_os_str()), None),
+            Some(bin_a)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
