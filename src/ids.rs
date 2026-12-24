@@ -90,6 +90,10 @@ pub const IDS_GET_DEPENDENT_REGISTRATIONS_URL: &str =
 pub const IDS_REPORT_SPAM_URL: &str =
     "https://identity.ess.apple.com/WebObjects/TDIdentityService.woa/wa/reportSpam";
 
+/// Default `id-provision-alias` endpoint (FaceTime Link `Gondola` pseudonyms).
+pub const IDS_PROVISION_ALIAS_URL: &str =
+    "https://identity.ess.apple.com/WebObjects/TDIdentityService.woa/wa/provisionAlias";
+
 /// IDS server bag keys.
 pub const BAG_KEY_AUTHENTICATE_DS: &str = "id-authenticate-ds-id";
 pub const BAG_KEY_AUTHENTICATE_P: &str = "id-authenticate-P";
@@ -102,9 +106,26 @@ pub const BAG_KEY_GET_DEPENDENT_REGISTRATIONS: &str = "id-get-dependent-registra
 pub const BAG_KEY_REPORT_SPAM: &str = "id-report-spam";
 pub const BAG_KEY_REPORT_UNKNOWN: &str = "id-report-unknown";
 pub const BAG_KEY_SMS_GATEWAY: &str = "sms-registration-gateway";
+pub const BAG_KEY_PROVISION_ALIAS: &str = "id-provision-alias";
+
+/// Feature identifier used for FaceTime Link pseudonym provisioning (`id-provision-alias`).
+pub const GONDOLA_FEATURE_ID: &str = "Gondola";
 
 /// Primary iMessage IDS service identifier.
 pub const MADRID_SERVICE: &str = "com.apple.madrid";
+
+/// Primary Group FaceTime / U+1 IDS service identifier.
+pub const FACETIME_MULTI_SERVICE: &str = "com.apple.private.alloy.facetime.multi";
+
+/// Companion FaceTime ESS IDS service identifier.
+pub const FACETIME_ESS_SERVICE: &str = "com.apple.ess";
+
+/// Sub-services registered under `com.apple.ess` for FaceTime video & companion control.
+pub const FACETIME_ESS_SUB_SERVICES: &[&str] = &[
+    "com.apple.private.alloy.facetime.lp",
+    "com.apple.private.alloy.facetime.mw",
+    "com.apple.private.alloy.facetime.video",
+];
 
 /// Required `com.apple.madrid` sub-services sent in `id-register`.
 pub const MADRID_SUB_SERVICES: &[&str] = &[
@@ -1555,6 +1576,108 @@ fn set_or_push_header(headers: &mut Vec<(String, String)>, name: &str, value: St
     }
 }
 
+/// Typed `client-data` capability value for an IDS service entry in `id-register`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdsClientDataValue {
+    Bool(bool),
+    Int(i64),
+    String(String),
+}
+
+impl IdsClientDataValue {
+    fn to_plist(&self) -> plist::Value {
+        match self {
+            Self::Bool(b) => plist::Value::Boolean(*b),
+            Self::Int(n) => plist::Value::Integer((*n).into()),
+            Self::String(s) => plist::Value::String(s.clone()),
+        }
+    }
+}
+
+/// Configuration describing one IDS service entry inside an `id-register` plist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdsServiceConfig {
+    pub service: String,
+    pub sub_services: Vec<String>,
+    pub capability_name: String,
+    pub capability_flags: u64,
+    pub capability_version: u64,
+    pub include_madrid_caps: bool,
+    pub include_ec_version: bool,
+    pub extra_client_data: Vec<(String, IdsClientDataValue)>,
+}
+
+impl IdsServiceConfig {
+    /// Standard iMessage (`com.apple.madrid`) service configuration.
+    pub fn madrid() -> Self {
+        Self {
+            service: MADRID_SERVICE.to_owned(),
+            sub_services: MADRID_SUB_SERVICES.iter().map(|s| (*s).to_owned()).collect(),
+            capability_name: "Messenger".to_owned(),
+            capability_flags: 1,
+            capability_version: 1,
+            include_madrid_caps: true,
+            include_ec_version: false,
+            extra_client_data: Vec::new(),
+        }
+    }
+
+    /// Modern Group FaceTime / U+1 (`com.apple.private.alloy.facetime.multi`) service configuration.
+    pub fn facetime_multi() -> Self {
+        Self {
+            service: FACETIME_MULTI_SERVICE.to_owned(),
+            sub_services: Vec::new(),
+            capability_name: "Invitation".to_owned(),
+            capability_flags: 1,
+            capability_version: 1,
+            include_madrid_caps: false,
+            include_ec_version: true,
+            extra_client_data: vec![
+                ("show-peer-errors".into(), IdsClientDataValue::Bool(true)),
+                ("supports-avless".into(), IdsClientDataValue::Bool(true)),
+                ("supports-co".into(), IdsClientDataValue::Bool(true)),
+                ("supports-gft-calls".into(), IdsClientDataValue::Bool(true)),
+                ("supports-gft-errors".into(), IdsClientDataValue::Bool(true)),
+                ("supports-modern-gft".into(), IdsClientDataValue::Bool(true)),
+                (
+                    "supports-self-one-to-one-invites".into(),
+                    IdsClientDataValue::Bool(true),
+                ),
+            ],
+        }
+    }
+
+    /// Companion FaceTime ESS (`com.apple.ess`) service configuration with video/lp/mw sub-services.
+    pub fn facetime_ess() -> Self {
+        Self {
+            service: FACETIME_ESS_SERVICE.to_owned(),
+            sub_services: FACETIME_ESS_SUB_SERVICES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            capability_name: "Invitation".to_owned(),
+            capability_flags: 1,
+            capability_version: 1,
+            include_madrid_caps: false,
+            include_ec_version: true,
+            extra_client_data: vec![
+                ("show-peer-errors".into(), IdsClientDataValue::Bool(true)),
+                ("supports-gft-errors".into(), IdsClientDataValue::Bool(true)),
+                (
+                    "supports-live-delivery".into(),
+                    IdsClientDataValue::Bool(true),
+                ),
+            ],
+        }
+    }
+
+    /// Default multi-service registration bundle: iMessage (`com.apple.madrid`) plus
+    /// FaceTime GFT (`com.apple.private.alloy.facetime.multi`) and ESS (`com.apple.ess`).
+    pub fn default_with_facetime() -> Vec<Self> {
+        vec![Self::madrid(), Self::facetime_multi(), Self::facetime_ess()]
+    }
+}
+
 /// Build the gzipped `id-register` XML plist request for `com.apple.madrid`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_register_request(
@@ -1568,6 +1691,40 @@ pub fn build_register_request(
     device: Option<&DeviceIdentity>,
     secondary_users: Option<&[SecondaryRealmUser]>,
 ) -> Result<RegisterRequest> {
+    build_register_request_for_services(
+        user_id,
+        uris,
+        validation_data,
+        public_message_identity_key,
+        ngm_prekey_data,
+        kt_loggable_data,
+        ngm_public_registered,
+        device,
+        secondary_users,
+        &[IdsServiceConfig::madrid()],
+    )
+}
+
+/// Build a gzipped multi-service `id-register` XML plist request for all entries in `services`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_register_request_for_services(
+    user_id: &str,
+    uris: &[String],
+    validation_data: &[u8],
+    public_message_identity_key: &[u8],
+    ngm_prekey_data: &[u8],
+    kt_loggable_data: &[u8],
+    ngm_public_registered: Option<&[u8]>,
+    device: Option<&DeviceIdentity>,
+    secondary_users: Option<&[SecondaryRealmUser]>,
+    services: &[IdsServiceConfig],
+) -> Result<RegisterRequest> {
+    if services.is_empty() {
+        return Err(IMessageError::Ids(
+            "id-register requires at least one service configuration".into(),
+        ));
+    }
+
     let owned_dev;
     let dev = match device {
         Some(d) => d,
@@ -1608,116 +1765,143 @@ pub fn build_register_request(
     pdd.insert("pv".into(), plist::Value::String(dev.os_version.clone()));
     pdd.insert("u".into(), plist::Value::String(dev.device_uuid.clone()));
 
-    let mut client_data = plist::Dictionary::new();
-    client_data.insert(
+    let mut base_client_data = plist::Dictionary::new();
+    base_client_data.insert(
         "public-message-identity-key".into(),
         plist::Value::Data(public_message_identity_key.to_vec()),
     );
-    client_data.insert(
+    base_client_data.insert(
         "public-message-identity-version".into(),
         plist::Value::Integer(2u64.into()),
     );
-    client_data.insert(
+    base_client_data.insert(
         "public-message-identity-ngm-version".into(),
         plist::Value::Integer(13u64.into()),
     );
-    client_data.insert("kt-version".into(), plist::Value::Integer(5u64.into()));
+    base_client_data.insert("kt-version".into(), plist::Value::Integer(5u64.into()));
     if !ngm_prekey_data.is_empty() {
-        client_data.insert(
+        base_client_data.insert(
             "public-message-ngm-device-prekey-data-key".into(),
             plist::Value::Data(ngm_prekey_data.to_vec()),
         );
     }
     if let Some(reg_pub) = ngm_public_registered {
         if !reg_pub.is_empty() {
-            client_data.insert(
+            base_client_data.insert(
                 "ngm-message-protection-public-data-registered".into(),
                 plist::Value::Data(reg_pub.to_vec()),
             );
         }
     }
-    for cap in [
-        "supports-ack-v1",
-        "supports-activity-sharing-v1",
-        "supports-animoji-v2",
-        "supports-autoloopvideo-v1",
-        "supports-balloons",
-        "supports-be-v1",
-        "supports-certified-delivery-version-v1",
-        "supports-edit",
-        "supports-emoji-tapbacks",
-        "supports-full-screen-moments-v1",
-        "supports-hdr-video-v1",
-        "supports-hybrid-groups-v1",
-        "supports-impact-effects-v1",
-        "supports-inline-attachments",
-        "supports-keep-receipts",
-        "supports-location-sharing",
-        "supports-manatee-for-nicknames",
-        "supports-media-v2",
-        "supports-original-timestamp-v1",
-        "supports-photos-extension-v1",
-        "supports-photos-extension-v2",
-        "supports-protobuf-payload-data-v2",
-        "supports-send-later",
-        "supports-stick-moji-backs",
-        "supports-typing",
-        "supports-unsend",
-        "supports-update-attachments-v1",
-    ] {
-        client_data.insert(cap.into(), plist::Value::Integer(1u64.into()));
-    }
 
-    let make_user_entry = |uid: &str, entry_uris: &[String]| {
-        let uri_dicts: Vec<plist::Value> = entry_uris
-            .iter()
-            .map(|u| {
-                let mut ud = plist::Dictionary::new();
-                ud.insert("uri".into(), plist::Value::String(u.clone()));
-                plist::Value::Dictionary(ud)
-            })
-            .collect();
-        let mut udict = plist::Dictionary::new();
-        udict.insert("user-id".into(), plist::Value::String(uid.to_owned()));
-        udict.insert("uris".into(), plist::Value::Array(uri_dicts));
-        udict.insert(
-            "client-data".into(),
-            plist::Value::Dictionary(client_data.clone()),
-        );
-        if !kt_loggable_data.is_empty() {
+    let mut service_dicts = Vec::with_capacity(services.len());
+    for svc_cfg in services {
+        let mut client_data = base_client_data.clone();
+        if svc_cfg.include_ec_version {
+            client_data.insert("ec-version".into(), plist::Value::Integer(1u64.into()));
+        }
+        if svc_cfg.include_madrid_caps {
+            for cap in [
+                "supports-ack-v1",
+                "supports-activity-sharing-v1",
+                "supports-animoji-v2",
+                "supports-autoloopvideo-v1",
+                "supports-balloons",
+                "supports-be-v1",
+                "supports-certified-delivery-version-v1",
+                "supports-edit",
+                "supports-emoji-tapbacks",
+                "supports-full-screen-moments-v1",
+                "supports-hdr-video-v1",
+                "supports-hybrid-groups-v1",
+                "supports-impact-effects-v1",
+                "supports-inline-attachments",
+                "supports-keep-receipts",
+                "supports-location-sharing",
+                "supports-manatee-for-nicknames",
+                "supports-media-v2",
+                "supports-original-timestamp-v1",
+                "supports-photos-extension-v1",
+                "supports-photos-extension-v2",
+                "supports-protobuf-payload-data-v2",
+                "supports-send-later",
+                "supports-stick-moji-backs",
+                "supports-typing",
+                "supports-unsend",
+                "supports-update-attachments-v1",
+            ] {
+                client_data.insert(cap.into(), plist::Value::Integer(1u64.into()));
+            }
+        }
+        for (k, v) in &svc_cfg.extra_client_data {
+            client_data.insert(k.clone(), v.to_plist());
+        }
+
+        let make_user_entry = |uid: &str, entry_uris: &[String]| {
+            let uri_dicts: Vec<plist::Value> = entry_uris
+                .iter()
+                .map(|u| {
+                    let mut ud = plist::Dictionary::new();
+                    ud.insert("uri".into(), plist::Value::String(u.clone()));
+                    plist::Value::Dictionary(ud)
+                })
+                .collect();
+            let mut udict = plist::Dictionary::new();
+            udict.insert("user-id".into(), plist::Value::String(uid.to_owned()));
+            udict.insert("uris".into(), plist::Value::Array(uri_dicts));
             udict.insert(
-                "kt-loggable-data".into(),
-                plist::Value::Data(kt_loggable_data.to_vec()),
+                "client-data".into(),
+                plist::Value::Dictionary(client_data.clone()),
             );
-        }
-        plist::Value::Dictionary(udict)
-    };
+            if !kt_loggable_data.is_empty() {
+                udict.insert(
+                    "kt-loggable-data".into(),
+                    plist::Value::Data(kt_loggable_data.to_vec()),
+                );
+            }
+            plist::Value::Dictionary(udict)
+        };
 
-    let mut users = vec![make_user_entry(user_id, uris)];
-    if let Some(extras) = secondary_users {
-        for sec in extras {
-            users.push(make_user_entry(&sec.user_id, &sec.uris));
+        let mut users = vec![make_user_entry(user_id, uris)];
+        if let Some(extras) = secondary_users {
+            for sec in extras {
+                users.push(make_user_entry(&sec.user_id, &sec.uris));
+            }
         }
+
+        let sub_services: Vec<plist::Value> = svc_cfg
+            .sub_services
+            .iter()
+            .map(|s| plist::Value::String(s.clone()))
+            .collect();
+
+        let mut cap_entry = plist::Dictionary::new();
+        cap_entry.insert(
+            "flags".into(),
+            plist::Value::Integer(svc_cfg.capability_flags.into()),
+        );
+        cap_entry.insert(
+            "name".into(),
+            plist::Value::String(svc_cfg.capability_name.clone()),
+        );
+        cap_entry.insert(
+            "version".into(),
+            plist::Value::Integer(svc_cfg.capability_version.into()),
+        );
+
+        let mut svc_dict = plist::Dictionary::new();
+        svc_dict.insert(
+            "capabilities".into(),
+            plist::Value::Array(vec![plist::Value::Dictionary(cap_entry)]),
+        );
+        svc_dict.insert(
+            "service".into(),
+            plist::Value::String(svc_cfg.service.clone()),
+        );
+        svc_dict.insert("sub-services".into(), plist::Value::Array(sub_services));
+        svc_dict.insert("users".into(), plist::Value::Array(users));
+        service_dicts.push(plist::Value::Dictionary(svc_dict));
     }
-
-    let sub_services: Vec<plist::Value> = MADRID_SUB_SERVICES
-        .iter()
-        .map(|s| plist::Value::String((*s).to_owned()))
-        .collect();
-
-    let mut cap_entry = plist::Dictionary::new();
-    cap_entry.insert("flags".into(), plist::Value::Integer(1u64.into()));
-    cap_entry.insert("name".into(), plist::Value::String("Messenger".into()));
-    cap_entry.insert("version".into(), plist::Value::Integer(1u64.into()));
-
-    let mut madrid_svc = plist::Dictionary::new();
-    madrid_svc.insert(
-        "capabilities".into(),
-        plist::Value::Array(vec![plist::Value::Dictionary(cap_entry)]),
-    );
-    madrid_svc.insert("service".into(), plist::Value::String(MADRID_SERVICE.into()));
-    madrid_svc.insert("sub-services".into(), plist::Value::Array(sub_services));
-    madrid_svc.insert("users".into(), plist::Value::Array(users));
 
     let mut root = plist::Dictionary::new();
     root.insert(
@@ -1743,10 +1927,7 @@ pub fn build_register_request(
         plist::Value::Data(validation_data.to_vec()),
     );
     root.insert("private-device-data".into(), plist::Value::Dictionary(pdd));
-    root.insert(
-        "services".into(),
-        plist::Value::Array(vec![plist::Value::Dictionary(madrid_svc)]),
-    );
+    root.insert("services".into(), plist::Value::Array(service_dicts));
 
     let mut xml_bytes = Vec::new();
     plist::to_writer_xml(&mut xml_bytes, &plist::Value::Dictionary(root))
@@ -2203,14 +2384,205 @@ impl IdsClient {
         ];
         self.post_plist_raw(&url, &headers, &xml)
     }
+
+    /// Provision or delete an IDS `Gondola` pseudonym (`pseud:<id>`) for FaceTime Links
+    /// via `POST id-provision-alias` signed with `KeyType::Push` and `KeyType::Id`
+    /// (`com.apple.private.alloy.facetime.multi` cert).
+    pub fn provision_alias(
+        &self,
+        operation: AliasProvisionOperation,
+        existing_alias: Option<&str>,
+        expiry_epoch_secs: u64,
+        id_key: &RsaPrivateKey,
+        service_cert_der: &[u8],
+        push: &crate::apns::PushIdentity,
+        self_uri: Option<&str>,
+    ) -> Result<String> {
+        let req = build_provision_alias_request(
+            operation,
+            existing_alias,
+            expiry_epoch_secs,
+            id_key,
+            service_cert_der,
+            push,
+            self_uri,
+        )?;
+        let url = self.endpoint(BAG_KEY_PROVISION_ALIAS, IDS_PROVISION_ALIAS_URL)?;
+        let resp = self.post_plist_raw(&url, &req.headers, &req.body_bytes)?;
+        parse_provision_alias_response(&resp, operation, existing_alias)
+    }
 }
 
-/// Result of multi-handle IDS `id-register`.
+/// Operation for `id-provision-alias` (`Gondola` FaceTime Link pseudonyms).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasProvisionOperation {
+    Create,
+    Delete,
+}
+
+impl AliasProvisionOperation {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+/// Prepared `id-provision-alias` gzipped XML plist request and headers.
 #[derive(Clone, Debug)]
+pub struct ProvisionAliasRequest {
+    pub bag_key: String,
+    pub body_bytes: Vec<u8>,
+    pub headers: Vec<(String, String)>,
+}
+
+/// Build a signed `id-provision-alias` request (`featureId: "Gondola"`,
+/// `allowedServices: { "com.apple.private.alloy.facetime.multi": [] }`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_provision_alias_request(
+    operation: AliasProvisionOperation,
+    existing_alias: Option<&str>,
+    expiry_epoch_secs: u64,
+    id_key: &RsaPrivateKey,
+    service_cert_der: &[u8],
+    push: &crate::apns::PushIdentity,
+    self_uri: Option<&str>,
+) -> Result<ProvisionAliasRequest> {
+    let mut allowed_services = plist::Dictionary::new();
+    allowed_services.insert(
+        FACETIME_MULTI_SERVICE.into(),
+        plist::Value::Array(Vec::new()),
+    );
+
+    let mut attrs = plist::Dictionary::new();
+    attrs.insert(
+        "allowedServices".into(),
+        plist::Value::Dictionary(allowed_services),
+    );
+    attrs.insert(
+        "expiry-epoch-seconds".into(),
+        plist::Value::Integer((expiry_epoch_secs as i64).into()),
+    );
+    attrs.insert(
+        "featureId".into(),
+        plist::Value::String(GONDOLA_FEATURE_ID.into()),
+    );
+
+    let mut root = plist::Dictionary::new();
+    root.insert(
+        "operation".into(),
+        plist::Value::String(operation.as_str().into()),
+    );
+    root.insert("attributes".into(), plist::Value::Dictionary(attrs));
+    if operation == AliasProvisionOperation::Delete {
+        let alias = existing_alias
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                IMessageError::Ids("id-provision-alias delete requires an alias".into())
+            })?;
+        root.insert("alias".into(), plist::Value::String(alias.to_owned()));
+    } else if let Some(alias) = existing_alias.map(str::trim).filter(|s| !s.is_empty()) {
+        root.insert("alias".into(), plist::Value::String(alias.to_owned()));
+    }
+
+    let mut xml_bytes = Vec::new();
+    plist::to_writer_xml(&mut xml_bytes, &plist::Value::Dictionary(root))
+        .map_err(|e| IMessageError::Plist(format!("encode id-provision-alias plist: {e}")))?;
+
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&xml_bytes)
+        .map_err(|e| IMessageError::Ids(format!("gzip id-provision-alias body: {e}")))?;
+    let body_bytes = gz
+        .finish()
+        .map_err(|e| IMessageError::Ids(format!("gzip finish id-provision-alias body: {e}")))?;
+
+    let push_sig =
+        push.try_push_signature_material_for(BAG_KEY_PROVISION_ALIAS, "", &body_bytes)?;
+    let id_sig = AuthSignatureMaterial::from_rsa_key_for(
+        BAG_KEY_PROVISION_ALIAS,
+        "",
+        id_key,
+        service_cert_der,
+        &body_bytes,
+        &push.token,
+    );
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut headers = vec![
+        ("Content-Type".into(), "application/x-apple-plist".into()),
+        ("Content-Encoding".into(), "gzip".into()),
+        ("x-protocol-version".into(), "1640".into()),
+        (
+            "User-Agent".into(),
+            format!("com.apple.invitation-registration {}", device_ua()),
+        ),
+        ("x-push-token".into(), b64.encode(&push_sig.token)),
+        ("x-push-cert".into(), format_push_cert_header(&push_sig)),
+        ("x-push-nonce".into(), b64.encode(&push_sig.nonce)),
+        ("x-push-sig".into(), b64.encode(&push_sig.signature)),
+        ("x-id-cert".into(), b64.encode(&id_sig.cert_der)),
+        ("x-id-nonce".into(), b64.encode(&id_sig.nonce)),
+        ("x-id-sig".into(), b64.encode(&id_sig.signature)),
+    ];
+    if let Some(uri) = self_uri.map(str::trim).filter(|s| !s.is_empty()) {
+        headers.push(("x-id-self-uri".into(), uri.to_owned()));
+    }
+
+    Ok(ProvisionAliasRequest {
+        bag_key: BAG_KEY_PROVISION_ALIAS.into(),
+        body_bytes,
+        headers,
+    })
+}
+
+/// Parse an `id-provision-alias` response plist (`{ status: 0, alias: "pseud:..." }`).
+pub fn parse_provision_alias_response(
+    resp: &plist::Value,
+    operation: AliasProvisionOperation,
+    existing_alias: Option<&str>,
+) -> Result<String> {
+    let dict = resp
+        .as_dictionary()
+        .ok_or_else(|| IMessageError::Ids("id-provision-alias response is not a dict".into()))?;
+    let status = dict
+        .get("status")
+        .and_then(plist::Value::as_signed_integer)
+        .unwrap_or(-1);
+    if status != 0 {
+        return Err(IMessageError::Ids(format!(
+            "id-provision-alias ({}) failed with status {status}",
+            operation.as_str()
+        )));
+    }
+    if let Some(alias) = dict
+        .get("alias")
+        .and_then(plist::Value::as_string)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(alias.to_owned());
+    }
+    if operation == AliasProvisionOperation::Delete {
+        if let Some(prev) = existing_alias.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(prev.to_owned());
+        }
+    }
+    Err(IMessageError::Ids(
+        "id-provision-alias response missing 'alias'".into(),
+    ))
+}
+
+/// Result of multi-handle, multi-service IDS `id-register`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MultiHandleRegistration {
     pub registered_uris: Vec<String>,
     pub default_handle: String,
     pub cert_der: Vec<u8>,
+    /// Per-service issued IDS identity certificates keyed by service identifier
+    /// (e.g. `com.apple.madrid`, `com.apple.private.alloy.facetime.multi`, `com.apple.ess`).
+    #[serde(default)]
+    pub service_certs: HashMap<String, Vec<u8>>,
 }
 
 /// Choose the preferred default handle from a list of registration URIs,
@@ -2261,8 +2633,10 @@ pub fn merge_registration_handles(confirmed: &[String], fallback: &[String]) -> 
 }
 
 /// Fetch confirmed handles via signed `id-get-handles` and register ALL confirmed
-/// handles (`tel:` + `mailto:`) via `id-register`, preferring a confirmed `tel:`
-/// handle as `default_handle` unless `preferred_default` is specified.
+/// handles (`tel:` + `mailto:`) via `id-register` across iMessage (`com.apple.madrid`)
+/// and FaceTime (`com.apple.private.alloy.facetime.multi`, `com.apple.ess`),
+/// preferring a confirmed `tel:` handle as `default_handle` unless `preferred_default`
+/// is specified.
 #[allow(clippy::too_many_arguments)]
 pub fn register_all_handles(
     client: &crate::client::Client,
@@ -2276,6 +2650,39 @@ pub fn register_all_handles(
     fallback_handles: &[String],
     preferred_default: Option<&str>,
     device: Option<&DeviceIdentity>,
+) -> Result<MultiHandleRegistration> {
+    register_all_handles_for_services(
+        client,
+        user_id,
+        auth,
+        push,
+        msg_id,
+        ngm,
+        validation_data,
+        baa_signer,
+        fallback_handles,
+        preferred_default,
+        device,
+        &IdsServiceConfig::default_with_facetime(),
+    )
+}
+
+/// Fetch confirmed handles via signed `id-get-handles` and register ALL confirmed
+/// handles across an explicit slice of [`IdsServiceConfig`] services.
+#[allow(clippy::too_many_arguments)]
+pub fn register_all_handles_for_services(
+    client: &crate::client::Client,
+    user_id: &str,
+    auth: &IdsAuthMaterial,
+    push: &crate::apns::PushIdentity,
+    msg_id: &crate::messages::IdsMessageIdentity,
+    ngm: &crate::ngm::NgmIdentity,
+    validation_data: &[u8],
+    baa_signer: Option<&dyn BaaSigner>,
+    fallback_handles: &[String],
+    preferred_default: Option<&str>,
+    device: Option<&DeviceIdentity>,
+    services: &[IdsServiceConfig],
 ) -> Result<MultiHandleRegistration> {
     let confirmed = client
         .get_handles_signed(auth, push)
@@ -2296,7 +2703,7 @@ pub fn register_all_handles(
 
     let prekey_data = ngm.build_prekey_data()?;
     let kt_loggable = ngm.kt_loggable_data()?;
-    let mut req = build_register_request(
+    let mut req = build_register_request_for_services(
         user_id,
         &all_uris,
         validation_data,
@@ -2306,6 +2713,7 @@ pub fn register_all_handles(
         None,
         device,
         None,
+        services,
     )?;
     let reg_rsa = crate::apns::RsaPrivateKey::from_pkcs1_der(auth.reg_key.pkcs1_der())?;
     let push_sig = push.try_push_signature_material(&req.body_bytes)?;
@@ -2323,16 +2731,28 @@ pub fn register_all_handles(
     let resp = client
         .ids_client()
         .register_with_baa(&req, &push.token, baa_signer, true)?;
-    let cert_der = extract_register_cert_der(&resp)?;
+    let service_certs = extract_register_service_certs(&resp)?;
+    let cert_der = service_certs
+        .get(MADRID_SERVICE)
+        .cloned()
+        .or_else(|| {
+            services
+                .first()
+                .and_then(|s| service_certs.get(&s.service).cloned())
+        })
+        .or_else(|| service_certs.values().next().cloned())
+        .ok_or_else(|| IMessageError::Ids("id-register missing issued cert".into()))?;
     Ok(MultiHandleRegistration {
         registered_uris: all_uris,
         default_handle,
         cert_der,
+        service_certs,
     })
 }
 
-/// Extract the issued IDS identity certificate DER bytes from an `id-register` plist.
-pub fn extract_register_cert_der(resp: &plist::Value) -> Result<Vec<u8>> {
+/// Extract all issued per-service IDS identity certificate DER blobs from a
+/// single- or multi-service `id-register` response plist.
+pub fn extract_register_service_certs(resp: &plist::Value) -> Result<HashMap<String, Vec<u8>>> {
     let dict = resp
         .as_dictionary()
         .ok_or_else(|| IMessageError::Ids("id-register response is not a dict".into()))?;
@@ -2345,39 +2765,78 @@ pub fn extract_register_cert_der(resp: &plist::Value) -> Result<Vec<u8>> {
             "id-register top status {top_status}"
         )));
     }
-    let svc = dict
+    let services = dict
         .get("services")
         .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_dictionary())
+        .filter(|a| !a.is_empty())
         .ok_or_else(|| IMessageError::Ids("id-register missing services[0]".into()))?;
-    let svc_status = svc
-        .get("status")
-        .and_then(|v| v.as_signed_integer())
-        .unwrap_or(-1);
-    if svc_status != 0 {
-        return Err(IMessageError::Ids(format!(
-            "id-register service status {svc_status}"
-        )));
+
+    let mut out = HashMap::new();
+    for (idx, svc_val) in services.iter().enumerate() {
+        let svc = svc_val.as_dictionary().ok_or_else(|| {
+            IMessageError::Ids(format!("id-register services[{idx}] is not a dict"))
+        })?;
+        let svc_name = svc
+            .get("service")
+            .and_then(plist::Value::as_string)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if idx == 0 {
+                    MADRID_SERVICE.to_owned()
+                } else {
+                    format!("service-{idx}")
+                }
+            });
+        let svc_status = svc
+            .get("status")
+            .and_then(|v| v.as_signed_integer())
+            .unwrap_or(-1);
+        if svc_status != 0 {
+            return Err(IMessageError::Ids(format!(
+                "id-register service '{svc_name}' status {svc_status}"
+            )));
+        }
+        let user = svc
+            .get("users")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_dictionary())
+            .ok_or_else(|| {
+                IMessageError::Ids(format!("id-register service '{svc_name}' missing users[0]"))
+            })?;
+        let user_status = user
+            .get("status")
+            .and_then(|v| v.as_signed_integer())
+            .unwrap_or(-1);
+        if user_status != 0 {
+            return Err(IMessageError::Ids(format!(
+                "id-register service '{svc_name}' user status {user_status}"
+            )));
+        }
+        let cert = user
+            .get("cert")
+            .and_then(|v| v.as_data())
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| {
+                IMessageError::Ids(format!(
+                    "id-register service '{svc_name}' missing issued cert"
+                ))
+            })?;
+        out.insert(svc_name, cert);
     }
-    let user = svc
-        .get("users")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_dictionary())
-        .ok_or_else(|| IMessageError::Ids("id-register missing users[0]".into()))?;
-    let user_status = user
-        .get("status")
-        .and_then(|v| v.as_signed_integer())
-        .unwrap_or(-1);
-    if user_status != 0 {
-        return Err(IMessageError::Ids(format!(
-            "id-register user status {user_status}"
-        )));
+    Ok(out)
+}
+
+/// Extract the primary (`com.apple.madrid` or first) issued IDS identity certificate
+/// DER bytes from an `id-register` plist.
+pub fn extract_register_cert_der(resp: &plist::Value) -> Result<Vec<u8>> {
+    let mut certs = extract_register_service_certs(resp)?;
+    if let Some(madrid) = certs.remove(MADRID_SERVICE) {
+        return Ok(madrid);
     }
-    user.get("cert")
-        .and_then(|v| v.as_data())
-        .map(<[u8]>::to_vec)
+    certs
+        .into_values()
+        .next()
         .ok_or_else(|| IMessageError::Ids("id-register missing issued cert".into()))
 }
 
@@ -3139,5 +3598,242 @@ mod tests {
             select_default_handle(&merged).as_deref(),
             Some("tel:+14155550100")
         );
+    }
+
+    #[test]
+    fn multi_service_register_plist_includes_madrid_facetime_multi_and_ess() {
+        let req = build_register_request_for_services(
+            "D:99887766",
+            &["tel:+14155550100".into(), "mailto:alice@example.com".into()],
+            &[0xAA; 517],
+            &[0xBB; 249],
+            &[0xCC; 128],
+            &[0xDD; 32],
+            None,
+            None,
+            None,
+            &IdsServiceConfig::default_with_facetime(),
+        )
+        .unwrap();
+
+        let mut xml = Vec::new();
+        GzDecoder::new(req.body_bytes.as_slice())
+            .read_to_end(&mut xml)
+            .unwrap();
+        let val: plist::Value = plist::from_bytes(&xml).unwrap();
+        let root = val.as_dictionary().unwrap();
+        let svcs = root["services"].as_array().unwrap();
+        assert_eq!(svcs.len(), 3);
+
+        // 1. com.apple.madrid
+        let madrid = svcs[0].as_dictionary().unwrap();
+        assert_eq!(madrid["service"].as_string(), Some(MADRID_SERVICE));
+        assert_eq!(
+            madrid["sub-services"].as_array().unwrap().len(),
+            MADRID_SUB_SERVICES.len()
+        );
+        let madrid_cap = madrid["capabilities"].as_array().unwrap()[0]
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(madrid_cap["name"].as_string(), Some("Messenger"));
+
+        // 2. com.apple.private.alloy.facetime.multi
+        let ft_multi = svcs[1].as_dictionary().unwrap();
+        assert_eq!(
+            ft_multi["service"].as_string(),
+            Some(FACETIME_MULTI_SERVICE)
+        );
+        assert!(ft_multi["sub-services"].as_array().unwrap().is_empty());
+        let ft_cap = ft_multi["capabilities"].as_array().unwrap()[0]
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(ft_cap["name"].as_string(), Some("Invitation"));
+        assert_eq!(ft_cap["flags"].as_unsigned_integer(), Some(1));
+        assert_eq!(ft_cap["version"].as_unsigned_integer(), Some(1));
+        let ft_cd = ft_multi["users"].as_array().unwrap()[0]
+            .as_dictionary()
+            .unwrap()["client-data"]
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(ft_cd["ec-version"].as_unsigned_integer(), Some(1));
+        assert_eq!(
+            ft_cd["public-message-identity-version"].as_unsigned_integer(),
+            Some(2)
+        );
+        assert_eq!(
+            ft_cd["public-message-identity-ngm-version"].as_unsigned_integer(),
+            Some(13)
+        );
+        assert_eq!(ft_cd["kt-version"].as_unsigned_integer(), Some(5));
+        for flag in [
+            "show-peer-errors",
+            "supports-avless",
+            "supports-co",
+            "supports-gft-calls",
+            "supports-gft-errors",
+            "supports-modern-gft",
+            "supports-self-one-to-one-invites",
+        ] {
+            assert_eq!(
+                ft_cd.get(flag).and_then(plist::Value::as_boolean),
+                Some(true),
+                "facetime.multi client-data missing {flag}=true"
+            );
+        }
+
+        // 3. com.apple.ess
+        let ess = svcs[2].as_dictionary().unwrap();
+        assert_eq!(ess["service"].as_string(), Some(FACETIME_ESS_SERVICE));
+        let ess_subs: Vec<&str> = ess["sub-services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(plist::Value::as_string)
+            .collect();
+        assert_eq!(ess_subs, FACETIME_ESS_SUB_SERVICES);
+        let ess_cap = ess["capabilities"].as_array().unwrap()[0]
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(ess_cap["name"].as_string(), Some("Invitation"));
+        let ess_cd = ess["users"].as_array().unwrap()[0]
+            .as_dictionary()
+            .unwrap()["client-data"]
+            .as_dictionary()
+            .unwrap();
+        for flag in [
+            "show-peer-errors",
+            "supports-gft-errors",
+            "supports-live-delivery",
+        ] {
+            assert_eq!(
+                ess_cd.get(flag).and_then(plist::Value::as_boolean),
+                Some(true),
+                "com.apple.ess client-data missing {flag}=true"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_register_service_certs_parses_all_services_and_preserves_legacy_helper() {
+        let make_svc = |name: &str, cert: &[u8]| {
+            let mut u = plist::Dictionary::new();
+            u.insert("status".into(), plist::Value::Integer(0i64.into()));
+            u.insert("cert".into(), plist::Value::Data(cert.to_vec()));
+            let mut s = plist::Dictionary::new();
+            s.insert("service".into(), plist::Value::String(name.into()));
+            s.insert("status".into(), plist::Value::Integer(0i64.into()));
+            s.insert("users".into(), plist::Value::Array(vec![plist::Value::Dictionary(u)]));
+            plist::Value::Dictionary(s)
+        };
+        let mut resp = plist::Dictionary::new();
+        resp.insert("status".into(), plist::Value::Integer(0i64.into()));
+        resp.insert(
+            "services".into(),
+            plist::Value::Array(vec![
+                make_svc(MADRID_SERVICE, b"CERT-MADRID"),
+                make_svc(FACETIME_MULTI_SERVICE, b"CERT-FT-MULTI"),
+                make_svc(FACETIME_ESS_SERVICE, b"CERT-FT-ESS"),
+            ]),
+        );
+        let val = plist::Value::Dictionary(resp);
+
+        let certs = extract_register_service_certs(&val).unwrap();
+        assert_eq!(certs.len(), 3);
+        assert_eq!(certs[MADRID_SERVICE], b"CERT-MADRID");
+        assert_eq!(certs[FACETIME_MULTI_SERVICE], b"CERT-FT-MULTI");
+        assert_eq!(certs[FACETIME_ESS_SERVICE], b"CERT-FT-ESS");
+
+        // Legacy extract_register_cert_der still returns Madrid cert.
+        assert_eq!(extract_register_cert_der(&val).unwrap(), b"CERT-MADRID");
+    }
+
+    #[test]
+    fn provision_alias_request_and_response_codec() {
+        let key = RsaPrivateKey::generate(1024).unwrap();
+        let push = crate::apns::PushIdentity {
+            key: crate::apns::PushKey::Rsa(key.clone()),
+            cert_der: vec![0x30, 1, 2, 3],
+            token: vec![0x55; 32],
+        };
+        let expiry = 1_800_000_000u64;
+        let req = build_provision_alias_request(
+            AliasProvisionOperation::Create,
+            None,
+            expiry,
+            &key,
+            b"FT-MULTI-CERT",
+            &push,
+            Some("tel:+14155550100"),
+        )
+        .unwrap();
+        assert_eq!(req.bag_key, BAG_KEY_PROVISION_ALIAS);
+        let hdrs: HashMap<String, String> = req.headers.iter().cloned().collect();
+        assert_eq!(hdrs["Content-Encoding"], "gzip");
+        assert!(hdrs["User-Agent"].starts_with("com.apple.invitation-registration "));
+        assert!(hdrs.contains_key("x-push-sig"));
+        assert!(hdrs.contains_key("x-id-sig"));
+        assert_eq!(hdrs["x-id-self-uri"], "tel:+14155550100");
+
+        let mut xml = Vec::new();
+        GzDecoder::new(req.body_bytes.as_slice())
+            .read_to_end(&mut xml)
+            .unwrap();
+        let val: plist::Value = plist::from_bytes(&xml).unwrap();
+        let root = val.as_dictionary().unwrap();
+        assert_eq!(root["operation"].as_string(), Some("create"));
+        let attrs = root["attributes"].as_dictionary().unwrap();
+        assert_eq!(attrs["featureId"].as_string(), Some("Gondola"));
+        assert_eq!(
+            attrs["expiry-epoch-seconds"].as_unsigned_integer(),
+            Some(expiry)
+        );
+        let allowed = attrs["allowedServices"].as_dictionary().unwrap();
+        assert!(allowed[FACETIME_MULTI_SERVICE].as_array().unwrap().is_empty());
+
+        // Delete without alias must error.
+        assert!(build_provision_alias_request(
+            AliasProvisionOperation::Delete,
+            None,
+            expiry,
+            &key,
+            b"FT-MULTI-CERT",
+            &push,
+            None,
+        )
+        .is_err());
+
+        // Delete with alias encodes alias field.
+        let del = build_provision_alias_request(
+            AliasProvisionOperation::Delete,
+            Some("pseud:abc123"),
+            expiry,
+            &key,
+            b"FT-MULTI-CERT",
+            &push,
+            None,
+        )
+        .unwrap();
+        let mut del_xml = Vec::new();
+        GzDecoder::new(del.body_bytes.as_slice())
+            .read_to_end(&mut del_xml)
+            .unwrap();
+        let del_root = plist::from_bytes::<plist::Value>(&del_xml)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(del_root["operation"].as_string(), Some("delete"));
+        assert_eq!(del_root["alias"].as_string(), Some("pseud:abc123"));
+
+        // Response parser
+        let mut ok_resp = plist::Dictionary::new();
+        ok_resp.insert("status".into(), plist::Value::Integer(0i64.into()));
+        ok_resp.insert("alias".into(), plist::Value::String("pseud:xyz789".into()));
+        let parsed = parse_provision_alias_response(
+            &plist::Value::Dictionary(ok_resp),
+            AliasProvisionOperation::Create,
+            None,
+        )
+        .unwrap();
+        assert_eq!(parsed, "pseud:xyz789");
     }
 }

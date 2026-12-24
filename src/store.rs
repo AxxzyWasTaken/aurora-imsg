@@ -216,6 +216,13 @@ struct StoreData {
     /// `newestFirst=true` sync), keyed by uppercase target message GUID.
     #[serde(default)]
     pending_cloud_tapbacks: HashMap<String, Vec<StoredReaction>>,
+    /// Legacy single-service IDS identity certificate DER (`com.apple.madrid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cert_der: Option<Vec<u8>>,
+    /// Per-service issued IDS identity certificates keyed by service identifier
+    /// (e.g. `com.apple.madrid`, `com.apple.private.alloy.facetime.multi`, `com.apple.ess`).
+    #[serde(default)]
+    service_certs: HashMap<String, Vec<u8>>,
 }
 
 impl Default for StoreData {
@@ -234,6 +241,8 @@ impl Default for StoreData {
             cloud_attachments: BTreeMap::new(),
             cloud_enrichment_version: 0,
             pending_cloud_tapbacks: HashMap::new(),
+            cert_der: None,
+            service_certs: HashMap::new(),
         }
     }
 }
@@ -1290,6 +1299,66 @@ impl LocalStore {
         ))
     }
 
+    /// Persist the primary (`com.apple.madrid`) IDS identity certificate DER.
+    pub fn set_cert_der(&mut self, cert_der: Vec<u8>) {
+        self.data
+            .service_certs
+            .insert(crate::ids::MADRID_SERVICE.to_owned(), cert_der.clone());
+        self.data.cert_der = Some(cert_der);
+    }
+
+    /// Retrieve the primary (`com.apple.madrid`) IDS identity certificate DER,
+    /// checking both the legacy `cert_der` field and `service_certs["com.apple.madrid"]`.
+    pub fn cert_der(&self) -> Option<&[u8]> {
+        self.data
+            .cert_der
+            .as_deref()
+            .or_else(|| {
+                self.data
+                    .service_certs
+                    .get(crate::ids::MADRID_SERVICE)
+                    .map(Vec::as_slice)
+            })
+    }
+
+    /// Persist an issued IDS identity certificate DER for a specific service
+    /// (e.g. `com.apple.madrid`, `com.apple.private.alloy.facetime.multi`, `com.apple.ess`).
+    pub fn set_service_cert(&mut self, service: impl Into<String>, cert_der: Vec<u8>) {
+        let svc = service.into();
+        if svc == crate::ids::MADRID_SERVICE {
+            self.data.cert_der = Some(cert_der.clone());
+        }
+        self.data.service_certs.insert(svc, cert_der);
+    }
+
+    /// Merge a map of per-service IDS identity certificates into the store.
+    pub fn set_service_certs(&mut self, certs: HashMap<String, Vec<u8>>) {
+        for (svc, cert) in certs {
+            self.set_service_cert(svc, cert);
+        }
+    }
+
+    /// Retrieve the stored IDS identity certificate DER for `service`, falling back
+    /// to legacy `cert_der` when `service == com.apple.madrid`.
+    pub fn service_cert(&self, service: &str) -> Option<&[u8]> {
+        self.data
+            .service_certs
+            .get(service)
+            .map(Vec::as_slice)
+            .or_else(|| {
+                if service == crate::ids::MADRID_SERVICE {
+                    self.data.cert_der.as_deref()
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Borrow all stored per-service IDS identity certificates.
+    pub fn service_certs(&self) -> &HashMap<String, Vec<u8>> {
+        &self.data.service_certs
+    }
+
     /// Canonical thread key for a set of participant URIs (lowercased,
     /// deduplicated, sorted, comma-joined).
     pub fn thread_key(participants: &[String]) -> String {
@@ -2076,6 +2145,57 @@ mod tests {
             merged.attachments[0].local_path.as_deref(),
             Some("/var/cache/voice/Audio Message.caf")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_certs_persist_and_backward_compat_legacy_store_json() {
+        let mut suffix = [0u8; 6];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut suffix);
+        let dir = std::env::temp_dir().join(format!("imsg-store-svccerts-{}", hex::encode(suffix)));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Legacy store.json lacking `cert_der` and `service_certs` must load cleanly.
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "conversations": {},
+            "messages": {},
+            "sync_tokens_b64": {},
+            "peer_devices": {},
+            "messenger_state": null,
+            "ids_bag": null,
+            "registration_registered_at_s": null,
+            "registration_renew_at_s": null
+        }"#;
+        std::fs::write(dir.join(STORE_FILENAME), legacy_json).unwrap();
+        let mut store = LocalStore::open(&dir).unwrap();
+        assert!(store.cert_der().is_none());
+        assert!(store.service_certs().is_empty());
+
+        // 2. Persist per-service certs alongside legacy cert_der and reload.
+        let mut certs = HashMap::new();
+        certs.insert(crate::ids::MADRID_SERVICE.to_owned(), vec![1, 2, 3]);
+        certs.insert(crate::ids::FACETIME_MULTI_SERVICE.to_owned(), vec![4, 5, 6]);
+        certs.insert(crate::ids::FACETIME_ESS_SERVICE.to_owned(), vec![7, 8, 9]);
+        store.set_service_certs(certs);
+        store.save().unwrap();
+
+        let reloaded = LocalStore::open(&dir).unwrap();
+        assert_eq!(reloaded.cert_der(), Some(&[1, 2, 3][..]));
+        assert_eq!(
+            reloaded.service_cert(crate::ids::MADRID_SERVICE),
+            Some(&[1, 2, 3][..])
+        );
+        assert_eq!(
+            reloaded.service_cert(crate::ids::FACETIME_MULTI_SERVICE),
+            Some(&[4, 5, 6][..])
+        );
+        assert_eq!(
+            reloaded.service_cert(crate::ids::FACETIME_ESS_SERVICE),
+            Some(&[7, 8, 9][..])
+        );
+        assert_eq!(reloaded.service_certs().len(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,0 +1,254 @@
+syntax = "proto3";
+
+package apple_facetime;
+
+// Clean-room Apple FaceTime (Group FaceTime / U+1 TelephonyUtilities)
+// protobuf wire schema for c=207 join context and c=242 conversation control.
+// Field numbers and enum discriminants match Apple's live callservicesd wire format.
+
+enum ConversationMessageType {
+  CONVERSATION_MESSAGE_TYPE_UNKNOWN = 0;
+  CONVERSATION_MESSAGE_TYPE_INVITATION = 1;
+  CONVERSATION_MESSAGE_TYPE_UPGRADE = 2;
+  CONVERSATION_MESSAGE_TYPE_ADD_MEMBER = 3;
+  CONVERSATION_MESSAGE_TYPE_RESEND_AVC_BLOB_REQUEST = 4;
+  CONVERSATION_MESSAGE_TYPE_RESEND_AVC_BLOB_RESPONSE = 5;
+  CONVERSATION_MESSAGE_TYPE_RESPONDED_ELSEWHERE = 6;
+  CONVERSATION_MESSAGE_TYPE_REQUEST_SHARE_SCREEN = 7;
+  CONVERSATION_MESSAGE_TYPE_ADD_ACTIVITY_SESSION = 8;
+  CONVERSATION_MESSAGE_TYPE_DECLINE = 9;
+  CONVERSATION_MESSAGE_TYPE_LET_ME_IN_REQUEST = 10;
+  CONVERSATION_MESSAGE_TYPE_LINK_CREATED = 11;
+  CONVERSATION_MESSAGE_TYPE_NICKNAME_UPDATED = 12;
+  CONVERSATION_MESSAGE_TYPE_ENCRYPTED_MESSAGE = 13;
+  CONVERSATION_MESSAGE_TYPE_LET_ME_IN_DELEGATION = 14;
+  CONVERSATION_MESSAGE_TYPE_LET_ME_IN_DELEGATION_RESPONSE = 15;
+  CONVERSATION_MESSAGE_TYPE_LET_ME_IN_RESPONSE = 16;
+  CONVERSATION_MESSAGE_TYPE_REMOVE_MEMBER = 19;
+  CONVERSATION_MESSAGE_TYPE_UNICAST_CONNECTOR = 20;
+  CONVERSATION_MESSAGE_TYPE_REMOVE_ACTIVITY_SESSION = 21;
+  CONVERSATION_MESSAGE_TYPE_REQUEST_VIDEO_UPGRADE = 22;
+  CONVERSATION_MESSAGE_TYPE_UPDATE_ACTIVITY = 23;
+  CONVERSATION_MESSAGE_TYPE_LINK_INVALIDATED = 24;
+  CONVERSATION_MESSAGE_TYPE_ADD_LIGHTWEIGHT_MEMBER = 25;
+  CONVERSATION_MESSAGE_TYPE_LINK_CHANGED = 26;
+  CONVERSATION_MESSAGE_TYPE_UPDATE_ACTIVITY_IMAGE = 27;
+  CONVERSATION_MESSAGE_TYPE_GUEST_MODE_UPDATED = 28;
+  CONVERSATION_MESSAGE_TYPE_ENDORSE = 29;
+  CONVERSATION_MESSAGE_TYPE_ADD_HIGHLIGHT = 30;
+  CONVERSATION_MESSAGE_TYPE_REMOVE_HIGHLIGHT = 31;
+  CONVERSATION_MESSAGE_TYPE_UPDATE_JOINED_METADATA = 32;
+  CONVERSATION_MESSAGE_TYPE_PARTICIPANT_UPDATED = 33;
+  CONVERSATION_MESSAGE_TYPE_REGISTER_MESSAGES_GROUP_UUID = 34;
+  CONVERSATION_MESSAGE_TYPE_SCREEN_SHARE_REQUEST = 35;
+  CONVERSATION_MESSAGE_TYPE_SCREEN_SHARE_RESPONSE = 36;
+  CONVERSATION_MESSAGE_TYPE_SHARE_PLAY_AVAILABLE = 37;
+}
+
+enum HandleType {
+  HANDLE_TYPE_NONE = 0;
+  HANDLE_TYPE_GENERIC = 1;
+  HANDLE_TYPE_PHONE_NUMBER = 2;
+  HANDLE_TYPE_EMAIL_ADDRESS = 3;
+}
+
+enum ConversationLinkLifetimeScope {
+  CONVERSATION_LINK_LIFETIME_SCOPE_INDEFINITE = 0;
+  CONVERSATION_LINK_LIFETIME_SCOPE_CALL_DURATION = 1;
+}
+
+message Handle {
+  HandleType type = 1;
+  string value = 2;
+  string normalized_value = 3;
+  string iso_country_code = 4;
+}
+
+message ConversationMember {
+  uint32 version = 1;
+  Handle handle = 2;
+  optional string nickname = 3;
+  Handle lightweight_primary = 4;
+  uint64 lightweight_primary_participant_id = 5;
+  int32 validation_source = 6;
+}
+
+message ConversationParticipantAssociation {
+  uint32 version = 1;
+  uint64 identifier = 2;
+  string avc_identifier = 3;
+}
+
+message ConversationParticipant {
+  uint32 version = 1;
+  uint64 identifier = 2;
+  Handle handle = 3;
+  bytes avc_data = 4;
+  optional bool is_moments_available = 5;
+  optional bool is_screen_sharing_available = 6;
+  optional bool is_gondola_calling_available = 7;
+  optional bool is_mirage_available = 8;
+  optional bool is_lightweight = 9;
+  uint32 share_play_protocol_version = 10;
+  uint32 options = 11;
+  optional bool is_gft_downgrade_to_one_to_one_available = 12;
+  optional bool guest_mode_enabled = 13;
+  ConversationParticipantAssociation association = 14;
+  optional bool is_u_plus_n_downgrade_available = 15;
+  optional int32 av_mode = 16;
+  optional bool supports_leave_context = 17;
+  optional bool is_u_plus_one_screen_sharing_available = 18;
+  optional bytes persona_handshake_data = 19;
+  optional bool is_spatial_persona_enabled = 20;
+  optional bool is_u_plus_one_avless_available = 21;
+  optional uint32 vision_feature_version = 22;
+  optional uint32 vision_call_establishment_version = 23;
+  optional bool is_u_plus_one_vision_to_vision_available = 24;
+  optional bool supports_request_to_screen_share = 25;
+  optional uint32 spatial_persona_generation_counter = 26;
+  optional bool is_photos_share_play_available = 27;
+}
+
+message ConversationActivityContext {
+  string context_identifier = 1;
+  string action_description = 2;
+  string ongoing_description = 3;
+  string completed_description = 4;
+}
+
+message ConversationActivitySceneAssociationBehavior {
+  optional string target_content_identifier = 1;
+  optional bool should_associate_scene = 2;
+  optional string preferred_scene_session_role = 3;
+}
+
+message ConversationActivityMetadata {
+  optional string fallback_url = 1;
+  optional bool supports_continuation_on_tv = 2;
+  optional string title = 3;
+  optional string subtitle = 4;
+  optional bytes image = 5;
+  optional uint32 preferred_broadcasting_attributes = 6;
+  optional ConversationActivitySceneAssociationBehavior scene_association_behavior = 7;
+  optional bool supports_activity_previews = 8;
+  optional uint32 lifetime_policy = 9;
+}
+
+message ConversationActivity {
+  string identifier_uuid_string = 1;
+  bytes application_context = 2;
+  string bundle_identifier = 3;
+  string activity_identifier = 4;
+  bytes metadata = 5;
+  ConversationActivityContext activity_context = 7;
+  Handle originator_handle = 8;
+  double updated_date_epoch_time = 9;
+  string fallback_application_name = 10;
+  ConversationActivityMetadata activity_metadata = 11;
+  optional bool is_system_activity = 12;
+  optional double timestamp_since_reference_date = 13;
+  optional Handle from_handle = 14;
+}
+
+message ConversationActivitySession {
+  string identifier_uuid_string = 1;
+  ConversationActivity activity = 2;
+  double creation_date_epoch_time = 3;
+}
+
+message ConversationLinkGeneratorDescriptor {
+  string generator_id = 1;
+  uint32 generator_version = 2;
+}
+
+message ConversationLink {
+  string pseudonym = 1;
+  bytes public_key = 2;
+  bytes private_key = 3;
+  repeated Handle invited_handles = 4;
+  double creation_date_epoch_time = 5;
+  string group_uuid_string = 6;
+  Handle originator_handle = 7;
+  double pseudonym_expiration_date_epoch_time = 8;
+  bool is_activated = 9;
+  ConversationLinkGeneratorDescriptor generator_descriptor = 10;
+  string link_name = 11;
+  ConversationLinkLifetimeScope link_lifetime_scope = 12;
+}
+
+message ConversationReport {
+  string conversation_id = 1;
+  double timebase = 2;
+}
+
+message EncryptedConversationMessage {
+  bytes public_key = 1;
+  bytes conversation_message_bytes = 2;
+}
+
+message ConversationInvitationPreference {
+  uint32 version = 1;
+  HandleType handle_type = 2;
+  uint32 notification_styles = 3;
+}
+
+message ConversationParticipantDidJoinContext {
+  uint32 version = 1;
+  repeated ConversationMember members = 2;
+  ConversationMessage message = 3;
+  string messages_group_uuid_string = 4;
+  string messages_group_name = 5;
+  bool is_moments_available = 6;
+  ConversationActivitySession activity_session = 7;
+  optional bool video = 8;
+  bool is_screen_sharing_available = 9;
+  string provider_identifier = 10;
+  repeated Handle other_invited_handles = 11;
+  bool is_mirage_available = 12;
+  repeated ConversationMember lightweight_members = 13;
+  bool is_lightweight = 14;
+  bool is_gondola_calling_available = 15;
+  optional bool video_enabled = 16;
+  uint32 share_play_protocol_version = 17;
+  optional bool is_gft_downgrade_to_one_to_one_available = 18;
+  ConversationParticipantAssociation participant_association = 19;
+  optional bool is_u_plus_n_downgrade_available = 20;
+  optional bool supports_leave_context = 22;
+  optional bool is_u_plus_one_screen_sharing_available = 23;
+  optional bool is_spatial_persona_enabled = 24;
+  optional bool is_u_plus_one_avless_available = 25;
+  optional uint32 vision_feature_version = 26;
+  optional uint32 vision_call_establishment_version = 27;
+  optional bytes screen_sharing_request = 28;
+  optional bool is_u_plus_one_vision_to_vision_available = 29;
+  optional bool supports_request_to_screen_share = 30;
+  optional bool is_photos_share_play_available = 31;
+}
+
+message ConversationMessage {
+  uint32 version = 1;
+  ConversationMessageType type = 2;
+  bool should_suppress_in_call_ui = 3;
+  repeated ConversationParticipant active_participants = 4;
+  string conversation_group_uuid_string = 5;
+  repeated ConversationMember added_members = 6;
+  uint32 disconnected_reason = 7;
+  string proto_upgrade_session_uuid = 8;
+  repeated ConversationActivitySession activity_sessions = 9;
+  optional string nickname = 10;
+  ConversationLink link = 11;
+  ConversationReport report_data = 12;
+  optional bool is_let_me_in_approved = 13;
+  EncryptedConversationMessage encrypted_message = 14;
+  string let_me_in_delegation_handle = 15;
+  string let_me_in_delegation_uuid = 16;
+  ConversationMessageType enclosed_encrypted_type = 17;
+  repeated ConversationInvitationPreference invitation_preferences = 19;
+  repeated ConversationMember removed_members = 20;
+  bytes unicast_connector_blob = 21;
+  repeated ConversationMember lightweight_members = 22;
+  repeated ConversationParticipant active_lightweight_participants = 23;
+  bool guest_mode_enabled = 24;
+  string highlight_identifier = 25;
+  optional int32 av_mode = 28;
+}

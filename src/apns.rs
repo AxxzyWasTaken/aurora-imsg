@@ -105,6 +105,30 @@ pub const CMD_TOKEN_GENERATE_ACK: u8 = 0x12;
 pub const CMD_SET_STATE: u8 = 0x14;
 pub const CMD_CHANNEL_SUBSCRIPTION: u8 = 0x1D;
 
+/// APNs topic for iMessage traffic (`com.apple.madrid`).
+pub const TOPIC_MADRID: &str = "com.apple.madrid";
+
+/// APNs topic for private IDS control notifications (`com.apple.private.ids`).
+pub const TOPIC_PRIVATE_IDS: &str = "com.apple.private.ids";
+
+/// APNs topic for Group FaceTime / U+1 call signaling (`com.apple.private.alloy.facetime.multi`).
+pub const TOPIC_FACETIME_MULTI: &str = "com.apple.private.alloy.facetime.multi";
+
+/// APNs topic for FaceTime video / ESS notifications (`com.apple.private.alloy.facetime.video`).
+pub const TOPIC_FACETIME_VIDEO: &str = "com.apple.private.alloy.facetime.video";
+
+/// APNs topic for Apple QuickRelay allocations (`com.apple.private.alloy.quickrelay`).
+pub const TOPIC_QUICKRELAY: &str = "com.apple.private.alloy.quickrelay";
+
+/// Default APNs topics subscribed for full iMessage + IDS + FaceTime signaling.
+pub const DEFAULT_APNS_TOPICS: &[&str] = &[
+    TOPIC_MADRID,
+    TOPIC_PRIVATE_IDS,
+    TOPIC_FACETIME_MULTI,
+    TOPIC_FACETIME_VIDEO,
+    TOPIC_QUICKRELAY,
+];
+
 /// EMSA-PKCS1-v1_5 DigestInfo prefix for SHA-1 (RFC 8017 §9.2).
 const DIGEST_INFO_SHA1: &[u8] = &[
     0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14,
@@ -3766,6 +3790,15 @@ impl CourierLifecycle {
     /// Set the APNs topics subscribed automatically after `ConnectAck`.
     pub fn set_topics(&mut self, topics: &[String]) {
         self.topics = topics.to_vec();
+    }
+
+    /// Subscribe to [`DEFAULT_APNS_TOPICS`] (iMessage + IDS + FaceTime Multi/Video + QuickRelay).
+    pub fn with_default_topics(mut self) -> Self {
+        self.topics = DEFAULT_APNS_TOPICS
+            .iter()
+            .map(|t| (*t).to_owned())
+            .collect();
+        self
     }
 
     pub fn topics(&self) -> &[String] {

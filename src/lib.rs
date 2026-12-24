@@ -32,13 +32,23 @@ pub use client::{AuthOutcome, Client};
 #[cfg(not(feature = "adi-wasm"))]
 pub use store::LocalStore;
 #[cfg(not(feature = "adi-wasm"))]
-pub use apns::{Courier, CourierLifecycle};
+pub use apns::{
+    Courier, CourierLifecycle, DEFAULT_APNS_TOPICS, TOPIC_FACETIME_MULTI, TOPIC_FACETIME_VIDEO,
+    TOPIC_MADRID, TOPIC_PRIVATE_IDS, TOPIC_QUICKRELAY,
+};
 #[cfg(not(feature = "adi-wasm"))]
 pub use csr::IdsRegistrationRsaKeyPair;
 #[cfg(not(feature = "adi-wasm"))]
+pub use facetime::{
+    AvMode, FTWireMessage, FaceTimeEvent, FaceTimeEventMeta, FaceTimeJoinParams, FaceTimeLink,
+    QuickRelayAllocation, QuickRelayParticipant,
+};
+#[cfg(not(feature = "adi-wasm"))]
 pub use ids::{
-    register_all_handles, BaaCertChain, BaaSigner, CourierServerBag, DeviceIdentity, IdsClient,
-    IdsServerBag, MultiHandleRegistration, RegistrationRenewal, RemoteBaaSigner,
+    register_all_handles, register_all_handles_for_services, AliasProvisionOperation,
+    BaaCertChain, BaaSigner, CourierServerBag, DeviceIdentity, IdsClient, IdsClientDataValue,
+    IdsServerBag, IdsServiceConfig, MultiHandleRegistration, RegistrationRenewal, RemoteBaaSigner,
+    FACETIME_ESS_SERVICE, FACETIME_MULTI_SERVICE, MADRID_SERVICE,
 };
 #[cfg(not(feature = "adi-wasm"))]
 pub use messages::{IMMessage, Messenger, MinEncryption, PeerCapabilities, ReceivedEvent};
@@ -142,6 +152,8 @@ pub mod carddav;
 pub mod nicknames;
 #[cfg(not(feature = "adi-wasm"))]
 pub mod apple_import;
+#[cfg(not(feature = "adi-wasm"))]
+pub mod facetime;
 
 #[cfg(not(feature = "adi-wasm"))]
 pub mod cloudkit_proto {
@@ -151,6 +163,11 @@ pub mod cloudkit_proto {
 #[cfg(not(feature = "adi-wasm"))]
 pub mod mmcs_proto {
     include!(concat!(env!("OUT_DIR"), "/apple_mmcs.rs"));
+}
+
+#[cfg(not(feature = "adi-wasm"))]
+pub mod facetime_proto {
+    include!(concat!(env!("OUT_DIR"), "/apple_facetime.rs"));
 }
 
 pub use error::{IMessageError, Result};

@@ -53,11 +53,10 @@ use std::io::{Read as _, Write as _};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// APNs topic for iMessage traffic (`com.apple.madrid`).
-pub const TOPIC_MADRID: &str = "com.apple.madrid";
-
-/// APNs topic for private IDS control notifications (`com.apple.private.ids`).
-pub const TOPIC_PRIVATE_IDS: &str = "com.apple.private.ids";
+pub use crate::apns::{
+    DEFAULT_APNS_TOPICS, TOPIC_FACETIME_MULTI, TOPIC_FACETIME_VIDEO, TOPIC_MADRID,
+    TOPIC_PRIVATE_IDS, TOPIC_QUICKRELAY,
+};
 
 /// Default Apple iMessage Voice Message filename (`<FILE name="Audio Message.caf">`).
 pub const AUDIO_MESSAGE_FILENAME: &str = "Audio Message.caf";
@@ -2469,6 +2468,10 @@ pub enum ReceivedEvent {
         outer_keys: Vec<String>,
         error: String,
     },
+    /// Incoming FaceTime signaling (`com.apple.private.alloy.facetime.multi` /
+    /// `com.apple.private.alloy.facetime.video`) or QuickRelay allocation
+    /// (`com.apple.private.alloy.quickrelay`) event.
+    FaceTime(crate::facetime::FaceTimeEvent),
     Unknown {
         command: i64,
         raw: plist::Dictionary,
@@ -2503,17 +2506,18 @@ impl Messenger {
     /// [`IdsMessageIdentity`], and caller handle (`mailto:...` or `tel:...`).
     ///
     /// Preserves any topics already subscribed on `courier` (such as
-    /// `com.apple.private.alloy.sms`) while ensuring `TOPIC_MADRID` and
-    /// `TOPIC_PRIVATE_IDS` are included.
+    /// `com.apple.private.alloy.sms`) while ensuring `TOPIC_MADRID`,
+    /// `TOPIC_PRIVATE_IDS`, `TOPIC_FACETIME_MULTI`, `TOPIC_FACETIME_VIDEO`, and
+    /// `TOPIC_QUICKRELAY` are included.
     pub fn new(
         mut courier: Courier,
         identity: IdsMessageIdentity,
         self_handle: String,
     ) -> Result<Self> {
         let mut topics: Vec<String> = courier.enabled_topics().to_vec();
-        for required in [TOPIC_MADRID, TOPIC_PRIVATE_IDS] {
+        for required in DEFAULT_APNS_TOPICS {
             if !topics.iter().any(|t| t == required) {
-                topics.push(required.to_owned());
+                topics.push((*required).to_owned());
             }
         }
         courier.set_state(1)?;
@@ -2608,13 +2612,48 @@ impl Messenger {
         Ok(())
     }
 
-    /// Resolve peer devices and E2E prekeys via APNs dual-mode `c = 96` `id-query`.
+    /// Resolve peer devices and E2E prekeys via APNs dual-mode `c = 96` `id-query`
+    /// on `com.apple.madrid`.
     ///
     /// Enforces the PQ3 no-downgrade invariant: any device advertising a PQ3
     /// prekey (`PreKeyData` field 4) whose registration signature fails
     /// verification is omitted rather than downgraded to classical encryption.
     pub fn query_devices(
         &mut self,
+        uris: &[String],
+        signer: &IdSigningKey<'_>,
+    ) -> Result<Vec<DeviceTarget>> {
+        self.query_devices_for_service(TOPIC_MADRID, TOPIC_MADRID, uris, signer)
+    }
+
+    /// Resolve peer devices for an explicit `(topic, main_service)` using a raw RSA
+    /// registration key and the per-service issued `service_cert` DER bytes.
+    ///
+    /// Sends `x-id-sub-service: <topic>` whenever `topic != main_service`.
+    pub fn query_devices_with_cert(
+        &mut self,
+        topic: &str,
+        main_service: &str,
+        uris: &[String],
+        key: &RsaPrivateKey,
+        service_cert: &[u8],
+    ) -> Result<Vec<DeviceTarget>> {
+        let signer = IdSigningKey::Rsa {
+            key,
+            cert_der: service_cert,
+        };
+        self.query_devices_for_service(topic, main_service, uris, &signer)
+    }
+
+    /// Parameterized `c = 96` `id-query` supporting arbitrary IDS services and sub-services
+    /// (e.g. `com.apple.private.alloy.facetime.multi` or `com.apple.private.alloy.facetime.video`
+    /// under main service `com.apple.ess`).
+    ///
+    /// Sends `x-id-sub-service: <topic>` when `topic != main_service`.
+    pub fn query_devices_for_service(
+        &mut self,
+        topic: &str,
+        main_service: &str,
         uris: &[String],
         signer: &IdSigningKey<'_>,
     ) -> Result<Vec<DeviceTarget>> {
@@ -2629,11 +2668,13 @@ impl Messenger {
         let gz_body = gzip_compress(&xml_bytes)?;
 
         let (req_uuid, _) = random_uuid();
-        let headers = build_id_query_headers(
+        let headers = build_id_query_headers_for_service(
             signer,
             &gz_body,
             self.courier.token(),
             &self.self_handle,
+            topic,
+            main_service,
         );
         let mut h_entries: Vec<(String, BValue)> = headers
             .into_iter()
@@ -2651,9 +2692,10 @@ impl Messenger {
             ("v".into(), BValue::UInt(2)),
         ]));
         let msg_id = self.courier.next_msg_id();
-        self.courier.send_message(TOPIC_MADRID, &env, msg_id)?;
+        self.courier.send_message(main_service, &env, msg_id)?;
 
-        let madrid_hash = topic_sha1(TOPIC_MADRID);
+        let main_hash = topic_sha1(main_service);
+        let topic_hash = topic_sha1(topic);
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -2672,14 +2714,15 @@ impl Messenger {
                 continue;
             };
             let _ = self.courier.send_ack(&notif.message_id, 0);
-            let matching_dict = if notif.topic_hash == madrid_hash {
-                plist::from_bytes::<plist::Value>(&notif.payload)
-                    .ok()
-                    .and_then(plist::Value::into_dictionary)
-                    .filter(|d| d.get("U").and_then(plist::Value::as_data) == Some(&req_uuid[..]))
-            } else {
-                None
-            };
+            let matching_dict =
+                if notif.topic_hash == main_hash || notif.topic_hash == topic_hash {
+                    plist::from_bytes::<plist::Value>(&notif.payload)
+                        .ok()
+                        .and_then(plist::Value::into_dictionary)
+                        .filter(|d| d.get("U").and_then(plist::Value::as_data) == Some(&req_uuid[..]))
+                } else {
+                    None
+                };
             let Some(dict) = matching_dict else {
                 self.pending_notifications.push_back(notif);
                 continue;
@@ -3281,6 +3324,277 @@ impl Messenger {
         Ok(guid)
     }
 
+    // -----------------------------------------------------------------------
+    // FaceTime Phase 1 signaling & QuickRelay allocation sends
+    // -----------------------------------------------------------------------
+
+    /// Send an unencrypted `c = 200` QuickRelay allocation request on
+    /// `com.apple.private.alloy.quickrelay`. Returns the correlating request UUID string.
+    pub fn send_quickrelay_alloc(
+        &mut self,
+        group_id: &str,
+        targets: &[DeviceTarget],
+        member_count: u64,
+    ) -> Result<String> {
+        if self.courier.is_poisoned() {
+            return Err(IMessageError::Network(
+                "APNs courier stream desynced; reconnect required".into(),
+            ));
+        }
+        let (req_uuid, req_uuid_str) = random_uuid();
+        let env = build_quickrelay_alloc_envelope(
+            &req_uuid,
+            group_id,
+            &self.self_handle,
+            self.courier.token(),
+            targets,
+            member_count,
+        );
+        let msg_id = self.courier.next_msg_id();
+        self.courier.send_message(TOPIC_QUICKRELAY, &env, msg_id)?;
+        Ok(req_uuid_str)
+    }
+
+    /// Allocate a QuickRelay session (`c = 200` on `com.apple.private.alloy.quickrelay`).
+    /// The asynchronous [`crate::facetime::QuickRelayAllocation`] reply arrives via
+    /// [`Self::poll_messages`] as `ReceivedEvent::FaceTime(FaceTimeEvent::QuickRelayAllocation(_))`.
+    pub fn allocate_quickrelay(
+        &mut self,
+        group_id: &str,
+        targets: &[DeviceTarget],
+        member_count: u64,
+    ) -> Result<String> {
+        self.send_quickrelay_alloc(group_id, targets, member_count)
+    }
+
+    /// Ring remote peers (`c = 207` on `com.apple.private.alloy.facetime.multi`).
+    ///
+    /// Peer targets receive an embedded `ConversationMessage` with `type = Invitation (1)`
+    /// so iPhones/Macs ring natively, while own sibling devices receive `type = Unknown (0)`.
+    pub fn send_facetime_ring(
+        &mut self,
+        params: &crate::facetime::FaceTimeJoinParams,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let (uuid_bytes, guid) = random_uuid();
+        let peer_payload = params.build_wire_message(true).encode_bplist();
+        let self_payload = params.build_wire_message(false).encode_bplist();
+        let self_handle = self.self_handle.clone();
+        let extras = vec![
+            ("is-initiator-key".into(), BValue::Bool(true)),
+            ("up1".into(), BValue::Bool(true)),
+        ];
+        self.send_encrypted_command_on_topic(
+            TOPIC_FACETIME_MULTI,
+            crate::facetime::CMD_FT_JOIN,
+            &uuid_bytes,
+            targets,
+            false,
+            &extras,
+            |target| {
+                if target.participant.eq_ignore_ascii_case(&self_handle) {
+                    Ok(Some(self_payload.clone()))
+                } else {
+                    Ok(Some(peer_payload.clone()))
+                }
+            },
+        )?;
+        Ok(guid)
+    }
+
+    /// Accept an incoming FaceTime call: notifies own sibling devices with `c = 242`
+    /// `RespondedElsewhere` (`disconnected_reason = 4`) and sends `c = 207` (`ring = false`)
+    /// to all call targets.
+    pub fn send_facetime_accept(
+        &mut self,
+        params: &crate::facetime::FaceTimeJoinParams,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let self_targets: Vec<DeviceTarget> = targets
+            .iter()
+            .filter(|t| t.participant.eq_ignore_ascii_case(&self.self_handle))
+            .cloned()
+            .collect();
+        if !self_targets.is_empty() {
+            let responded = crate::facetime::build_responded_elsewhere_message(&params.group_id);
+            self.send_facetime_control(&responded, &self_targets, None)?;
+        }
+
+        let (uuid_bytes, guid) = random_uuid();
+        let payload = params.build_wire_message(false).encode_bplist();
+        let extras = vec![
+            ("is-initiator-key".into(), BValue::Bool(false)),
+            ("up1".into(), BValue::Bool(true)),
+        ];
+        self.send_encrypted_command_on_topic(
+            TOPIC_FACETIME_MULTI,
+            crate::facetime::CMD_FT_JOIN,
+            &uuid_bytes,
+            targets,
+            false,
+            &extras,
+            |_| Ok(Some(payload.clone())),
+        )?;
+        Ok(guid)
+    }
+
+    /// Decline an incoming FaceTime call (`c = 242` `Decline`).
+    pub fn send_facetime_decline(
+        &mut self,
+        group_id: &str,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let msg = crate::facetime::build_decline_message(group_id);
+        self.send_facetime_control(&msg, targets, None)
+    }
+
+    /// Leave, cancel, or hang up a FaceTime call (`c = 208`).
+    pub fn send_facetime_leave(
+        &mut self,
+        group_id: &str,
+        participant_id: Option<u64>,
+        is_initiator: bool,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let (uuid_bytes, guid) = random_uuid();
+        let payload = crate::facetime::FTWireMessage::leave(group_id, participant_id).encode_bplist();
+        let extras = vec![
+            ("H".into(), BValue::UInt(3)),
+            ("cc".into(), BValue::UInt(1)),
+            ("is-initiator-key".into(), BValue::Bool(is_initiator)),
+            ("up1".into(), BValue::Bool(true)),
+        ];
+        self.send_encrypted_command_on_topic(
+            TOPIC_FACETIME_MULTI,
+            crate::facetime::CMD_FT_LEAVE,
+            &uuid_bytes,
+            targets,
+            false,
+            &extras,
+            |_| Ok(Some(payload.clone())),
+        )?;
+        Ok(guid)
+    }
+
+    /// Send a Group FaceTime membership update (`c = 209`).
+    pub fn send_facetime_update(
+        &mut self,
+        wire: &crate::facetime::FTWireMessage,
+        is_initiator: bool,
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let (uuid_bytes, guid) = random_uuid();
+        let payload = wire.encode_bplist();
+        let extras = vec![
+            ("is-initiator-key".into(), BValue::Bool(is_initiator)),
+            ("up1".into(), BValue::Bool(true)),
+        ];
+        self.send_encrypted_command_on_topic(
+            TOPIC_FACETIME_MULTI,
+            crate::facetime::CMD_FT_UPDATE,
+            &uuid_bytes,
+            targets,
+            false,
+            &extras,
+            |_| Ok(Some(payload.clone())),
+        )?;
+        Ok(guid)
+    }
+
+    /// Broadcast our ephemeral 65-byte P-256 PreKey (`c = 210`, `rtmpk`, `rtmpwm: 1`).
+    pub fn send_facetime_prekey(
+        &mut self,
+        group_id: &str,
+        participant_id: Option<u64>,
+        rtmpk: &[u8],
+        targets: &[DeviceTarget],
+    ) -> Result<String> {
+        let (uuid_bytes, guid) = random_uuid();
+        let payload =
+            crate::facetime::FTWireMessage::prekey(group_id, participant_id, rtmpk.to_vec())
+                .encode_bplist();
+        let extras = vec![("siu".into(), BValue::Bool(false))];
+        self.send_encrypted_command_on_topic(
+            TOPIC_FACETIME_MULTI,
+            crate::facetime::CMD_FT_PREKEY,
+            &uuid_bytes,
+            targets,
+            false,
+            &extras,
+            |_| Ok(Some(payload.clone())),
+        )?;
+        Ok(guid)
+    }
+
+    /// Unicast wrapped MKM / SKM media & session keys (`c = 211`) to a specific peer device.
+    pub fn send_facetime_wrapped_keys(
+        &mut self,
+        group_id: &str,
+        participant_id: Option<u64>,
+        wrapped_mkm: Option<&[u8]>,
+        wrapped_skm: Option<&[u8]>,
+        mkm_target_uri: Option<&str>,
+        target: &DeviceTarget,
+    ) -> Result<String> {
+        let (uuid_bytes, guid) = random_uuid();
+        let payload = crate::facetime::FTWireMessage::wrapped_keys(
+            group_id,
+            participant_id,
+            wrapped_mkm.map(<[u8]>::to_vec),
+            wrapped_skm.map(<[u8]>::to_vec),
+            mkm_target_uri.map(str::to_owned),
+        )
+        .encode_bplist();
+        let expiry_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            .saturating_add(605);
+        let extras = vec![
+            ("eX".into(), BValue::UInt(expiry_s)),
+            ("siu".into(), BValue::Bool(false)),
+        ];
+        self.send_encrypted_command_on_topic(
+            TOPIC_FACETIME_MULTI,
+            crate::facetime::CMD_FT_WRAPPED_KEYS,
+            &uuid_bytes,
+            std::slice::from_ref(target),
+            false,
+            &extras,
+            |_| Ok(Some(payload.clone())),
+        )?;
+        Ok(guid)
+    }
+
+    /// Send a raw protobuf [`crate::facetime::ConversationMessage`] (`c = 242`) on
+    /// `com.apple.private.alloy.facetime.multi` with the appropriate outer `"cc"` code
+    /// and optional `"sP"` sender override (e.g. `"pseud:..."` for `LetMeInResponse`).
+    pub fn send_facetime_control(
+        &mut self,
+        msg: &crate::facetime::ConversationMessage,
+        targets: &[DeviceTarget],
+        sender_override: Option<&str>,
+    ) -> Result<String> {
+        use prost::Message as _;
+        let (uuid_bytes, guid) = random_uuid();
+        let payload = msg.encode_to_vec();
+        let cc = crate::facetime::control_code_for_message(msg);
+        let mut extras = vec![("cc".into(), BValue::UInt(cc))];
+        if let Some(sp) = sender_override.map(str::trim).filter(|s| !s.is_empty()) {
+            extras.push(("sP".into(), BValue::str(sp)));
+        }
+        self.send_encrypted_command_on_topic(
+            TOPIC_FACETIME_MULTI,
+            crate::facetime::CMD_FT_CONTROL,
+            &uuid_bytes,
+            targets,
+            false,
+            &extras,
+            |_| Ok(Some(payload.clone())),
+        )?;
+        Ok(guid)
+    }
+
     /// Poll incoming APNs notifications for up to `timeout` without on-demand `id-query`.
     pub fn poll_messages(
         &mut self,
@@ -3295,10 +3609,51 @@ impl Messenger {
         notif: &ApnsNotification,
         madrid_hash: &[u8],
         private_ids_hash: &[u8],
+        ft_multi_hash: &[u8],
+        ft_video_hash: &[u8],
+        quickrelay_hash: &[u8],
         signer: Option<&IdSigningKey<'_>>,
     ) -> Result<Option<ReceivedEvent>> {
         if notif.topic_hash == private_ids_hash {
             return Ok(parse_private_ids_control(&notif.payload));
+        }
+        if notif.topic_hash == quickrelay_hash {
+            return match crate::facetime::QuickRelayAllocation::from_plist_bytes(&notif.payload) {
+                Ok(alloc) => Ok(Some(ReceivedEvent::FaceTime(
+                    crate::facetime::FaceTimeEvent::QuickRelayAllocation(alloc),
+                ))),
+                Err(e) => {
+                    let (command, outer_keys) = extract_outer_plist_summary(&notif.payload);
+                    Ok(Some(ReceivedEvent::DecodeError {
+                        command,
+                        outer_keys,
+                        error: e.to_string(),
+                    }))
+                }
+            };
+        }
+        if notif.topic_hash == ft_multi_hash || notif.topic_hash == ft_video_hash {
+            let topic = if notif.topic_hash == ft_multi_hash {
+                TOPIC_FACETIME_MULTI
+            } else {
+                TOPIC_FACETIME_VIDEO
+            };
+            return match self.handle_facetime_payload(topic, &notif.payload, signer) {
+                Ok(ev) => Ok(ev),
+                Err(
+                    e @ (IMessageError::Io(_)
+                    | IMessageError::Apns(_)
+                    | IMessageError::Network(_)),
+                ) => Err(e),
+                Err(e) => {
+                    let (command, outer_keys) = extract_outer_plist_summary(&notif.payload);
+                    Ok(Some(ReceivedEvent::DecodeError {
+                        command,
+                        outer_keys,
+                        error: e.to_string(),
+                    }))
+                }
+            };
         }
         if notif.topic_hash != madrid_hash {
             return Ok(None);
@@ -3333,14 +3688,23 @@ impl Messenger {
 
         let madrid_hash = topic_sha1(TOPIC_MADRID);
         let private_ids_hash = topic_sha1(TOPIC_PRIVATE_IDS);
+        let ft_multi_hash = topic_sha1(TOPIC_FACETIME_MULTI);
+        let ft_video_hash = topic_sha1(TOPIC_FACETIME_VIDEO);
+        let quickrelay_hash = topic_sha1(TOPIC_QUICKRELAY);
         let deadline = Instant::now() + timeout;
         let mut events = Vec::new();
 
         loop {
             while let Some(queued) = self.pending_notifications.pop_front() {
-                if let Some(ev) =
-                    self.dispatch_notification(&queued, &madrid_hash, &private_ids_hash, signer)?
-                {
+                if let Some(ev) = self.dispatch_notification(
+                    &queued,
+                    &madrid_hash,
+                    &private_ids_hash,
+                    &ft_multi_hash,
+                    &ft_video_hash,
+                    &quickrelay_hash,
+                    signer,
+                )? {
                     events.push(ev);
                 }
             }
@@ -3365,9 +3729,15 @@ impl Messenger {
             // Immediately acknowledge every 0x0A notification to prevent redelivery/disconnect.
             let _ = self.courier.send_ack(&notif.message_id, 0);
 
-            if let Some(ev) =
-                self.dispatch_notification(&notif, &madrid_hash, &private_ids_hash, signer)?
-            {
+            if let Some(ev) = self.dispatch_notification(
+                &notif,
+                &madrid_hash,
+                &private_ids_hash,
+                &ft_multi_hash,
+                &ft_video_hash,
+                &quickrelay_hash,
+                signer,
+            )? {
                 events.push(ev);
             }
         }
@@ -3504,6 +3874,34 @@ impl Messenger {
         targets: &[DeviceTarget],
         request_delivery_receipt: bool,
     ) -> Result<()> {
+        self.send_encrypted_command_on_topic(
+            TOPIC_MADRID,
+            command,
+            uuid_bytes,
+            targets,
+            request_delivery_receipt,
+            &[],
+            |_| Ok(Some(inner_payload.to_vec())),
+        )
+    }
+
+    /// Generalized encrypted APNs command fanout supporting arbitrary topics,
+    /// extra outer plist keys (e.g. `is-initiator-key`, `up1`, `cc`, `H`, `siu`, `eX`,
+    /// or `sP` override), and per-target payload construction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_encrypted_command_on_topic<F>(
+        &mut self,
+        topic: &str,
+        command: u64,
+        uuid_bytes: &[u8; 16],
+        targets: &[DeviceTarget],
+        request_delivery_receipt: bool,
+        extras: &[(String, BValue)],
+        mut per_target_payload: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&DeviceTarget) -> Result<Option<Vec<u8>>>,
+    {
         if self.courier.is_poisoned() {
             return Err(IMessageError::Network(
                 "APNs courier stream desynced; reconnect required".into(),
@@ -3516,7 +3914,12 @@ impl Messenger {
             if target.push_token == own_token {
                 continue;
             }
-            let Some((proto, sealed)) = self.seal_for_target(target, inner_payload)? else {
+            let Some(inner_payload) = per_target_payload(target)? else {
+                continue;
+            };
+            let Some((proto, sealed)) =
+                self.seal_for_target_on_topic(topic, target, &inner_payload)?
+            else {
                 continue;
             };
             let mut item = vec![
@@ -3534,6 +3937,7 @@ impl Messenger {
             by_proto.entry(proto).or_default().push(BValue::Dict(item));
         }
 
+        let has_sp_override = extras.iter().any(|(k, _)| k == "sP");
         for proto in ["pair-tetra", "pair-ec", "pair"] {
             let Some(dtl) = by_proto.remove(proto) else {
                 continue;
@@ -3547,79 +3951,95 @@ impl Messenger {
                 ("dtl".into(), BValue::Array(dtl)),
                 ("fcn".into(), BValue::UInt(1)),
                 ("i".into(), BValue::UInt(random_msg_id() as u64)),
-                ("sP".into(), BValue::str(&self.self_handle)),
                 ("ua".into(), BValue::str(&crate::ids::device_ua())),
                 ("v".into(), BValue::UInt(8)),
             ];
+            if !has_sp_override {
+                env_entries.push(("sP".into(), BValue::str(&self.self_handle)));
+            }
+            for (k, v) in extras {
+                if let Some((_, existing)) = env_entries.iter_mut().find(|(ek, _)| ek == k) {
+                    *existing = v.clone();
+                } else {
+                    env_entries.push((k.clone(), v.clone()));
+                }
+            }
             if proto != "pair" {
                 env_entries.insert(0, ("E".into(), BValue::str(proto)));
             }
             let env = write_bplist(&BValue::Dict(env_entries));
             let msg_id = self.courier.next_msg_id();
-            self.courier.send_message(TOPIC_MADRID, &env, msg_id)?;
+            self.courier.send_message(topic, &env, msg_id)?;
         }
         Ok(())
     }
 
-    /// Select the highest protocol supported by `target` and seal `plaintext`.
+    /// Select the highest protocol supported by `target` on `topic` and seal `plaintext`.
     /// Enforces the no-downgrade invariant and [`MinEncryption`] floor.
-    fn seal_for_target(
+    ///
+    /// On `com.apple.madrid`, prefers PQ3/Tetra -> NGM-EC -> Legacy Pair.
+    /// On non-Madrid services (such as FaceTime GFT), uses NGM-EC (`pair-ec`) or
+    /// Legacy Pair (`pair`) per Apple's IDS signaling envelope.
+    fn seal_for_target_on_topic(
         &mut self,
+        topic: &str,
         target: &DeviceTarget,
         plaintext: &[u8],
     ) -> Result<Option<(&'static str, Vec<u8>)>> {
-        // 1. PQ3 / Tetra (highest priority).
-        if let Some(bundle) = &target.tetra {
-            let Some(ngm) = self.ngm.clone() else {
-                return Err(IMessageError::Protocol(
-                    "peer requires PQ3/Tetra but local NgmIdentity is not configured".into(),
-                ));
-            };
-            let own_token = self.courier.token().to_vec();
-            let ids = TetraConversationIds {
-                sender_uri: self.self_handle.as_bytes().to_vec(),
-                sender_push_token: own_token,
-                sender_id_pub: ngm.device_public_compact().to_vec(),
-                receiver_uri: target.participant.as_bytes().to_vec(),
-                receiver_push_token: target.push_token.clone(),
-                receiver_id_pub: bundle.id_pub.clone(),
-            };
-            let prekey_hash = crate::tetra::registration_hash(
-                &bundle.ecdh_pre,
-                &bundle.kem_pre,
-                &bundle.prekey_sig,
-            )?;
+        // 1. PQ3 / Tetra (highest priority on com.apple.madrid).
+        if topic == TOPIC_MADRID {
+            if let Some(bundle) = &target.tetra {
+                let Some(ngm) = self.ngm.clone() else {
+                    return Err(IMessageError::Protocol(
+                        "peer requires PQ3/Tetra but local NgmIdentity is not configured".into(),
+                    ));
+                };
+                let own_token = self.courier.token().to_vec();
+                let ids = TetraConversationIds {
+                    sender_uri: self.self_handle.as_bytes().to_vec(),
+                    sender_push_token: own_token,
+                    sender_id_pub: ngm.device_public_compact().to_vec(),
+                    receiver_uri: target.participant.as_bytes().to_vec(),
+                    receiver_push_token: target.push_token.clone(),
+                    receiver_id_pub: bundle.id_pub.clone(),
+                };
+                let prekey_hash = crate::tetra::registration_hash(
+                    &bundle.ecdh_pre,
+                    &bundle.kem_pre,
+                    &bundle.prekey_sig,
+                )?;
 
-            let store = match self.tetra_sessions.get_mut(&target.push_token) {
-                Some(existing) => {
-                    if existing.default_session().state.is_sender_initiated()
-                        && existing.default_session().prekey_hash != prekey_hash
-                    {
-                        let fresh = TetraSessionState::from_sender(&ngm, bundle, &ids)?;
-                        existing.promote_new(SessionEntry {
-                            prekey_hash,
-                            state: fresh,
-                        });
+                let store = match self.tetra_sessions.get_mut(&target.push_token) {
+                    Some(existing) => {
+                        if existing.default_session().state.is_sender_initiated()
+                            && existing.default_session().prekey_hash != prekey_hash
+                        {
+                            let fresh = TetraSessionState::from_sender(&ngm, bundle, &ids)?;
+                            existing.promote_new(SessionEntry {
+                                prekey_hash,
+                                state: fresh,
+                            });
+                        }
+                        existing
                     }
-                    existing
-                }
-                None => {
-                    let fresh = TetraSessionState::from_sender(&ngm, bundle, &ids)?;
-                    self.tetra_sessions.insert(
-                        target.push_token.clone(),
-                        TetraSessionStore::new(SessionEntry {
-                            prekey_hash,
-                            state: fresh,
-                        }),
-                    );
-                    self.tetra_sessions.get_mut(&target.push_token).unwrap()
-                }
-            };
-            let outgoing = store
-                .default_session_mut()
-                .state
-                .seal_message_with_aad(&ngm, plaintext, TOPIC_MADRID.as_bytes())?;
-            return Ok(Some(("pair-tetra", outgoing.encode_outer())));
+                    None => {
+                        let fresh = TetraSessionState::from_sender(&ngm, bundle, &ids)?;
+                        self.tetra_sessions.insert(
+                            target.push_token.clone(),
+                            TetraSessionStore::new(SessionEntry {
+                                prekey_hash,
+                                state: fresh,
+                            }),
+                        );
+                        self.tetra_sessions.get_mut(&target.push_token).unwrap()
+                    }
+                };
+                let outgoing = store
+                    .default_session_mut()
+                    .state
+                    .seal_message_with_aad(&ngm, plaintext, topic.as_bytes())?;
+                return Ok(Some(("pair-tetra", outgoing.encode_outer())));
+            }
         }
 
         // 2. Classical NGM-EC (`pair-ec`).
@@ -3650,6 +4070,204 @@ impl Messenger {
         }
         let sealed = pair_encrypt(&self.identity, &target.identity, plaintext)?;
         Ok(Some(("pair", sealed)))
+    }
+
+    fn handle_facetime_payload(
+        &mut self,
+        topic: &str,
+        payload: &[u8],
+        signer: Option<&IdSigningKey<'_>>,
+    ) -> Result<Option<ReceivedEvent>> {
+        use prost::Message as _;
+
+        let val: plist::Value = plist::from_bytes(payload)
+            .map_err(|e| IMessageError::Plist(format!("FaceTime outer plist: {e}")))?;
+        let d = val
+            .as_dictionary()
+            .ok_or_else(|| IMessageError::Plist("FaceTime outer plist not a dict".into()))?;
+
+        let cmd = d
+            .get("c")
+            .and_then(plist::Value::as_signed_integer)
+            .unwrap_or(-1);
+        let uuid = d
+            .get("U")
+            .and_then(plist::Value::as_data)
+            .map(uuid_string)
+            .or_else(|| d.get("U").and_then(plist::Value::as_string).map(str::to_owned));
+        let sender = d
+            .get("sP")
+            .and_then(plist::Value::as_string)
+            .map(str::to_owned);
+        let target_uri = d
+            .get("tP")
+            .and_then(plist::Value::as_string)
+            .map(str::to_owned);
+        let sender_token = d.get("t").and_then(plist::Value::as_data).map(<[u8]>::to_vec);
+        let ts_ns = d.get("e").and_then(plist::Value::as_unsigned_integer);
+
+        match cmd {
+            255 => {
+                let status = d
+                    .get("s")
+                    .and_then(plist::Value::as_signed_integer)
+                    .unwrap_or(0);
+                Ok(Some(ReceivedEvent::FaceTime(
+                    crate::facetime::FaceTimeEvent::SendConfirm {
+                        topic: topic.to_owned(),
+                        uuid,
+                        status,
+                    },
+                )))
+            }
+            120 => {
+                let for_uuid = d
+                    .get("fU")
+                    .and_then(plist::Value::as_data)
+                    .map(uuid_string)
+                    .or_else(|| d.get("fU").and_then(plist::Value::as_string).map(str::to_owned));
+                let status = d.get("fR").and_then(plist::Value::as_signed_integer);
+                let error = d
+                    .get("fRM")
+                    .and_then(plist::Value::as_string)
+                    .map(str::to_owned);
+                Ok(Some(ReceivedEvent::FaceTime(
+                    crate::facetime::FaceTimeEvent::Error {
+                        topic: topic.to_owned(),
+                        for_uuid,
+                        status,
+                        error,
+                    },
+                )))
+            }
+            207 | 208 | 209 | 210 | 211 | 242 => {
+                let enc_mode = d
+                    .get("E")
+                    .and_then(plist::Value::as_string)
+                    .unwrap_or("pair");
+                let enc_payload = d
+                    .get("P")
+                    .and_then(plist::Value::as_data)
+                    .ok_or_else(|| {
+                        IMessageError::Protocol(format!("FaceTime c={cmd} missing 'P' payload"))
+                    })?;
+                let (plain, verified) = self.open_incoming_payload_with_topic(
+                    topic,
+                    enc_mode,
+                    enc_payload,
+                    sender.as_deref(),
+                    target_uri.as_deref(),
+                    sender_token.as_deref(),
+                    signer,
+                )?;
+                let meta = crate::facetime::FaceTimeEventMeta {
+                    sender: sender.clone(),
+                    target_uri: target_uri.clone(),
+                    sender_token,
+                    uuid,
+                    timestamp_ns: ts_ns,
+                    verified,
+                };
+                match cmd {
+                    242 => {
+                        let raw_pb = if plain.starts_with(&[0x1f, 0x8b]) {
+                            gzip_decompress(&plain)?
+                        } else {
+                            plain
+                        };
+                        let message =
+                            crate::facetime::ConversationMessage::decode(raw_pb.as_slice())
+                                .map_err(|e| {
+                                    IMessageError::Protocol(format!(
+                                        "FaceTime c=242 ConversationMessage decode: {e}"
+                                    ))
+                                })?;
+                        let control_code = d.get("cc").and_then(plist::Value::as_signed_integer);
+                        Ok(Some(ReceivedEvent::FaceTime(
+                            crate::facetime::FaceTimeEvent::Control {
+                                topic: topic.to_owned(),
+                                message,
+                                control_code,
+                                meta,
+                            },
+                        )))
+                    }
+                    207 => {
+                        let wire = crate::facetime::FTWireMessage::decode_plist(&plain)?;
+                        let context = wire.decode_join_context()?;
+                        let av_mode = crate::facetime::resolve_join_av_mode(context.as_ref());
+                        let is_ring = crate::facetime::is_ring_invitation(
+                            context.as_ref(),
+                            sender.as_deref(),
+                            target_uri.as_deref(),
+                        );
+                        let is_initiator = d
+                            .get("is-initiator-key")
+                            .and_then(plist::Value::as_boolean)
+                            .unwrap_or(false);
+                        Ok(Some(ReceivedEvent::FaceTime(
+                            crate::facetime::FaceTimeEvent::Join {
+                                topic: topic.to_owned(),
+                                wire,
+                                context,
+                                av_mode,
+                                is_ring,
+                                is_initiator,
+                                meta,
+                            },
+                        )))
+                    }
+                    208 => {
+                        let wire = crate::facetime::FTWireMessage::decode_plist(&plain)?;
+                        Ok(Some(ReceivedEvent::FaceTime(
+                            crate::facetime::FaceTimeEvent::Leave {
+                                topic: topic.to_owned(),
+                                wire,
+                                meta,
+                            },
+                        )))
+                    }
+                    209 => {
+                        let wire = crate::facetime::FTWireMessage::decode_plist(&plain)?;
+                        Ok(Some(ReceivedEvent::FaceTime(
+                            crate::facetime::FaceTimeEvent::Update {
+                                topic: topic.to_owned(),
+                                wire,
+                                meta,
+                            },
+                        )))
+                    }
+                    210 => {
+                        let wire = crate::facetime::FTWireMessage::decode_plist(&plain)?;
+                        Ok(Some(ReceivedEvent::FaceTime(
+                            crate::facetime::FaceTimeEvent::PreKey {
+                                topic: topic.to_owned(),
+                                wire,
+                                meta,
+                            },
+                        )))
+                    }
+                    211 => {
+                        let wire = crate::facetime::FTWireMessage::decode_plist(&plain)?;
+                        Ok(Some(ReceivedEvent::FaceTime(
+                            crate::facetime::FaceTimeEvent::WrappedKeys {
+                                topic: topic.to_owned(),
+                                wire,
+                                meta,
+                            },
+                        )))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => Ok(Some(ReceivedEvent::FaceTime(
+                crate::facetime::FaceTimeEvent::Unknown {
+                    topic: topic.to_owned(),
+                    command: cmd,
+                    raw: d.clone(),
+                },
+            ))),
+        }
     }
 
     fn handle_madrid_payload(
@@ -3985,6 +4603,28 @@ impl Messenger {
         sender_token: Option<&[u8]>,
         signer: Option<&IdSigningKey<'_>>,
     ) -> Result<(Vec<u8>, Option<bool>)> {
+        self.open_incoming_payload_with_topic(
+            TOPIC_MADRID,
+            enc_mode,
+            enc_payload,
+            sender_uri,
+            target_uri,
+            sender_token,
+            signer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_incoming_payload_with_topic(
+        &mut self,
+        topic: &str,
+        enc_mode: &str,
+        enc_payload: &[u8],
+        sender_uri: Option<&str>,
+        target_uri: Option<&str>,
+        sender_token: Option<&[u8]>,
+        signer: Option<&IdSigningKey<'_>>,
+    ) -> Result<(Vec<u8>, Option<bool>)> {
         let peer = self.resolve_peer(sender_uri, sender_token, signer);
         match enc_mode {
             "pair-tetra" | "tetra" => {
@@ -4010,7 +4650,8 @@ impl Messenger {
 
                 if let Some(store) = self.tetra_sessions.get_mut(&tok_key) {
                     if let Ok(pt) = store.open(prekey_hash, |st| {
-                        st.open_message_with_aad(&outgoing, TOPIC_MADRID.as_bytes())
+                        st.open_message_with_aad(&outgoing, topic.as_bytes())
+                            .or_else(|_| st.open_message_with_aad(&outgoing, TOPIC_MADRID.as_bytes()))
                             .or_else(|_| st.open_message(&outgoing))
                     }) {
                         return Ok((pt, Some(true)));
@@ -4031,7 +4672,8 @@ impl Messenger {
                 };
                 let mut state = TetraSessionState::from_receiver_wire(&ngm, wire, &ids, &peer_id_pub)?;
                 let pt = state
-                    .open_message_with_aad(&outgoing, TOPIC_MADRID.as_bytes())
+                    .open_message_with_aad(&outgoing, topic.as_bytes())
+                    .or_else(|_| state.open_message_with_aad(&outgoing, TOPIC_MADRID.as_bytes()))
                     .or_else(|_| state.open_message(&outgoing))?;
                 let hash = prekey_hash.unwrap_or_default().to_vec();
                 match self.tetra_sessions.get_mut(&tok_key) {
@@ -4058,7 +4700,8 @@ impl Messenger {
                 // If an outer message actually carries a field-4 Tetra payload, handle it safely.
                 if let Ok(outer) = NgmOuterMessage::decode(enc_payload) {
                     if outer.tetra_message.is_some() && outer.encrypted_payload.is_empty() {
-                        return self.open_incoming_payload(
+                        return self.open_incoming_payload_with_topic(
+                            topic,
                             "tetra",
                             enc_payload,
                             sender_uri,
@@ -4162,11 +4805,55 @@ fn random_msg_id() -> i32 {
     (i32::from_be_bytes(b) & 0x7fff_ffff).max(1)
 }
 
-fn build_id_query_headers(
+fn build_quickrelay_alloc_envelope(
+    req_uuid: &[u8; 16],
+    group_id: &str,
+    self_handle: &str,
+    own_token: &[u8],
+    targets: &[DeviceTarget],
+    member_count: u64,
+) -> Vec<u8> {
+    let group_uuid_bytes = parse_uuid_bytes(group_id).unwrap_or_else(|_| random_uuid().0);
+    let dtl: Vec<BValue> = targets
+        .iter()
+        .filter(|t| t.push_token.as_slice() != own_token)
+        .map(|t| {
+            BValue::Dict(vec![
+                ("D".into(), BValue::Bool(false)),
+                ("sT".into(), BValue::data(&t.session_token)),
+                ("t".into(), BValue::data(&t.push_token)),
+                ("tP".into(), BValue::str(&t.participant)),
+            ])
+        })
+        .collect();
+
+    write_bplist(&BValue::Dict(vec![
+        ("U".into(), BValue::data(req_uuid)),
+        ("c".into(), BValue::UInt(crate::facetime::CMD_QUICKRELAY_ALLOC)),
+        ("dtl".into(), BValue::Array(dtl)),
+        ("i".into(), BValue::UInt(random_msg_id() as u64)),
+        ("qai".into(), BValue::str(TOPIC_FACETIME_MULTI)),
+        (
+            "qat".into(),
+            BValue::UInt(crate::facetime::QUICKRELAY_ALLOC_TYPE_GFT),
+        ),
+        ("qgid".into(), BValue::str(group_id)),
+        ("qgmc".into(), BValue::UInt(member_count)),
+        ("qids".into(), BValue::data(&group_uuid_bytes)),
+        ("qr".into(), BValue::UInt(0)),
+        ("qv".into(), BValue::UInt(crate::facetime::QUICKRELAY_VERSION)),
+        ("sP".into(), BValue::str(self_handle)),
+        ("ua".into(), BValue::str(&crate::ids::device_ua())),
+    ]))
+}
+
+fn build_id_query_headers_for_service(
     signer: &IdSigningKey<'_>,
     body: &[u8],
     push_token: &[u8],
     self_uri: &str,
+    topic: &str,
+    main_service: &str,
 ) -> Vec<(String, String)> {
     let IdSigningKey::Rsa { key, cert_der } = signer;
     let unix_ms = SystemTime::now()
@@ -4198,7 +4885,7 @@ fn build_id_query_headers(
     sig_hdr.extend_from_slice(&raw_sig);
 
     let b64 = base64::engine::general_purpose::STANDARD;
-    vec![
+    let mut headers = vec![
         ("x-id-sig".into(), b64.encode(&sig_hdr)),
         ("x-id-nonce".into(), b64.encode(nonce)),
         ("x-id-cert".into(), b64.encode(cert_der)),
@@ -4207,11 +4894,15 @@ fn build_id_query_headers(
         ("x-protocol-version".into(), "1640".into()),
         (
             "user-agent".into(),
-            format!("com.apple.madrid-lookup {}", crate::ids::device_ua()),
+            format!("{main_service}-lookup {}", crate::ids::device_ua()),
         ),
         ("x-required-for-message".into(), "true".into()),
         ("x-result-expected".into(), "true".into()),
-    ]
+    ];
+    if topic != main_service {
+        headers.push(("x-id-sub-service".into(), topic.to_owned()));
+    }
+    headers
 }
 
 /// Encode an unencrypted APNs Madrid receipt outer envelope (`c = 101..=104`:
@@ -5477,6 +6168,324 @@ mod tests {
                 assert_eq!(*timestamp_ns, Some(1_700_000_009_000));
             }
             other => panic!("expected ReceivedEvent::Played from poll, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parameterized_id_query_headers_add_sub_service_only_when_needed() {
+        let key = RsaPrivateKey::generate(1024).unwrap();
+        let signer = IdSigningKey::Rsa {
+            key: &key,
+            cert_der: b"SERVICE-CERT",
+        };
+        let push_tok = [0x42u8; 32];
+
+        // Primary service (topic == main_service): NO x-id-sub-service header
+        let hdrs_multi: HashMap<String, String> = build_id_query_headers_for_service(
+            &signer,
+            b"body",
+            &push_tok,
+            "tel:+14155550100",
+            TOPIC_FACETIME_MULTI,
+            TOPIC_FACETIME_MULTI,
+        )
+        .into_iter()
+        .collect();
+        assert!(!hdrs_multi.contains_key("x-id-sub-service"));
+        assert!(hdrs_multi["user-agent"]
+            .starts_with("com.apple.private.alloy.facetime.multi-lookup "));
+
+        // Sub-service (topic != main_service): MUST include x-id-sub-service: <topic>
+        let hdrs_video: HashMap<String, String> = build_id_query_headers_for_service(
+            &signer,
+            b"body",
+            &push_tok,
+            "tel:+14155550100",
+            TOPIC_FACETIME_VIDEO,
+            crate::ids::FACETIME_ESS_SERVICE,
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            hdrs_video.get("x-id-sub-service").map(String::as_str),
+            Some(TOPIC_FACETIME_VIDEO)
+        );
+        assert!(hdrs_video["user-agent"].starts_with("com.apple.ess-lookup "));
+    }
+
+    #[test]
+    fn quickrelay_alloc_envelope_encodes_unencrypted_c200_fields() {
+        let peer_id = IdsMessageIdentity::generate().unwrap();
+        let peer_target = DeviceTarget {
+            participant: "mailto:peer@example.com".into(),
+            push_token: vec![0xAA; 32],
+            session_token: vec![0x11; 16],
+            identity: peer_id.public_identity(),
+            ngm: None,
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let own_target = DeviceTarget {
+            participant: "mailto:self@example.com".into(),
+            push_token: vec![0xBB; 32],
+            session_token: vec![0x22; 16],
+            identity: peer_id.public_identity(),
+            ngm: None,
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let req_uuid = [0x99u8; 16];
+        let group_id = "11223344-5566-4777-8888-99AABBCCDDEE";
+        let env_bytes = build_quickrelay_alloc_envelope(
+            &req_uuid,
+            group_id,
+            "mailto:self@example.com",
+            &[0xBB; 32],
+            &[peer_target, own_target],
+            2,
+        );
+        let root = plist::from_bytes::<plist::Value>(&env_bytes)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(root["c"].as_unsigned_integer(), Some(200));
+        assert_eq!(root["U"].as_data(), Some(&req_uuid[..]));
+        assert_eq!(root["qr"].as_unsigned_integer(), Some(0));
+        assert_eq!(root["qgid"].as_string(), Some(group_id));
+        assert_eq!(root["qgmc"].as_unsigned_integer(), Some(2));
+        assert_eq!(root["qai"].as_string(), Some(TOPIC_FACETIME_MULTI));
+        assert_eq!(root["qat"].as_unsigned_integer(), Some(3));
+        assert_eq!(root["qv"].as_unsigned_integer(), Some(25));
+        assert_eq!(
+            root["qids"].as_data(),
+            Some(parse_uuid_bytes(group_id).unwrap().as_slice())
+        );
+        let dtl = root["dtl"].as_array().unwrap();
+        assert_eq!(dtl.len(), 1, "own device push token must be excluded");
+        let entry = dtl[0].as_dictionary().unwrap();
+        assert_eq!(entry["tP"].as_string(), Some("mailto:peer@example.com"));
+        assert_eq!(entry["D"].as_boolean(), Some(false));
+        assert!(!entry.contains_key("P"));
+        assert!(!entry.contains_key("E"));
+    }
+
+    #[test]
+    fn facetime_apns_dispatch_emits_join_leave_control_and_quickrelay_events() {
+        use crate::facetime::{
+            AvMode, ConversationMessage, ConversationMessageType, FTWireMessage, FaceTimeEvent,
+            FaceTimeJoinParams, FaceTimeLink,
+        };
+        use prost::Message as _;
+
+        let alice = IdsMessageIdentity::generate().unwrap();
+        let bob = IdsMessageIdentity::generate().unwrap();
+        let alice_ngm = NgmIdentity::generate().unwrap();
+        let bob_ngm = NgmIdentity::generate().unwrap();
+        let alice_tok = vec![0xA1; 32];
+        let bob_tok = vec![0xB2; 32];
+
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(bob_tok),
+            bob,
+            "mailto:bob@example.com".into(),
+        );
+        messenger.set_ngm(bob_ngm.clone());
+
+        let mut known = HashMap::new();
+        known.insert(
+            alice_tok.clone(),
+            DeviceTarget {
+                participant: "mailto:alice@example.com".into(),
+                push_token: alice_tok.clone(),
+                session_token: vec![1, 2, 3],
+                identity: alice.public_identity(),
+                ngm: Some(NgmDevicePublic {
+                    device_public: alice_ngm.device_public_compact(),
+                    prekey_public: alice_ngm.prekey_public_compact(),
+                    prekey_timestamp_bits: 0,
+                    prekey_signature: [0u8; 64],
+                    tetra_version: None,
+                }),
+                tetra: None,
+                capabilities: PeerCapabilities::default(),
+                linked_uris: vec![],
+            },
+        );
+
+        let group_id = "ABCDEF01-2345-4678-9ABC-DEF012345678";
+        let ft_multi_hash = topic_sha1(TOPIC_FACETIME_MULTI);
+        let qr_hash = topic_sha1(TOPIC_QUICKRELAY);
+
+        // 1. Incoming c=207 FaceTime Video Ring (encrypted with pair-ec)
+        let mut join_params = FaceTimeJoinParams::new(
+            group_id,
+            vec!["mailto:alice@example.com".into(), "mailto:bob@example.com".into()],
+            AvMode::Video,
+        );
+        join_params.participant_id = Some(42);
+        join_params.prekey = Some(vec![0x04; 65]);
+        let join_inner = join_params.build_wire_message(true).encode_bplist();
+        let join_sealed = seal_ec(
+            &alice_ngm,
+            &bob_ngm.device_public_compact(),
+            &bob_ngm.prekey_public_compact(),
+            &join_inner,
+            1,
+        )
+        .unwrap();
+        let join_env = write_bplist(&BValue::Dict(vec![
+            ("E".into(), BValue::str("pair-ec")),
+            ("P".into(), BValue::data(&join_sealed)),
+            ("U".into(), BValue::data(&[0x01; 16])),
+            ("c".into(), BValue::UInt(207)),
+            ("is-initiator-key".into(), BValue::Bool(true)),
+            ("sP".into(), BValue::str("mailto:alice@example.com")),
+            ("t".into(), BValue::data(&alice_tok)),
+            ("tP".into(), BValue::str("mailto:bob@example.com")),
+        ]));
+
+        // 2. Incoming c=208 Leave/Cancel (encrypted with Legacy Pair)
+        let leave_inner = FTWireMessage::leave(group_id, Some(42)).encode_bplist();
+        let leave_sealed =
+            pair_encrypt(&alice, &messenger.identity.public_identity(), &leave_inner).unwrap();
+        let leave_env = write_bplist(&BValue::Dict(vec![
+            ("E".into(), BValue::str("pair")),
+            ("P".into(), BValue::data(&leave_sealed)),
+            ("U".into(), BValue::data(&[0x02; 16])),
+            ("c".into(), BValue::UInt(208)),
+            ("sP".into(), BValue::str("mailto:alice@example.com")),
+            ("t".into(), BValue::data(&alice_tok)),
+            ("tP".into(), BValue::str("mailto:bob@example.com")),
+        ]));
+
+        // 3. Incoming c=242 Control (Decline + encrypted LetMeInRequest via pair-ec)
+        let link = FaceTimeLink::generate("pseud:LinkDisp1", group_id, 3600).unwrap();
+        let lmi_inner_msg = ConversationMessage {
+            version: 1,
+            r#type: ConversationMessageType::LetMeInRequest as i32,
+            nickname: Some("Alice Web".into()),
+            ..Default::default()
+        };
+        let (enc_lmi, _joiner_sk) =
+            crate::facetime::encrypt_let_me_in_request(&link.public_key, &lmi_inner_msg).unwrap();
+        let ctrl_msg = crate::facetime::wrap_encrypted_control_message(
+            ConversationMessageType::LetMeInRequest,
+            enc_lmi,
+        );
+        let ctrl_sealed = seal_ec(
+            &alice_ngm,
+            &bob_ngm.device_public_compact(),
+            &bob_ngm.prekey_public_compact(),
+            &ctrl_msg.encode_to_vec(),
+            2,
+        )
+        .unwrap();
+        let ctrl_env = write_bplist(&BValue::Dict(vec![
+            ("E".into(), BValue::str("pair-ec")),
+            ("P".into(), BValue::data(&ctrl_sealed)),
+            ("U".into(), BValue::data(&[0x03; 16])),
+            ("c".into(), BValue::UInt(242)),
+            ("cc".into(), BValue::UInt(13)),
+            ("sP".into(), BValue::str("mailto:alice@example.com")),
+            ("t".into(), BValue::data(&alice_tok)),
+            ("tP".into(), BValue::str("pseud:LinkDisp1")),
+        ]));
+
+        // 4. Incoming TOPIC_QUICKRELAY allocation response
+        let qr_env = write_bplist(&BValue::Dict(vec![
+            ("U".into(), BValue::data(&[0x04; 16])),
+            ("qids".into(), BValue::data(&parse_uuid_bytes(group_id).unwrap())),
+            ("qri".into(), BValue::UInt(777)),
+            ("qal".into(), BValue::Array(vec![])),
+            ("qrip".into(), BValue::data(&[17, 248, 10, 20])),
+            ("qrp".into(), BValue::UInt(16393)),
+            ("qrst".into(), BValue::data(b"tok")),
+            ("qrsk".into(), BValue::data(&[0x33; 20])),
+            ("qrsi".into(), BValue::data(b"rid")),
+        ]));
+
+        for (idx, (th, payload)) in [
+            (ft_multi_hash.clone(), join_env),
+            (ft_multi_hash.clone(), leave_env),
+            (ft_multi_hash, ctrl_env),
+            (qr_hash, qr_env),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            messenger.pending_notifications.push_back(ApnsNotification {
+                topic_hash: th,
+                payload,
+                message_id: (idx as u32 + 100).to_be_bytes().to_vec(),
+                token: vec![],
+            });
+        }
+
+        let events = messenger
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .expect("FaceTime burst poll succeeds");
+        assert_eq!(events.len(), 4);
+
+        match &events[0] {
+            ReceivedEvent::FaceTime(FaceTimeEvent::Join {
+                topic,
+                wire,
+                av_mode,
+                is_ring,
+                is_initiator,
+                meta,
+                ..
+            }) => {
+                assert_eq!(topic, TOPIC_FACETIME_MULTI);
+                assert_eq!(wire.group_id, group_id);
+                assert_eq!(*av_mode, AvMode::Video);
+                assert!(*is_ring);
+                assert!(*is_initiator);
+                assert_eq!(meta.sender.as_deref(), Some("mailto:alice@example.com"));
+                assert_eq!(meta.verified, Some(true));
+            }
+            other => panic!("expected FaceTime Join, got {other:?}"),
+        }
+
+        match &events[1] {
+            ReceivedEvent::FaceTime(FaceTimeEvent::Leave { wire, meta, .. }) => {
+                assert_eq!(wire.group_id, group_id);
+                assert_eq!(wire.join_notification, Some(2));
+                assert_eq!(meta.verified, Some(true));
+            }
+            other => panic!("expected FaceTime Leave, got {other:?}"),
+        }
+
+        match &events[2] {
+            ReceivedEvent::FaceTime(FaceTimeEvent::Control {
+                message,
+                control_code,
+                meta,
+                ..
+            }) => {
+                assert_eq!(*control_code, Some(13));
+                assert_eq!(meta.target_uri.as_deref(), Some("pseud:LinkDisp1"));
+                assert_eq!(
+                    message.enclosed_encrypted_type,
+                    ConversationMessageType::LetMeInRequest as i32
+                );
+                let dec = link
+                    .decrypt_let_me_in_request(message.encrypted_message.as_ref().unwrap())
+                    .unwrap();
+                assert_eq!(dec.message.nickname.as_deref(), Some("Alice Web"));
+            }
+            other => panic!("expected FaceTime Control LetMeInRequest, got {other:?}"),
+        }
+
+        match &events[3] {
+            ReceivedEvent::FaceTime(FaceTimeEvent::QuickRelayAllocation(alloc)) => {
+                assert_eq!(alloc.session_uuid, group_id);
+                assert_eq!(alloc.participant_id, 777);
+                assert_eq!(alloc.relay_port, 16393);
+            }
+            other => panic!("expected QuickRelayAllocation, got {other:?}"),
         }
     }
 }

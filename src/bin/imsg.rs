@@ -85,6 +85,8 @@ struct CliConfig {
     baa_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     baa_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    service_certs: HashMap<String, Vec<u8>>,
 }
 
 fn load_config(dir: &Path) -> CliConfig {
@@ -2015,7 +2017,7 @@ fn cmd_register(
     let vd = base64::engine::Engine::decode(&base64::engine::general_purpose::STANDARD, vd_b64.trim())
         .map_err(|e| IMessageError::Crypto(format!("decode NAC vd: {e}")))?;
 
-    let (registered_uris, primary_handle, cert_der) = if all_handles {
+    let (registered_uris, primary_handle, cert_der, service_certs) = if all_handles {
         let mut fallbacks: Vec<String> = Vec::new();
         if let Some(h) = explicit_handle {
             fallbacks.push(h.to_string());
@@ -2042,7 +2044,12 @@ fn cmd_register(
                 let _ = save_config(dir, &cfg);
             }
         }
-        (reg.registered_uris, reg.default_handle, reg.cert_der)
+        (
+            reg.registered_uris,
+            reg.default_handle,
+            reg.cert_der,
+            reg.service_certs,
+        )
     } else {
         let single_handle = explicit_handle
             .map(str::to_owned)
@@ -2074,12 +2081,18 @@ fn cmd_register(
         }
         let ids_client = IdsClient::new();
         let resp = ids_client.register_with_baa(&req, &push.token, baa_signer.as_deref(), true)?;
+        let service_certs = imsg::ids::extract_register_service_certs(&resp)?;
         let cert_der = imsg::ids::extract_register_cert_der(&resp)?;
-        (uris, single_handle, cert_der)
+        (uris, single_handle, cert_der, service_certs)
     };
 
     save_bytes_0600(&ids_cert_path, &cert_der)?;
     save_bytes_0600(&dir.join("ids_key.der"), auth.reg_key.pkcs1_der())?;
+    if !service_certs.is_empty() {
+        let mut cfg = load_config(dir);
+        cfg.service_certs = service_certs.clone();
+        let _ = save_config(dir, &cfg);
+    }
 
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2091,6 +2104,8 @@ fn cmd_register(
         .unwrap_or(now_s + 30 * 86_400);
     if let Ok(mut store) = LocalStore::open(dir) {
         store.set_registration_schedule(now_s, renew_at_s);
+        store.set_cert_der(cert_der.clone());
+        store.set_service_certs(service_certs);
         let _ = store.save();
     }
 
@@ -3627,6 +3642,9 @@ fn print_received_event(ev: &ReceivedEvent) {
         } => {
             eprintln!("[decode-error] c={command} keys={outer_keys:?} error={error}");
         }
+        ReceivedEvent::FaceTime(ft) => {
+            println!("[facetime] {ft:?}");
+        }
         _ => {}
     }
     let _ = std::io::stdout().flush();
@@ -4658,6 +4676,7 @@ mod tests {
             default_handle: Some("mailto:alice@example.com".into()),
             baa_url: None,
             baa_cmd: Some("ssh mac-mini /usr/local/bin/identityservicesd".into()),
+            service_certs: HashMap::new(),
         };
         save_config(&tmp, &cfg).unwrap();
         let loaded = load_config(&tmp);
@@ -4667,6 +4686,17 @@ mod tests {
             loaded.baa_cmd.as_deref(),
             Some("ssh mac-mini /usr/local/bin/identityservicesd")
         );
+        assert!(loaded.service_certs.is_empty());
+
+        // Legacy config.json without `service_certs` loads cleanly.
+        std::fs::write(
+            tmp.join("config.json"),
+            r#"{"apple_id_email":"legacy@example.com","default_handle":"tel:+14155550100"}"#,
+        )
+        .unwrap();
+        let legacy = load_config(&tmp);
+        assert_eq!(legacy.apple_id_email.as_deref(), Some("legacy@example.com"));
+        assert!(legacy.service_certs.is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
