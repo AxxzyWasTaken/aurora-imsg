@@ -9,8 +9,9 @@
 //! returns the P-256 public x coordinate and private scalar.
 
 pub use crate::keychain_recovery::{
-    is_pet_reauth_required, list_escrow_devices, recover_messages3_pcs_key,
-    recover_messages3_pcs_key_with_pet, EscrowDeviceInfo,
+    is_pet_reauth_required, list_escrow_devices, preflight_escrow_recovery,
+    recover_messages3_pcs_key, recover_messages3_pcs_key_with_pet, EscrowDeviceInfo,
+    EscrowDevicePreflight, RecoveryPreflightReport, ZonePreflightStats,
 };
 
 use crate::cloudkit_proto::{
@@ -168,11 +169,11 @@ pub fn recover_pcs_private_key(
         } else if let Some(integer) = value.signed_value {
             aad_fields.insert(name.to_string(), integer.to_le_bytes().to_vec());
         } else if let Some(double) = value.double_value {
-            // raw IEEE-754 bits, matching ckks.rs
-            aad_fields.insert(name.to_string(), double.to_le_bytes().to_vec());
+            aad_fields.insert(name.to_string(), (double as u64).to_le_bytes().to_vec());
         } else if let Some(date) = &value.date_value {
             if let Some(t) = date.time {
-                aad_fields.insert(name.to_string(), t.to_le_bytes().to_vec());
+                let rfc3339 = crate::ckks::format_unix_rfc3339_secs(t.trunc() as i64);
+                aad_fields.insert(name.to_string(), rfc3339.into_bytes());
             }
         }
     }

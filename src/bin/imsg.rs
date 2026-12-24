@@ -1179,7 +1179,7 @@ fn cmd_setup(dir: &Path) -> Result<()> {
             || answer.eq_ignore_ascii_case("y")
             || answer.eq_ignore_ascii_case("yes")
         {
-            if let Err(e) = cmd_recover_pcs(dir, false, None, false, false, false) {
+            if let Err(e) = cmd_recover_pcs(dir, false, false, None, false, false, false) {
                 eprintln!("[iCloud] Recovery did not complete ({e}); run `imsg recover-pcs` later.");
             }
         }
@@ -2037,12 +2037,76 @@ fn refresh_pet_interactive(dir: &Path, email: &str) -> Result<(Client, Box<dyn A
 fn cmd_recover_pcs(
     dir: &Path,
     list_only: bool,
+    preflight: bool,
     record_id: Option<&str>,
     use_recovery_key: bool,
     no_sync: bool,
     reauth: bool,
 ) -> Result<()> {
     let (mut client, mut ani, _mme_token) = ensure_mme_client(dir)?;
+
+    if preflight {
+        let report = imsg::keychain_recovery::preflight_escrow_recovery(&mut client, &mut *ani)?;
+        println!(
+            "iCloud Keychain Escrow preflight (read-only, 0 escrow attempts consumed):"
+        );
+        println!(
+            "  Cuttlefish bottles: {} viable, {} partially viable",
+            report.viable_bottle_count, report.partially_viable_bottle_count
+        );
+        println!(
+            "  Escrow devices: {} total, {} matched to a Cuttlefish OTBottle",
+            report.devices.len(),
+            report.matched_device_count
+        );
+        for (idx, item) in report.devices.iter().enumerate() {
+            let status = if item.matched_bottle && !item.matched_partially_viable {
+                "MATCHED Cuttlefish bottle"
+            } else if item.matched_bottle {
+                "MATCHED partial Cuttlefish bottle"
+            } else {
+                "NO matching Cuttlefish bottle"
+            };
+            let peer_hint = item
+                .matched_peer_id
+                .as_deref()
+                .map(|p| {
+                    let short: String = p.chars().take(20).collect();
+                    format!(", peer={short}...")
+                })
+                .unwrap_or_default();
+            println!(
+                "{}  [{status}{peer_hint}]",
+                format_escrow_device_line(idx, &item.device)
+            );
+        }
+        println!(
+            "  CKKS zones discovered ({}): {}",
+            report.discovered_zones.len(),
+            if report.discovered_zones.is_empty() {
+                "(none listed; queried defaults)".to_string()
+            } else {
+                report.discovered_zones.join(", ")
+            }
+        );
+        if report.zone_stats.is_empty() {
+            println!("  CKKS zone records: none fetched");
+        } else {
+            for st in &report.zone_stats {
+                println!(
+                    "  Zone {}: {} total ({} tlkshare, {} synckey, {} item, {} PCS item)",
+                    st.zone_name,
+                    st.total_records,
+                    st.tlk_share_count,
+                    st.synckey_count,
+                    st.item_count,
+                    st.pcs_item_count
+                );
+            }
+        }
+        return Ok(());
+    }
+
     let devices = imsg::keychain_recovery::list_escrow_devices(&mut client, &mut *ani)?;
 
     if devices.is_empty() {
@@ -3574,8 +3638,8 @@ fn print_help(dir: &Path) {
     eprintln!("  chats                              List locally stored conversations");
     eprintln!("  history <chat_id>                  Show stored messages for a conversation");
     eprintln!("  zones                              List live CloudKit zones and account policy");
-    eprintln!("  recover-pcs [--list] [--record-id ID] [--recovery-key] [--no-sync] [--reauth]");
-    eprintln!("                                     List escrow devices or recover pcs_messages3.bin and sync history");
+    eprintln!("  recover-pcs [--list] [--preflight] [--record-id ID] [--recovery-key] [--no-sync] [--reauth]");
+    eprintln!("                                     List/preflight escrow devices or recover pcs_messages3.bin and sync history");
     eprintln!("  read   [--out FILE]                Sync Messages-in-iCloud chats & messages into store + JSONL");
     eprintln!("  attachment <rec> --out FILE        Download and decrypt a Messages-in-iCloud attachment");
     eprintln!("  poll   [--interval N] [--out FILE] Follow new Messages-in-iCloud records");
@@ -3692,6 +3756,7 @@ fn main() {
         "zones" => cmd_zones(&dir).map(|_| 0),
         "recover-pcs" => {
             let list_only = args.iter().any(|a| a == "--list");
+            let preflight = args.iter().any(|a| a == "--preflight");
             let record_id = flag_value(&args, "--record-id");
             let use_recovery_key = args.iter().any(|a| a == "--recovery-key");
             let no_sync = args.iter().any(|a| a == "--no-sync");
@@ -3699,6 +3764,7 @@ fn main() {
             cmd_recover_pcs(
                 &dir,
                 list_only,
+                preflight,
                 record_id.as_deref(),
                 use_recovery_key,
                 no_sync,

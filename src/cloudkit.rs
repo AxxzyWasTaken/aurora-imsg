@@ -9,15 +9,19 @@ use crate::cloudkit_proto as ckdp;
 use crate::error::{IMessageError, Result};
 use crate::mme::CloudKitSession;
 use base64::Engine as _;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use prost::Message;
-use std::io::Read as _;
+use rand::RngCore;
+use std::io::{Read as _, Write as _};
 use zeroize::Zeroizing;
 
 /// Default CloudKit database gateway base URL.
 pub const DEFAULT_DATABASE_URL: &str = "https://gateway.icloud.com/ckdatabase/api/client";
 
-/// Default CloudKit Code (DirectPCS / Cuttlefish `function/invoke`) gateway URL.
-pub const DEFAULT_CODE_URL: &str = "https://gateway.icloud.com/ckcode/api/client";
+/// Default CloudKit Code (DirectPCS / Cuttlefish `code/invoke`) gateway URL.
+pub const DEFAULT_CODE_URL: &str = "https://gateway.icloud.com/ckcoderouter/api/client";
 
 /// CloudKit container initialization URL on `setup.icloud.com`.
 pub const CK_APP_INIT_URL: &str = "https://setup.icloud.com/setup/ck/v1/ckAppInit";
@@ -33,6 +37,12 @@ pub const BUNDLE_PHOTOS: &str = "com.apple.cloudphotod";
 /// Container and bundle identifiers for iCloud Keychain / Cuttlefish.
 pub const CONTAINER_KEYCHAIN: &str = "com.apple.security.keychain";
 pub const BUNDLE_KEYCHAIN: &str = "com.apple.security.cuttlefish";
+/// Bundle identifier used for CKKS record/zone sync inside `com.apple.security.keychain`.
+pub const BUNDLE_SECURITYD: &str = "com.apple.securityd";
+
+/// CloudKit protobuf Content-Type header matching Apple's `CloudKitDaemon`.
+const CK_PROTO_CONTENT_TYPE: &str =
+    "application/x-protobuf; desc=\"https://gateway.icloud.com:443/static/protobuf/CloudDB/CloudDBClient.desc\"; messageType=RequestOperation; delimited=true";
 
 /// Maximum CloudKit HTTP response size (32 MiB).
 pub const MAX_CLOUDKIT_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -73,6 +83,189 @@ pub struct ZoneChangesPage {
     pub changed_zones: Vec<ChangedZoneInfo>,
     pub continuation_token: Option<Vec<u8>>,
     pub status: i32,
+}
+
+/// One viable or partially-viable Cuttlefish escrow bottle returned by
+/// `Cuttlefish/fetchViableBottles`.
+#[derive(Clone, Debug)]
+pub struct ViableBottle {
+    /// Cuttlefish `EscrowPair.escrowRecordID` (typically matches `GETRECORDS` `label` or `bottleID`).
+    pub escrow_record_id: String,
+    /// Bottle UUID from `Bottle.bottleID` or decoded inner `OTBottle.bottleID`.
+    pub bottle_id: String,
+    /// Peer ID (`SHA256:...`) from `Bottle.peerID` or decoded inner `OTBottle.peerID`.
+    pub peer_id: String,
+    /// Raw serialized `OTBottle` protobuf bytes (`Bottle.bottle`, field 2).
+    pub ot_bottle_bytes: Vec<u8>,
+    /// Escrowed signing SPKI public key from outer `Bottle.escrowedSigningKey` (field 3).
+    pub escrowed_signing_spki: Option<Vec<u8>>,
+    /// Escrowed key signature from outer `Bottle.escrowedKeySignature` (field 4).
+    pub escrowed_key_signature: Option<Vec<u8>>,
+    /// Peer key signature from outer `Bottle.peerKeySignature` (field 5).
+    pub peer_key_signature: Option<Vec<u8>>,
+    /// Full outer `Bottle` protobuf envelope when present.
+    pub bottle: Option<ckdp::Bottle>,
+    /// `true` when returned in `partiallyViableBottles` rather than `viableBottles`.
+    pub partially_viable: bool,
+}
+
+/// Encode a `Cuttlefish/fetchViableBottles` request payload (`source = 1` / iCloud,
+/// with optional `Metrics` carrying `flowID` and `deviceSessionID`).
+///
+/// When both `flow_id` and `device_session_id` are empty, encodes `source = 1`
+/// and empty `metrics` (`08 01 12 00`), matching Apple's live Cuttlefish wire format.
+pub fn encode_fetch_viable_bottles_request(flow_id: &str, device_session_id: &str) -> Vec<u8> {
+    let req = ckdp::CuttlefishFetchViableBottleRequest {
+        source: Some(1),
+        metrics: Some(ckdp::Metrics {
+            device_session_id: (!device_session_id.is_empty())
+                .then(|| device_session_id.to_string()),
+            flow_id: (!flow_id.is_empty()).then(|| flow_id.to_string()),
+        }),
+    };
+    req.encode_to_vec()
+}
+
+/// Parse a `Cuttlefish/fetchViableBottles` response payload into [`ViableBottle`]
+/// entries covering both `viableBottles` (field 1) and `partiallyViableBottles` (field 2).
+pub fn parse_viable_bottles_response(raw: &[u8]) -> Result<Vec<ViableBottle>> {
+    let resp = ckdp::CuttlefishFetchViableBottleResponse::decode(raw).map_err(|e| {
+        IMessageError::CloudKit(format!("Cuttlefish fetchViableBottles decode: {e}"))
+    })?;
+    let mut out = Vec::with_capacity(
+        resp.viable_bottles.len() + resp.partially_viable_bottles.len(),
+    );
+    let mut push_pair = |pair: ckdp::CuttlefishEscrowPair, partially_viable: bool| {
+        let escrow_record_id = pair.escrow_record_id.unwrap_or_default();
+        let bottle_opt = pair.bottle;
+        let ot_bottle_bytes = bottle_opt
+            .as_ref()
+            .and_then(|b| b.bottle.clone())
+            .unwrap_or_default();
+        let inner_ot = (!ot_bottle_bytes.is_empty())
+            .then(|| ckdp::OtBottle::decode(ot_bottle_bytes.as_slice()).ok())
+            .flatten();
+        let bottle_id = bottle_opt
+            .as_ref()
+            .and_then(|b| b.bottle_id.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| inner_ot.as_ref().and_then(|o| o.bottle_id.clone()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| escrow_record_id.clone());
+        let peer_id = bottle_opt
+            .as_ref()
+            .and_then(|b| b.peer_id.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| inner_ot.as_ref().and_then(|o| o.peer_id.clone()))
+            .unwrap_or_default();
+        let escrowed_signing_spki = bottle_opt
+            .as_ref()
+            .and_then(|b| b.escrowed_signing_key.clone())
+            .filter(|b| !b.is_empty())
+            .or_else(|| {
+                inner_ot
+                    .as_ref()
+                    .and_then(|o| o.escrowed_signing_key.clone())
+                    .filter(|b| !b.is_empty())
+            });
+        let escrowed_key_signature = bottle_opt
+            .as_ref()
+            .and_then(|b| b.escrowed_key_signature.clone())
+            .filter(|b| !b.is_empty());
+        let peer_key_signature = bottle_opt
+            .as_ref()
+            .and_then(|b| b.peer_key_signature.clone())
+            .filter(|b| !b.is_empty());
+        out.push(ViableBottle {
+            escrow_record_id,
+            bottle_id,
+            peer_id,
+            ot_bottle_bytes,
+            escrowed_signing_spki,
+            escrowed_key_signature,
+            peer_key_signature,
+            bottle: bottle_opt,
+            partially_viable,
+        });
+    };
+    for pair in resp.viable_bottles {
+        push_pair(pair, false);
+    }
+    for pair in resp.partially_viable_bottles {
+        push_pair(pair, true);
+    }
+    Ok(out)
+}
+
+/// Encode a `Cuttlefish/fetchRecoverableTLKShares` request for `peer_id`.
+pub fn encode_fetch_recoverable_tlk_shares_request(peer_id: &str) -> Vec<u8> {
+    ckdp::CuttlefishFetchRecoverableTlkSharesRequest {
+        for_peer: Some(peer_id.to_string()),
+    }
+    .encode_to_vec()
+}
+
+/// Parse a `Cuttlefish/fetchRecoverableTLKShares` response into
+/// `(tlk_share_records, synckey_records)` tagged with their view/service name.
+pub fn parse_recoverable_tlk_shares_response(
+    raw: &[u8],
+) -> Result<(Vec<(String, ckdp::Record)>, Vec<(String, ckdp::Record)>)> {
+    let resp = ckdp::CuttlefishFetchRecoverableTlkSharesResponse::decode(raw).map_err(|e| {
+        IMessageError::CloudKit(format!("Cuttlefish fetchRecoverableTLKShares decode: {e}"))
+    })?;
+    let mut shares = Vec::new();
+    let mut synckeys = Vec::new();
+    for entry in resp.shares {
+        let service = entry.service.unwrap_or_default();
+        if let Some(rec) = entry.share.and_then(|r| r.inner) {
+            shares.push((service.clone(), rec));
+        }
+        if let Some(vk) = entry.viewkeys {
+            for rec in [vk.tlk, vk.class_a, vk.class_c]
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.inner)
+            {
+                synckeys.push((service.clone(), rec));
+            }
+        }
+    }
+    Ok((shares, synckeys))
+}
+
+fn maybe_gunzip(raw: Vec<u8>) -> Result<Vec<u8>> {
+    if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        let mut decoder = GzDecoder::new(raw.as_slice());
+        let mut out = Vec::new();
+        decoder
+            .by_ref()
+            .take((MAX_CLOUDKIT_RESPONSE_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut out)
+            .map_err(|e| IMessageError::CloudKit(format!("CloudKit gzip decompress: {e}")))?;
+        if out.len() > MAX_CLOUDKIT_RESPONSE_BYTES {
+            return Err(IMessageError::CloudKit(
+                "CloudKit decompressed response exceeded size limit".into(),
+            ));
+        }
+        return Ok(out);
+    }
+    Ok(raw)
+}
+
+fn gzip_bytes(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(raw)
+        .map_err(|e| IMessageError::CloudKit(format!("CloudKit gzip compress: {e}")))?;
+    encoder
+        .finish()
+        .map_err(|e| IMessageError::CloudKit(format!("CloudKit gzip finish: {e}")))
+}
+
+fn random_operation_id() -> String {
+    let mut buf = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    hex::encode_upper(buf)
 }
 
 /// Encode a single CloudKit `RequestOperation` with a protobuf varint length prefix.
@@ -226,6 +419,30 @@ impl CloudKitClient {
         Self::with_container(session, CONTAINER_KEYCHAIN, BUNDLE_KEYCHAIN)
     }
 
+    /// Create a CloudKit client for CKKS record sync on `com.apple.security.keychain`
+    /// using Apple's `com.apple.securityd` bundle identifier.
+    pub fn for_keychain_ckks(session: &CloudKitSession) -> Self {
+        Self::with_container(session, CONTAINER_KEYCHAIN, BUNDLE_SECURITYD)
+    }
+
+    /// Clone this initialized CloudKit client (preserving `owner_id`, `user_token`,
+    /// discovered endpoints, and `device_id`) with a different application bundle ID.
+    pub fn with_bundle(&self, bundle: &str) -> Self {
+        Self {
+            agent: crate::tls::apple_no_redirect_agent(),
+            session: self.session.clone(),
+            container: self.container.clone(),
+            bundle: bundle.to_string(),
+            database_url: self.database_url.clone(),
+            code_url: self.code_url.clone(),
+            user_token: self.user_token.clone(),
+            owner_id: self.owner_id.clone(),
+            device_id: self.device_id.clone(),
+            app_config_version: self.app_config_version,
+            global_config_version: self.global_config_version,
+        }
+    }
+
     /// Create a CloudKit client targeting an arbitrary container and bundle ID.
     pub fn with_container(session: &CloudKitSession, container: &str, bundle: &str) -> Self {
         let database_url = if !session.gateway_url.trim().is_empty()
@@ -277,6 +494,11 @@ impl CloudKitClient {
     /// Active CloudKit database gateway base URL.
     pub fn database_url(&self) -> &str {
         &self.database_url
+    }
+
+    /// Active CloudKit Code gateway base URL.
+    pub fn code_url(&self) -> &str {
+        &self.code_url
     }
 
     /// Account DSID associated with this session.
@@ -356,7 +578,7 @@ impl CloudKitClient {
         let resp = req
             .call()
             .map_err(|e| IMessageError::CloudKit(format!("ckAppInit HTTP: {e}")))?;
-        let raw = Self::read_bounded_body(resp)?;
+        let raw = maybe_gunzip(Self::read_bounded_body(resp)?)?;
         self.apply_ck_app_init_payload(&raw)
     }
 
@@ -392,14 +614,17 @@ impl CloudKitClient {
                 self.database_url = normalize_cloudkit_base_url(db_url);
             }
             if let Some(code_url) = val
-                .get("ckcodews")
+                .get("ckcoderouter")
+                .or_else(|| val.get("ckcodews"))
                 .and_then(|v| v.get("url").or(Some(v)))
                 .or_else(|| val.get("cloudKitCodeUrl"))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
             {
                 crate::mmcs::validate_apple_mmcs_url(code_url, false)?;
-                self.code_url = normalize_cloudkit_base_url(code_url);
+                if code_url.contains("ckcoderouter") {
+                    self.code_url = normalize_cloudkit_base_url(code_url);
+                }
             }
             return Ok(());
         }
@@ -459,7 +684,7 @@ impl CloudKitClient {
             } else {
                 Some(ckdp::Identifier {
                     name: Some(dev_id.clone()),
-                    r#type: Some(ckdp::identifier::Type::User as i32),
+                    r#type: Some(ckdp::identifier::Type::Device as i32),
                 })
             },
             device_software_version: Some(ver.to_string()),
@@ -488,7 +713,19 @@ impl CloudKitClient {
         anisette: &mut dyn AnisetteProvider,
         base_url: &str,
         endpoint: &str,
+        op: ckdp::RequestOperation,
+    ) -> Result<Vec<ckdp::ResponseOperation>> {
+        self.post_operation_with_options(anisette, base_url, endpoint, op, None, false)
+    }
+
+    fn post_operation_with_options(
+        &self,
+        anisette: &mut dyn AnisetteProvider,
+        base_url: &str,
+        endpoint: &str,
         mut op: ckdp::RequestOperation,
+        routing_hint: Option<&str>,
+        use_gzip: bool,
     ) -> Result<Vec<ckdp::ResponseOperation>> {
         let ani = anisette.get_data()?;
         let request_uuid = crate::mmcs::random_uuid_v4();
@@ -501,29 +738,52 @@ impl CloudKitClient {
         crate::mmcs::validate_apple_mmcs_url(&url, false)?;
 
         let wire = encode_delimited_request(&op);
+        let body = if use_gzip { gzip_bytes(&wire)? } else { wire };
         let ck_user_id = self.owner_id();
-        let req = Self::apply_anisette_headers(self.agent.post(&url), &ani)
-            .set("Content-Type", "application/x-protobuf")
+        let mut req = Self::apply_anisette_headers(self.agent.post(&url), &ani)
+            .set(
+                "Content-Type",
+                if use_gzip {
+                    CK_PROTO_CONTENT_TYPE
+                } else {
+                    "application/x-protobuf"
+                },
+            )
             .set("Accept", "application/x-protobuf")
             .set("X-CloudKit-ContainerId", &self.container)
             .set("X-CloudKit-BundleId", &self.bundle)
-            .set("X-CloudKit-Environment", "production")
+            .set(
+                "X-CloudKit-Environment",
+                if use_gzip { "Production" } else { "production" },
+            )
+            .set("X-CloudKit-DatabaseScope", "Private")
             .set("X-CloudKit-AuthToken", &self.user_token)
             .set("X-CloudKit-UserId", &ck_user_id)
             .set(
                 "X-CloudKit-ProtocolVersion",
                 "client=1;comments=1;device=1;presence=1;records=1;sharing=1;subscriptions=1;users=1;mescal=1;",
             )
+            .set("X-Apple-Operation-Group-Id", &random_operation_id())
+            .set("X-Apple-Operation-Id", &random_operation_id())
             .set("X-Apple-Request-UUID", &request_uuid)
             .set(
                 "User-Agent",
                 "CloudKitDaemon/2100 CFNetwork/1408.0.4 Darwin/22.5.0",
             );
+        if use_gzip {
+            req = req
+                .set("Content-Encoding", "gzip")
+                .set("Accept-Encoding", "gzip")
+                .set("Cache-Control", "no-transform");
+        }
+        if let Some(hint) = routing_hint {
+            req = req.set("X-CloudKit-FunctionRoutingHint", hint);
+        }
 
         let resp = req
-            .send_bytes(&wire)
+            .send_bytes(&body)
             .map_err(|e| IMessageError::CloudKit(format!("CloudKit {clean_ep} HTTP: {e}")))?;
-        let raw = Self::read_bounded_body(resp)?;
+        let raw = maybe_gunzip(Self::read_bounded_body(resp)?)?;
         let frames = decode_delimited_responses(&raw)?;
         for frame in &frames {
             check_response_result(frame)?;
@@ -941,7 +1201,9 @@ impl CloudKitClient {
     }
 
     /// Invoke a CloudKit Code / DirectPCS / Cuttlefish server function
-    /// (`FunctionInvokeRequest`, operation type `1101`).
+    /// (`FunctionInvokeRequest`, operation type `1101`) over `ckcoderouter`
+    /// (`code/invoke`, gzip-compressed delimited protobuf with
+    /// `X-CloudKit-FunctionRoutingHint`).
     pub fn function_invoke(
         &self,
         anisette: &mut dyn AnisetteProvider,
@@ -963,7 +1225,15 @@ impl CloudKitClient {
             }),
             ..Default::default()
         };
-        let frames = self.post_operation(anisette, &self.code_url, "function/invoke", op)?;
+        let routing_hint = format!("{service}/{function_name}");
+        let frames = self.post_operation_with_options(
+            anisette,
+            &self.code_url,
+            "code/invoke",
+            op,
+            Some(&routing_hint),
+            true,
+        )?;
         for frame in frames {
             if let Some(fi) = frame.function_invoke_response {
                 if let Some(res) = fi.serialized_result {
@@ -972,8 +1242,48 @@ impl CloudKitClient {
             }
         }
         Err(IMessageError::CloudKit(format!(
-            "CloudKit function/invoke ({service}.{function_name}) returned no result"
+            "CloudKit code/invoke ({service}.{function_name}) returned no result"
         )))
+    }
+
+    /// Fetch all viable and partially-viable Octagon escrow bottles from Apple's
+    /// Cuttlefish CloudKit Code service (`Cuttlefish/fetchViableBottles`).
+    ///
+    /// Strictly read-only: consumes 0 SecureBackup escrow attempts.
+    pub fn fetch_all_viable_bottles(
+        &mut self,
+        anisette: &mut dyn AnisetteProvider,
+        _alt_dsid: &str,
+        flow_id: &str,
+        device_session_id: &str,
+    ) -> Result<Vec<ViableBottle>> {
+        let params = encode_fetch_viable_bottles_request(flow_id, device_session_id);
+        let raw = self.function_invoke(
+            anisette,
+            crate::octagon_join::CUTTLEFISH_SERVICE,
+            crate::octagon_join::CUTTLEFISH_FN_FETCH_VIABLE_BOTTLES,
+            &params,
+        )?;
+        parse_viable_bottles_response(&raw)
+    }
+
+    /// Fetch recoverable CKKS `tlkshare` and `synckey` records for `peer_id`
+    /// via Cuttlefish (`Cuttlefish/fetchRecoverableTLKShares`).
+    ///
+    /// Strictly read-only: consumes 0 SecureBackup escrow attempts.
+    pub fn fetch_recoverable_tlk_shares(
+        &self,
+        anisette: &mut dyn AnisetteProvider,
+        peer_id: &str,
+    ) -> Result<(Vec<(String, ckdp::Record)>, Vec<(String, ckdp::Record)>)> {
+        let params = encode_fetch_recoverable_tlk_shares_request(peer_id);
+        let raw = self.function_invoke(
+            anisette,
+            crate::octagon_join::CUTTLEFISH_SERVICE,
+            crate::octagon_join::CUTTLEFISH_FN_FETCH_RECOVERABLE_TLK_SHARES,
+            &params,
+        )?;
+        parse_recoverable_tlk_shares_response(&raw)
     }
 }
 
@@ -1101,5 +1411,133 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("ZONE_NOT_FOUND"));
         assert!(msg.contains("zone does not exist"));
+    }
+
+    #[test]
+    fn fetch_viable_bottles_request_and_response_roundtrip() {
+        // Empty flow/session matches Apple's canonical `source=1, metrics=""` bytes.
+        let bare = encode_fetch_viable_bottles_request("", "");
+        assert_eq!(bare, vec![0x08, 0x01, 0x12, 0x00]);
+
+        let with_metrics = encode_fetch_viable_bottles_request("flow-1", "sess-1");
+        let dec_req = ckdp::CuttlefishFetchViableBottleRequest::decode(with_metrics.as_slice())
+            .unwrap();
+        assert_eq!(dec_req.source, Some(1));
+        assert_eq!(
+            dec_req.metrics.as_ref().and_then(|m| m.flow_id.as_deref()),
+            Some("flow-1")
+        );
+        assert_eq!(
+            dec_req
+                .metrics
+                .as_ref()
+                .and_then(|m| m.device_session_id.as_deref()),
+            Some("sess-1")
+        );
+
+        // Response with both viableBottles (field 1) and partiallyViableBottles (field 2).
+        let ot1 = ckdp::OtBottle {
+            peer_id: Some("SHA256:peer-1".into()),
+            bottle_id: Some("bottle-uuid-1".into()),
+            escrowed_signing_key: Some(vec![0x30, 0x76]),
+            ..Default::default()
+        };
+        let ot2 = ckdp::OtBottle {
+            peer_id: Some("SHA256:peer-2".into()),
+            bottle_id: Some("bottle-uuid-2".into()),
+            ..Default::default()
+        };
+        let resp = ckdp::CuttlefishFetchViableBottleResponse {
+            viable_bottles: vec![ckdp::CuttlefishEscrowPair {
+                escrow_record_id: Some("com.apple.icdp.record.bottle-uuid-1".into()),
+                bottle: Some(ckdp::Bottle {
+                    bottle: Some(ot1.encode_to_vec()),
+                    escrowed_signing_key: Some(vec![0x30, 0x76]),
+                    escrowed_key_signature: Some(vec![0xAA; 8]),
+                    peer_key_signature: Some(vec![0xBB; 8]),
+                    peer_id: Some("SHA256:peer-1".into()),
+                    bottle_id: Some("bottle-uuid-1".into()),
+                }),
+                record: None,
+            }],
+            partially_viable_bottles: vec![ckdp::CuttlefishEscrowPair {
+                escrow_record_id: Some("com.apple.icdp.record.bottle-uuid-2".into()),
+                bottle: Some(ckdp::Bottle {
+                    bottle: Some(ot2.encode_to_vec()),
+                    ..Default::default()
+                }),
+                record: None,
+            }],
+            legacy_records: vec![],
+        };
+        let parsed = parse_viable_bottles_response(&resp.encode_to_vec()).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].escrow_record_id, "com.apple.icdp.record.bottle-uuid-1");
+        assert_eq!(parsed[0].bottle_id, "bottle-uuid-1");
+        assert_eq!(parsed[0].peer_id, "SHA256:peer-1");
+        assert!(!parsed[0].partially_viable);
+        assert_eq!(parsed[0].ot_bottle_bytes, ot1.encode_to_vec());
+        assert_eq!(parsed[0].escrowed_signing_spki.as_deref(), Some(&[0x30, 0x76][..]));
+
+        assert_eq!(parsed[1].escrow_record_id, "com.apple.icdp.record.bottle-uuid-2");
+        assert_eq!(parsed[1].bottle_id, "bottle-uuid-2");
+        assert_eq!(parsed[1].peer_id, "SHA256:peer-2");
+        assert!(parsed[1].partially_viable);
+        assert_eq!(parsed[1].ot_bottle_bytes, ot2.encode_to_vec());
+    }
+
+    #[test]
+    fn gzip_roundtrip_and_passthrough() {
+        let plain = b"cloudkit-protobuf-frame".to_vec();
+        assert_eq!(maybe_gunzip(plain.clone()).unwrap(), plain);
+        let compressed = gzip_bytes(&plain).unwrap();
+        assert_eq!(&compressed[..2], &[0x1f, 0x8b]);
+        assert_eq!(maybe_gunzip(compressed).unwrap(), plain);
+    }
+
+    #[test]
+    fn parse_recoverable_tlk_shares_extracts_shares_and_viewkeys() {
+        let req_bytes = encode_fetch_recoverable_tlk_shares_request("SHA256:sponsor-peer");
+        let req = ckdp::CuttlefishFetchRecoverableTlkSharesRequest::decode(req_bytes.as_slice())
+            .unwrap();
+        assert_eq!(req.for_peer.as_deref(), Some("SHA256:sponsor-peer"));
+
+        let mk_rec = |name: &str, rtype: &str| ckdp::Record {
+            record_identifier: Some(ckdp::RecordIdentifier {
+                value: Some(ckdp::Identifier {
+                    name: Some(name.into()),
+                    r#type: Some(ckdp::identifier::Type::Record as i32),
+                }),
+                zone_identifier: None,
+            }),
+            r#type: Some(ckdp::record::Type {
+                name: Some(rtype.into()),
+            }),
+            ..Default::default()
+        };
+        let resp = ckdp::CuttlefishFetchRecoverableTlkSharesResponse {
+            shares: vec![ckdp::CuttlefishRecoverableTlkShare {
+                service: Some("ProtectedCloudStorage".into()),
+                viewkeys: Some(ckdp::CuttlefishRecoverableViewKeys {
+                    tlk: Some(ckdp::CuttlefishRecord {
+                        inner: Some(mk_rec("tlk-1", "synckey")),
+                    }),
+                    class_a: Some(ckdp::CuttlefishRecord {
+                        inner: Some(mk_rec("classA-1", "synckey")),
+                    }),
+                    class_c: Some(ckdp::CuttlefishRecord {
+                        inner: Some(mk_rec("classC-1", "synckey")),
+                    }),
+                }),
+                share: Some(ckdp::CuttlefishRecord {
+                    inner: Some(mk_rec("share-1", "tlkshare")),
+                }),
+            }],
+        };
+        let (shares, synckeys) =
+            parse_recoverable_tlk_shares_response(&resp.encode_to_vec()).unwrap();
+        assert_eq!(shares.len(), 1);
+        assert_eq!(shares[0].0, "ProtectedCloudStorage");
+        assert_eq!(synckeys.len(), 3);
     }
 }

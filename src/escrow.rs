@@ -498,9 +498,18 @@ pub fn decrypt_ot_bottle_with_adsid(
     };
 
     // Verify recovered private scalars match advertised public keys when present.
+    // Apple's live OTBottle stores peer/escrowed public keys as X.509 SPKI DER
+    // (120 bytes for P-384) whereas offline fixtures may pass raw 97-byte X9.63.
     if !recovered.peer_signing_public_key.is_empty() {
         let derived_pub = recovered.signing_public_key()?;
-        if !constant_time_eq(&derived_pub, &recovered.peer_signing_public_key) {
+        let advertised = extract_p384_uncompressed_point(&recovered.peer_signing_public_key)
+            .ok_or_else(|| {
+                IMessageError::Crypto(format!(
+                    "OTBottle peerSigningKey has unsupported P-384 format ({} bytes)",
+                    recovered.peer_signing_public_key.len()
+                ))
+            })?;
+        if !constant_time_eq(&derived_pub, advertised) {
             return Err(IMessageError::Crypto(
                 "OTBottle signing private key does not match peerSigningKey".into(),
             ));
@@ -508,7 +517,14 @@ pub fn decrypt_ot_bottle_with_adsid(
     }
     if !recovered.peer_encryption_public_key.is_empty() {
         let derived_pub = recovered.encryption_public_key()?;
-        if !constant_time_eq(&derived_pub, &recovered.peer_encryption_public_key) {
+        let advertised = extract_p384_uncompressed_point(&recovered.peer_encryption_public_key)
+            .ok_or_else(|| {
+                IMessageError::Crypto(format!(
+                    "OTBottle peerEncryptionKey has unsupported P-384 format ({} bytes)",
+                    recovered.peer_encryption_public_key.len()
+                ))
+            })?;
+        if !constant_time_eq(&derived_pub, advertised) {
             return Err(IMessageError::Crypto(
                 "OTBottle encryption private key does not match peerEncryptionKey".into(),
             ));
@@ -516,6 +532,34 @@ pub fn decrypt_ot_bottle_with_adsid(
     }
 
     Ok(recovered)
+}
+
+/// Extract the 97-byte uncompressed NIST P-384 SEC-1 point (`0x04 || x(48) || y(48)`)
+/// from either a raw X9.63 point or an X.509 SubjectPublicKeyInfo (SPKI) DER blob.
+pub fn extract_p384_uncompressed_point(key_bytes: &[u8]) -> Option<&[u8]> {
+    if key_bytes.len() == 97 && key_bytes[0] == 0x04 {
+        return Some(key_bytes);
+    }
+    // Standard RFC 5480 P-384 SPKI DER:
+    // 30 76 30 10 06 07 2a 86 48 ce 3d 02 01 06 05 2b 81 04 00 22 03 62 00 <97-byte point>
+    const P384_SPKI_PREFIX: [u8; 23] = [
+        0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+        0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+    ];
+    if key_bytes.len() == P384_SPKI_PREFIX.len() + 97
+        && key_bytes[..P384_SPKI_PREFIX.len()] == P384_SPKI_PREFIX
+        && key_bytes[P384_SPKI_PREFIX.len()] == 0x04
+    {
+        return Some(&key_bytes[P384_SPKI_PREFIX.len()..]);
+    }
+    // General SPKI fallback: outer SEQUENCE ending with BIT STRING (03 62 00 04 <96 bytes>).
+    if key_bytes.len() >= 100 && key_bytes[0] == 0x30 {
+        let tail = &key_bytes[key_bytes.len() - 100..];
+        if tail[0] == 0x03 && tail[1] == 0x62 && tail[2] == 0x00 && tail[3] == 0x04 {
+            return Some(&tail[3..]);
+        }
+    }
+    None
 }
 
 /// Verify both the peer signing signature and escrowed signing signature on a
@@ -791,5 +835,29 @@ mod tests {
 
         // Wrong ADSID must fail.
         assert!(decrypt_ot_bottle_with_adsid(&bottle, &entropy, Some("wrong-adsid")).is_err());
+
+        // Live Apple OTBottle also stores peerSigningKey / peerEncryptionKey as 120-byte SPKI DER
+        // (or omits them completely). Both must succeed!
+        let spki_prefix: [u8; 23] = [
+            0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+        ];
+        let mut sig_spki = spki_prefix.to_vec();
+        sig_spki.extend_from_slice(&p384::public_from_scalar(&sig_scalar));
+        let mut enc_spki = spki_prefix.to_vec();
+        enc_spki.extend_from_slice(&p384::public_from_scalar(&enc_scalar));
+
+        let mut spki_bottle = bottle.clone();
+        spki_bottle.peer_signing_key = Some(sig_spki);
+        spki_bottle.peer_encryption_key = Some(enc_spki);
+        let spki_rec = decrypt_ot_bottle_with_adsid(&spki_bottle, &entropy, Some(adsid)).unwrap();
+        assert_eq!(spki_rec.signing_private_scalar().unwrap(), sig_scalar);
+        assert_eq!(spki_rec.encryption_private_scalar().unwrap(), enc_scalar);
+
+        let mut bare_bottle = bottle;
+        bare_bottle.peer_signing_key = None;
+        bare_bottle.peer_encryption_key = None;
+        let bare_rec = decrypt_ot_bottle_with_adsid(&bare_bottle, &entropy, Some(adsid)).unwrap();
+        assert_eq!(bare_rec.encryption_private_scalar().unwrap(), enc_scalar);
     }
 }

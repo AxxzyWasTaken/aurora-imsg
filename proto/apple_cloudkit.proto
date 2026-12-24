@@ -45,9 +45,12 @@ message Location {
 message Identifier {
   enum Type {
     RECORD = 1;
-    USER = 2;
+    DEVICE = 2;
+    SUBSCRIPTION = 3;
+    SHARE = 4;
+    COMMENT = 5;
     RECORD_ZONE = 6;
-    SHARE = 7;
+    USER = 7;
   }
   optional string name = 1;
   optional Type type = 2;
@@ -795,4 +798,29 @@ message CuttlefishSerializedKey {
   optional string zoneName = 2;
   optional string keyclass = 3;
   optional bytes key = 4;
+}
+
+message CuttlefishFetchViableBottleRequest {
+  optional uint32 source = 1;
+  optional Metrics metrics = 2;
+}
+
+message CuttlefishEscrowPair {
+  optional string escrowRecordID = 1;
+  optional Bottle bottle = 2;
+  optional bytes record = 4;
+}
+
+message CuttlefishFetchViableBottleResponse {
+  repeated CuttlefishEscrowPair viableBottles = 1;
+  repeated CuttlefishEscrowPair partiallyViableBottles = 2;
+  repeated bytes legacyRecords = 3;
+}
+
+message CuttlefishFetchRecoverableTlkSharesRequest {
+  optional string forPeer = 1;
+}
+
+message CuttlefishFetchRecoverableTlkSharesResponse {
+  repeated CuttlefishRecoverableTlkShare shares = 1;
 }

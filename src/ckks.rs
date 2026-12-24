@@ -35,20 +35,37 @@ pub struct CkksSyncKeyRecord {
 }
 
 /// Unwrapped CKKS key hierarchy for a single Keychain zone.
-#[derive(Clone, ZeroizeOnDrop)]
+#[derive(Clone)]
 pub struct CkksKeyHierarchy {
-    #[zeroize(skip)]
     pub zone_name: String,
-    #[zeroize(skip)]
     pub tlk_uuid: String,
     pub tlk: SivKey,
-    #[zeroize(skip)]
     pub class_a_uuid: Option<String>,
     pub class_a: Option<SivKey>,
-    #[zeroize(skip)]
     pub class_c_uuid: Option<String>,
     pub class_c: Option<SivKey>,
+    /// All unwrapped `synckey` class keys keyed by their record UUID (handles key rotation).
+    pub class_keys: BTreeMap<String, SivKey>,
 }
+
+impl Drop for CkksKeyHierarchy {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.tlk.zeroize();
+        if let Some(ref mut k) = self.class_a {
+            k.zeroize();
+        }
+        if let Some(ref mut k) = self.class_c {
+            k.zeroize();
+        }
+        for k in self.class_keys.values_mut() {
+            k.zeroize();
+        }
+        self.class_keys.clear();
+    }
+}
+
+impl ZeroizeOnDrop for CkksKeyHierarchy {}
 
 impl std::fmt::Debug for CkksKeyHierarchy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -57,6 +74,7 @@ impl std::fmt::Debug for CkksKeyHierarchy {
             .field("tlk_uuid", &self.tlk_uuid)
             .field("class_a_uuid", &self.class_a_uuid)
             .field("class_c_uuid", &self.class_c_uuid)
+            .field("class_key_count", &self.class_keys.len())
             .finish()
     }
 }
@@ -64,6 +82,9 @@ impl std::fmt::Debug for CkksKeyHierarchy {
 impl CkksKeyHierarchy {
     /// Look up the unwrapped class key matching a CloudKit `parentkeyref` UUID.
     pub fn key_for_parent_uuid(&self, parent_uuid: &str) -> Option<&SivKey> {
+        if let Some(k) = self.class_keys.get(parent_uuid) {
+            return Some(k);
+        }
         if self.class_c_uuid.as_deref() == Some(parent_uuid) {
             return self.class_c.as_ref();
         }
@@ -201,6 +222,19 @@ pub fn unwrap_key_hierarchy(
     sync_key_records: &[Record],
     candidate_tlk: &SivKey,
 ) -> Result<CkksKeyHierarchy> {
+    unwrap_key_hierarchy_with_tlk_uuid(zone_name, sync_key_records, candidate_tlk, None)
+}
+
+/// Verify a candidate TLK against a zone's `synckey` records (or match an
+/// explicit `known_tlk_uuid` from `CuttlefishSerializedKey.uuid` when no
+/// self-wrapped `tlk` `synckey` record is present) and unwrap all child
+/// `classA` / `classC` protection-class keys.
+pub fn unwrap_key_hierarchy_with_tlk_uuid(
+    zone_name: &str,
+    sync_key_records: &[Record],
+    candidate_tlk: &SivKey,
+    known_tlk_uuid: Option<&str>,
+) -> Result<CkksKeyHierarchy> {
     let mut parsed = Vec::new();
     for rec in sync_key_records {
         if let Ok(sk) = parse_sync_key_record(rec) {
@@ -212,61 +246,101 @@ pub fn unwrap_key_hierarchy(
         .iter()
         .filter(|sk| sk.key_class == CkksKeyClass::Tlk)
         .collect();
-    if tlk_candidates.is_empty() {
-        return Err(ckks_err(format!("zone {zone_name} missing TLK synckey")));
-    }
-    let mut matched_tlk: Option<&CkksSyncKeyRecord> = None;
-    let mut last_err: Option<IMessageError> = None;
-    for candidate in &tlk_candidates {
-        match verify_self_wrapped_tlk(&candidate.wrapped_key, candidate_tlk) {
-            Ok(()) => {
-                matched_tlk = Some(*candidate);
-                break;
+    let tlk_uuid = if !tlk_candidates.is_empty() {
+        let mut matched_tlk: Option<&CkksSyncKeyRecord> = None;
+        let mut last_err: Option<IMessageError> = None;
+        for candidate in &tlk_candidates {
+            match verify_self_wrapped_tlk(&candidate.wrapped_key, candidate_tlk) {
+                Ok(()) => {
+                    matched_tlk = Some(*candidate);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
             }
-            Err(e) => last_err = Some(e),
         }
-    }
-    let tlk_rec = match matched_tlk {
-        Some(rec) => rec,
-        None => {
-            return Err(last_err.unwrap_or_else(|| {
-                ckks_err(format!("zone {zone_name} TLK verification failed"))
-            }));
+        match matched_tlk {
+            Some(rec) => rec.uuid.clone(),
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    ckks_err(format!("zone {zone_name} TLK verification failed"))
+                }));
+            }
         }
+    } else if let Some(uid) = known_tlk_uuid.filter(|s| !s.is_empty()) {
+        uid.to_string()
+    } else {
+        return Err(ckks_err(format!("zone {zone_name} missing TLK synckey")));
     };
 
     let mut class_a_uuid = None;
     let mut class_a = None;
     let mut class_c_uuid = None;
     let mut class_c = None;
+    let mut class_keys = BTreeMap::new();
 
     for sk in &parsed {
         match sk.key_class {
             CkksKeyClass::Tlk => {}
             CkksKeyClass::ClassA => {
-                if sk.parent_key_uuid.as_deref() == Some(tlk_rec.uuid.as_str()) {
-                    class_a = Some(unwrap_ckks_key(candidate_tlk, &sk.wrapped_key)?);
-                    class_a_uuid = Some(sk.uuid.clone());
+                if sk.parent_key_uuid.as_deref() == Some(tlk_uuid.as_str()) {
+                    if let Ok(key) = unwrap_ckks_key(candidate_tlk, &sk.wrapped_key) {
+                        class_keys.insert(sk.uuid.clone(), key.clone());
+                        class_a = Some(key);
+                        class_a_uuid = Some(sk.uuid.clone());
+                    }
                 }
             }
             CkksKeyClass::ClassC => {
-                if sk.parent_key_uuid.as_deref() == Some(tlk_rec.uuid.as_str()) {
-                    class_c = Some(unwrap_ckks_key(candidate_tlk, &sk.wrapped_key)?);
-                    class_c_uuid = Some(sk.uuid.clone());
+                if sk.parent_key_uuid.as_deref() == Some(tlk_uuid.as_str()) {
+                    if let Ok(key) = unwrap_ckks_key(candidate_tlk, &sk.wrapped_key) {
+                        class_keys.insert(sk.uuid.clone(), key.clone());
+                        class_c = Some(key);
+                        class_c_uuid = Some(sk.uuid.clone());
+                    }
                 }
             }
         }
     }
 
+    if tlk_candidates.is_empty() && class_keys.is_empty() {
+        return Err(ckks_err(format!(
+            "zone {zone_name} had no classA/classC synckeys matching TLK {tlk_uuid}"
+        )));
+    }
+
     Ok(CkksKeyHierarchy {
         zone_name: zone_name.to_string(),
-        tlk_uuid: tlk_rec.uuid.clone(),
+        tlk_uuid,
         tlk: candidate_tlk.clone(),
         class_a_uuid,
         class_a,
         class_c_uuid,
         class_c,
+        class_keys,
     })
+}
+
+/// Format a UNIX timestamp (seconds) as UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`)
+/// matching Apple CKKS `dateValue` SIV AAD encoding.
+pub(crate) fn format_unix_rfc3339_secs(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (UTC proleptic Gregorian).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// Convert a CloudKit CKKS `item` [`Record`] into an [`EncItem`] ready for
@@ -309,10 +383,11 @@ pub fn record_to_enc_item(record: &Record) -> Result<EncItem> {
         } else if let Some(i) = val.signed_value {
             aad_fields.insert(name.to_string(), i.to_le_bytes().to_vec());
         } else if let Some(d) = val.double_value {
-            aad_fields.insert(name.to_string(), d.to_le_bytes().to_vec());
+            aad_fields.insert(name.to_string(), (d as u64).to_le_bytes().to_vec());
         } else if let Some(date) = &val.date_value {
             if let Some(t) = date.time {
-                aad_fields.insert(name.to_string(), t.to_le_bytes().to_vec());
+                let rfc3339 = format_unix_rfc3339_secs(t.trunc() as i64);
+                aad_fields.insert(name.to_string(), rfc3339.into_bytes());
             }
         }
     }
@@ -378,6 +453,17 @@ pub fn decrypt_zone_records(
     records: &[Record],
     candidate_tlk: &SivKey,
 ) -> Result<(CkksKeyHierarchy, Vec<DecryptedKeychainItem>)> {
+    decrypt_zone_records_with_tlk_uuid(zone_name, records, candidate_tlk, None)
+}
+
+/// Unwrap a CKKS zone's key hierarchy (with an optional known TLK UUID from
+/// `CuttlefishSerializedKey.uuid`) and decrypt every `item` record present.
+pub fn decrypt_zone_records_with_tlk_uuid(
+    zone_name: &str,
+    records: &[Record],
+    candidate_tlk: &SivKey,
+    known_tlk_uuid: Option<&str>,
+) -> Result<(CkksKeyHierarchy, Vec<DecryptedKeychainItem>)> {
     let mut sync_keys = Vec::new();
     let mut item_records = Vec::new();
     for rec in records {
@@ -397,7 +483,8 @@ pub fn decrypt_zone_records(
         }
     }
 
-    let hierarchy = unwrap_key_hierarchy(zone_name, &sync_keys, candidate_tlk)?;
+    let hierarchy =
+        unwrap_key_hierarchy_with_tlk_uuid(zone_name, &sync_keys, candidate_tlk, known_tlk_uuid)?;
     let mut decrypted = Vec::new();
     for item in item_records {
         match decrypt_ckks_item(item, &hierarchy) {
@@ -414,15 +501,20 @@ pub fn extract_pcs_service_keys(items: &[DecryptedKeychainItem]) -> Vec<PcsServi
     let mut out = Vec::new();
     for item in items {
         let is_pcs = item.pcs_service.is_some()
-            || item.access_group.as_deref() == Some(PCS_ACCESS_GROUP)
             || item
-                .label
+                .access_group
                 .as_deref()
-                .is_some_and(|l| l.starts_with("PCS "))
-            || item
-                .service
-                .as_deref()
-                .is_some_and(|s| s.starts_with("PCS "));
+                .is_some_and(|g| g.starts_with(PCS_ACCESS_GROUP))
+            || item.label.as_deref().is_some_and(|l| {
+                l.starts_with("PCS ")
+                    || l.to_ascii_lowercase().contains("imessage")
+                    || l.to_ascii_lowercase().contains("messages3")
+            })
+            || item.service.as_deref().is_some_and(|s| {
+                s.starts_with("PCS ")
+                    || s.to_ascii_lowercase().contains("imessage")
+                    || s.to_ascii_lowercase().contains("messages3")
+            });
         if !is_pcs {
             continue;
         }
@@ -643,5 +735,56 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label.as_deref(), Some("PCS iMessage - 42"));
         assert_eq!(items[0].v_data.as_deref(), Some(der.as_slice()));
+    }
+
+    #[test]
+    fn ckks_aad_encodes_date_rfc3339_and_double_as_u64_le() {
+        assert_eq!(format_unix_rfc3339_secs(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix_rfc3339_secs(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(format_unix_rfc3339_secs(1_709_251_199), "2024-02-29T23:59:59Z");
+
+        let rec = Record {
+            record_identifier: Some(mk_rec_id(ZONE_PROTECTED_CLOUD_STORAGE, "item-date-1")),
+            r#type: Some(crate::cloudkit_proto::record::Type {
+                name: Some("item".into()),
+            }),
+            record_field: vec![
+                bytes_field("data", &[0u8; 32]),
+                int_field("encver", 2),
+                int_field("gen", 1),
+                ref_field("parentkeyref", ZONE_PROTECTED_CLOUD_STORAGE, "classC-1"),
+                str_field("wrappedkey", "AAAA"),
+                crate::cloudkit_proto::record::Field {
+                    identifier: Some(FieldId {
+                        name: Some("customDate".into()),
+                    }),
+                    value: Some(FieldValue {
+                        date_value: Some(crate::cloudkit_proto::Date {
+                            time: Some(1_700_000_000.75),
+                        }),
+                        ..Default::default()
+                    }),
+                },
+                crate::cloudkit_proto::record::Field {
+                    identifier: Some(FieldId {
+                        name: Some("customDouble".into()),
+                    }),
+                    value: Some(FieldValue {
+                        double_value: Some(42.9),
+                        ..Default::default()
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+        let enc = record_to_enc_item(&rec).unwrap();
+        assert_eq!(
+            enc.aad_fields.get("customDate").map(Vec::as_slice),
+            Some(&b"2023-11-14T22:13:20Z"[..])
+        );
+        assert_eq!(
+            enc.aad_fields.get("customDouble").map(Vec::as_slice),
+            Some(&42u64.to_le_bytes()[..])
+        );
     }
 }

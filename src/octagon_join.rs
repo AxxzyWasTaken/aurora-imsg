@@ -37,6 +37,10 @@ pub const CUTTLEFISH_SERVICE: &str = "Cuttlefish";
 pub const CUTTLEFISH_FN_ESTABLISH: &str = "establish";
 /// Cuttlefish RPC function name for joining an existing circle with a voucher.
 pub const CUTTLEFISH_FN_JOIN_WITH_VOUCHER: &str = "joinWithVoucher";
+/// Cuttlefish RPC function name for listing viable escrow bottles (`OTBottle`s).
+pub const CUTTLEFISH_FN_FETCH_VIABLE_BOTTLES: &str = "fetchViableBottles";
+/// Cuttlefish RPC function name for fetching recoverable CKKS TLK shares for a peer.
+pub const CUTTLEFISH_FN_FETCH_RECOVERABLE_TLK_SHARES: &str = "fetchRecoverableTLKShares";
 /// Elliptic curve identifier for NIST P-384 in `TlkShare.curve` (`SFEllipticCurveNistp384`).
 pub const CURVE_P384: u64 = 4;
 
@@ -670,8 +674,9 @@ pub fn build_join_with_voucher_request(
     ))
 }
 
-/// Wrap a serialized Cuttlefish request (`establish` or `joinWithVoucher`) into
-/// a CloudKit [`FunctionInvokeRequest`].
+/// Wrap a serialized Cuttlefish request (`establish`, `joinWithVoucher`,
+/// `fetchViableBottles`, `fetchRecoverableTLKShares`) into a CloudKit
+/// [`FunctionInvokeRequest`].
 pub fn encode_function_invoke_request(
     function_name: &str,
     payload_bytes: Vec<u8>,
@@ -681,6 +686,17 @@ pub fn encode_function_invoke_request(
         name: Some(function_name.to_string()),
         parameters: Some(payload_bytes),
     }
+}
+
+/// Build a CloudKit [`FunctionInvokeRequest`] for `Cuttlefish/fetchViableBottles`.
+pub fn encode_fetch_viable_bottles_invoke(
+    flow_id: &str,
+    device_session_id: &str,
+) -> FunctionInvokeRequest {
+    encode_function_invoke_request(
+        CUTTLEFISH_FN_FETCH_VIABLE_BOTTLES,
+        crate::cloudkit::encode_fetch_viable_bottles_request(flow_id, device_session_id),
+    )
 }
 
 // ---------------------------------------------------------------------------
