@@ -3647,8 +3647,28 @@ impl Messenger {
                 } else {
                     let mut outer_keys: Vec<String> = d.keys().cloned().collect();
                     outer_keys.sort();
+                    let mut ctrl_meta = Vec::new();
+                    for k in ["e", "eX", "htu", "nr", "v", "sc", "E"] {
+                        if let Some(val) = d.get(k) {
+                            let desc = match val {
+                                plist::Value::Boolean(b) => format!("{k}={b}"),
+                                plist::Value::Integer(n) => format!("{k}={n}"),
+                                plist::Value::Real(r) => format!("{k}={r}"),
+                                plist::Value::String(s) if s.len() <= 16 => format!("{k}={s:?}"),
+                                plist::Value::String(s) => format!("{k}=str({})", s.len()),
+                                plist::Value::Data(b) => format!("{k}=data({})", b.len()),
+                                plist::Value::Array(a) => format!("{k}=arr({})", a.len()),
+                                plist::Value::Dictionary(m) => format!("{k}=dict({})", m.len()),
+                                plist::Value::Date(_) => format!("{k}=date"),
+                                plist::Value::Uid(_) => format!("{k}=uid"),
+                                _ => format!("{k}=other"),
+                            };
+                            ctrl_meta.push(desc);
+                        }
+                    }
                     return Err(IMessageError::Protocol(format!(
-                        "c={cmd} missing 'P' and no MMCS offload pointers (outer_keys={outer_keys:?})"
+                        "c={cmd} missing 'P' and no MMCS offload pointers (outer_keys={outer_keys:?}, meta=[{}])",
+                        ctrl_meta.join(", ")
                     )));
                 };
                 let meta = EventMeta {

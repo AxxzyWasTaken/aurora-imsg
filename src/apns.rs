@@ -3446,20 +3446,17 @@ impl Courier {
         self.send_packet(CMD_CHANNEL_SUBSCRIPTION, &attrs)
     }
 
-    /// Read and decode one `apns-pack-v1` packet from the courier stream.
-    pub fn read_packet(&mut self) -> Result<Packet> {
-        if self.poisoned {
-            return Err(IMessageError::Network(
-                "APNs courier stream desynced; reconnect required".into(),
-            ));
-        }
-        let mut cmd_buf = [0u8; 1];
-        self.stream.read_exact(&mut cmd_buf)?;
-        let command = cmd_buf[0];
+    fn read_packet_body(&mut self, command: u8) -> Result<Packet> {
         let body_len = match read_body_len_from_reader(&mut self.stream) {
             Ok(n) => n,
             Err(e) => {
                 self.poisoned = true;
+                log::warn!(
+                    "APNs body length read failed (cmd=0x{command:02x} alpn={} klen={} vlen={}): {e}",
+                    self.alpn,
+                    self.recv_cache.kcache.len(),
+                    self.recv_cache.vcache.len(),
+                );
                 return Err(e);
             }
         };
@@ -3467,6 +3464,13 @@ impl Courier {
         if body_len > 0 {
             if let Err(e) = self.stream.read_exact(&mut body) {
                 self.poisoned = true;
+                log::warn!(
+                    "APNs body read failed mid-frame (cmd=0x{command:02x} alpn={} body_len={} klen={} vlen={}): {e}",
+                    self.alpn,
+                    body_len,
+                    self.recv_cache.kcache.len(),
+                    self.recv_cache.vcache.len(),
+                );
                 return Err(IMessageError::Io(e));
             }
         }
@@ -3475,6 +3479,12 @@ impl Courier {
         while !cursor.is_empty() {
             if attrs.len() >= MAX_PACK_CONTAINER_ENTRIES {
                 self.poisoned = true;
+                log::warn!(
+                    "APNs attr count exceeded limit (cmd=0x{command:02x} alpn={} body_len={} attrs={})",
+                    self.alpn,
+                    body.len(),
+                    attrs.len(),
+                );
                 return Err(IMessageError::Apns(
                     "incoming packet attribute count exceeds limit".into(),
                 ));
@@ -3502,6 +3512,18 @@ impl Courier {
         Ok(Packet { command, attrs })
     }
 
+    /// Read and decode one `apns-pack-v1` packet from the courier stream.
+    pub fn read_packet(&mut self) -> Result<Packet> {
+        if self.poisoned {
+            return Err(IMessageError::Network(
+                "APNs courier stream desynced; reconnect required".into(),
+            ));
+        }
+        let mut cmd_buf = [0u8; 1];
+        self.stream.read_exact(&mut cmd_buf)?;
+        self.read_packet_body(cmd_buf[0])
+    }
+
     /// Read one packet with a bounded read timeout. Returns `Ok(None)` when the
     /// read times out cleanly before any packet header byte arrives.
     pub fn read_packet_timeout(&mut self, timeout: Duration) -> Result<Option<Packet>> {
@@ -3517,39 +3539,7 @@ impl Courier {
             Ok(1) => {
                 // Header byte arrived; give full body a generous read timeout so we never split a frame.
                 let _ = self.set_read_timeout(Some(timeout.max(Duration::from_secs(10))));
-                let command = cmd_buf[0];
-                let body_len = match read_body_len_from_reader(&mut self.stream) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        self.poisoned = true;
-                        return Err(e);
-                    }
-                };
-                let mut body = vec![0u8; body_len];
-                if body_len > 0 {
-                    if let Err(e) = self.stream.read_exact(&mut body) {
-                        self.poisoned = true;
-                        return Err(IMessageError::Io(e));
-                    }
-                }
-                let mut cursor = body.as_slice();
-                let mut attrs = Vec::new();
-                while !cursor.is_empty() {
-                    if attrs.len() >= MAX_PACK_CONTAINER_ENTRIES {
-                        self.poisoned = true;
-                        return Err(IMessageError::Apns(
-                            "incoming packet attribute count exceeds limit".into(),
-                        ));
-                    }
-                    match pack_decode_attr(&mut cursor, &mut self.recv_cache, 0) {
-                        Ok(a) => attrs.push(a),
-                        Err(e) => {
-                            self.poisoned = true;
-                            return Err(e);
-                        }
-                    }
-                }
-                Ok(Some(Packet { command, attrs }))
+                self.read_packet_body(cmd_buf[0]).map(Some)
             }
             Ok(_) => unreachable!(),
             Err(e)
