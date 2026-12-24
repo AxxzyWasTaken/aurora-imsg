@@ -116,6 +116,201 @@ pub fn finish_attachment_download(
     Ok(pt)
 }
 
+/// Complete a raw MMCS download (without applying AES-256-CTR decryption) for
+/// offloaded E2E-encrypted payloads that carry no extra MMCS symmetric key.
+fn finish_attachment_download_raw(
+    att: &AttachmentXml,
+    mmcs_cfg: &MmcsConfig,
+    auth: &MmcsDownloadAuth,
+) -> Result<Vec<u8>> {
+    let agent = crate::mmcs::mmcs_agent();
+    let raw = if let Some(cb) = &auth.inline_cb {
+        let auth_resp = prost::Message::decode(cb.as_slice()).map_err(|e| {
+            IMessageError::Protocol(format!("MMCS c=151 AuthorizeGetResponse decode: {e}"))
+        })?;
+        crate::mmcs::download_raw_attachment_from_response(&agent, mmcs_cfg, &auth_resp)?
+    } else {
+        let token = auth.auth_token.as_deref().ok_or_else(|| {
+            IMessageError::Network("timed out waiting for c=151 MMCS download token".into())
+        })?;
+        let owner = auth.requestor_id.as_deref().unwrap_or(&att.mmcs_owner);
+        crate::mmcs::download_raw_attachment(
+            &agent,
+            mmcs_cfg,
+            &att.mmcs_url,
+            owner,
+            &att.signature,
+            token,
+        )?
+    };
+    if att.file_size > 0 && raw.len() as u64 != att.file_size {
+        return Err(IMessageError::Crypto(format!(
+            "MMCS raw payload size {} != expected size {}",
+            raw.len(),
+            att.file_size
+        )));
+    }
+    Ok(raw)
+}
+
+/// Remote MMCS payload pointer extracted from an oversized APNs `c=100`/`118`/`190`
+/// envelope whose inline `"P"` bytes were offloaded to MMCS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OffloadedPayloadRef {
+    pub mmcs_url: String,
+    pub mmcs_owner: String,
+    pub signature: Vec<u8>,
+    pub decryption_key: Option<[u8; 32]>,
+    pub file_size: u64,
+    pub auth_token: Option<String>,
+}
+
+fn parse_mmcs_key_value(val: &plist::Value) -> Option<[u8; 32]> {
+    let raw = if let Some(b) = val.as_data() {
+        b.to_vec()
+    } else if let Some(s) = val.as_string() {
+        let trimmed = s.trim();
+        let clean = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        if clean.is_empty() {
+            return None;
+        }
+        if clean.len() % 2 == 0 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+            hex::decode(clean).ok()?
+        } else {
+            base64::engine::general_purpose::STANDARD
+                .decode(trimmed)
+                .ok()?
+        }
+    } else {
+        return None;
+    };
+    if raw.len() == 32 {
+        <[u8; 32]>::try_from(raw.as_slice()).ok()
+    } else if raw.len() == 33 && raw[0] == 0x00 {
+        <[u8; 32]>::try_from(&raw[1..33]).ok()
+    } else {
+        None
+    }
+}
+
+fn parse_mmcs_sig_value(val: &plist::Value) -> Option<Vec<u8>> {
+    if let Some(b) = val.as_data() {
+        return (!b.is_empty()).then(|| b.to_vec());
+    }
+    if let Some(s) = val.as_string() {
+        let trimmed = s.trim();
+        let clean = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        if !clean.is_empty() && clean.len() % 2 == 0 && clean.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return hex::decode(clean).ok().filter(|b| !b.is_empty());
+        }
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
+fn extract_offload_from_dict(d: &plist::Dictionary) -> Option<OffloadedPayloadRef> {
+    let mmcs_url = ["mR", "u", "mmcs-url", "rU", "url"]
+        .iter()
+        .find_map(|k| {
+            d.get(*k)
+                .and_then(plist::Value::as_string)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })?;
+    let signature = ["mS", "mmcs-signature", "mmcs-signature-hex", "s"]
+        .iter()
+        .find_map(|k| d.get(*k).and_then(parse_mmcs_sig_value))?;
+    let mmcs_owner = ["mO", "o", "mU", "mmcs-owner"]
+        .iter()
+        .find_map(|k| {
+            d.get(*k)
+                .and_then(plist::Value::as_string)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let decryption_key = ["mK", "k", "decryption-key"]
+        .iter()
+        .find_map(|k| d.get(*k).and_then(parse_mmcs_key_value));
+    let file_size = ["mL", "l", "datasize", "file-size"]
+        .iter()
+        .find_map(|k| {
+            d.get(*k).and_then(|v| {
+                v.as_unsigned_integer()
+                    .or_else(|| v.as_string().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+        })
+        .unwrap_or(0);
+    let auth_token = ["mA", "mT", "aT"].iter().find_map(|k| {
+        d.get(*k)
+            .and_then(plist::Value::as_string)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    Some(OffloadedPayloadRef {
+        mmcs_url,
+        mmcs_owner,
+        signature,
+        decryption_key,
+        file_size,
+        auth_token,
+    })
+}
+
+/// Detect MMCS-offloaded payload pointers on an outer `c=100`/`118`/`190` APNs
+/// dictionary when inline `"P"` data bytes are absent.
+pub fn extract_offloaded_payload_ref(d: &plist::Dictionary) -> Option<OffloadedPayloadRef> {
+    if let Some(found) = extract_offload_from_dict(d) {
+        return Some(found);
+    }
+    for container_key in ["P", "m", "mmcs", "sc", "a"] {
+        if let Some(sub) = d.get(container_key).and_then(plist::Value::as_dictionary) {
+            if let Some(mut found) = extract_offload_from_dict(sub) {
+                if found.mmcs_owner.is_empty() {
+                    if let Some(owner) = ["mO", "o", "mU", "mmcs-owner"].iter().find_map(|k| {
+                        d.get(*k)
+                            .and_then(plist::Value::as_string)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    }) {
+                        found.mmcs_owner = owner.to_owned();
+                    }
+                }
+                if found.decryption_key.is_none() {
+                    found.decryption_key = ["mK", "k", "decryption-key"]
+                        .iter()
+                        .find_map(|k| d.get(*k).and_then(parse_mmcs_key_value));
+                }
+                if found.auth_token.is_none() {
+                    found.auth_token = ["mA", "mT", "aT"].iter().find_map(|k| {
+                        d.get(*k)
+                            .and_then(plist::Value::as_string)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
+                }
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Upper bound on gzip-inflated payloads (16 MiB) to defend against zip bombs.
 const MAX_GZIP_INFLATED: u64 = 16 * 1024 * 1024;
 
@@ -1822,6 +2017,8 @@ pub struct IMMessage {
     pub scheduled_date_bits: Option<u64>,
     pub nickname_record_id: Option<String>,
     pub nickname_record_key: Option<Vec<u8>>,
+    pub balloon_bundle_id: Option<String>,
+    pub balloon_payload: Option<Vec<u8>>,
 }
 
 impl IMMessage {
@@ -1912,6 +2109,12 @@ impl IMMessage {
         }
         if let Some(nk) = &self.nickname_record_key {
             entries.push(("nk".into(), BValue::data(nk)));
+        }
+        if let Some(bid) = &self.balloon_bundle_id {
+            entries.push(("bid".into(), BValue::str(bid)));
+        }
+        if let Some(bp) = &self.balloon_payload {
+            entries.push(("bp".into(), BValue::data(bp)));
         }
         let xml_str = self.xml.clone().or_else(|| {
             if self.attachments.is_empty() {
@@ -2004,9 +2207,28 @@ impl IMMessage {
                         .and_then(extract_nickname_key_bytes)
                 })
             });
+        let raw_text = get_s("t").unwrap_or_default();
+        let text = if !attachments.is_empty() && raw_text.contains('\u{fffc}') {
+            raw_text.replace('\u{fffc}', "").trim().to_owned()
+        } else {
+            raw_text
+        };
+        let is_audio_message = d
+            .get("am")
+            .and_then(|v| {
+                v.as_boolean()
+                    .or_else(|| v.as_unsigned_integer().map(|n| n != 0))
+                    .or_else(|| v.as_signed_integer().map(|n| n != 0))
+            })
+            .unwrap_or(false);
+        let balloon_bundle_id = get_s("bid");
+        let balloon_payload = d
+            .get("bp")
+            .and_then(plist::Value::as_data)
+            .map(<[u8]>::to_vec);
         Ok(Self {
             id: get_s("r").unwrap_or_else(|| fallback_id.to_owned()),
-            text: get_s("t").unwrap_or_default(),
+            text,
             xml,
             participants,
             sender: sender.to_owned(),
@@ -2020,10 +2242,7 @@ impl IMMessage {
             reply_to_guid,
             reply_to_part,
             effect: get_s("iid"),
-            is_audio_message: d
-                .get("am")
-                .and_then(plist::Value::as_boolean)
-                .unwrap_or(false),
+            is_audio_message,
             attachments,
             rich_text,
             ati_blob,
@@ -2031,6 +2250,8 @@ impl IMMessage {
             scheduled_date_bits: None,
             nickname_record_id,
             nickname_record_key,
+            balloon_bundle_id,
+            balloon_payload,
         })
     }
 }
@@ -2123,6 +2344,15 @@ pub enum ReceivedEvent {
     RegistrationRefreshRequired {
         command: u64,
     },
+    /// Non-transport packet decode failure (strictly secret-free: command code,
+    /// sorted top-level outer plist key names, and error message — never plaintext,
+    /// handles, or key material). Emitted so a single malformed or undecodable
+    /// packet never aborts the poll loop or drops subsequent queued notifications.
+    DecodeError {
+        command: i64,
+        outer_keys: Vec<String>,
+        error: String,
+    },
     Unknown {
         command: i64,
         raw: plist::Dictionary,
@@ -2149,6 +2379,7 @@ pub struct Messenger {
     ec_recv_windows: HashMap<Vec<u8>, RecvCounterWindow>,
     peer_cache: HashMap<Vec<u8>, DeviceTarget>,
     pending_notifications: VecDeque<ApnsNotification>,
+    mmcs_cfg: MmcsConfig,
 }
 
 impl Messenger {
@@ -2184,7 +2415,36 @@ impl Messenger {
             ec_recv_windows: HashMap::new(),
             peer_cache: HashMap::new(),
             pending_notifications: VecDeque::new(),
+            mmcs_cfg: MmcsConfig::default(),
         })
+    }
+
+    #[cfg(test)]
+    fn new_for_test(
+        courier: Courier,
+        identity: IdsMessageIdentity,
+        self_handle: String,
+    ) -> Self {
+        Self {
+            courier,
+            identity,
+            ngm: None,
+            self_handle,
+            id_query_url: DEFAULT_ID_QUERY_URL.to_owned(),
+            min_encryption: MinEncryption::Pair,
+            tetra_sessions: HashMap::new(),
+            ec_send_counters: HashMap::new(),
+            ec_recv_windows: HashMap::new(),
+            peer_cache: HashMap::new(),
+            pending_notifications: VecDeque::new(),
+            mmcs_cfg: MmcsConfig::default(),
+        }
+    }
+
+    /// Override the [`MmcsConfig`] used when automatically fetching oversized
+    /// MMCS-offloaded APNs payloads.
+    pub fn set_mmcs_config(&mut self, cfg: MmcsConfig) {
+        self.mmcs_cfg = cfg;
     }
 
     /// Number of queued APNs notifications awaiting dispatch by [`Self::poll_messages`].
@@ -2637,6 +2897,60 @@ impl Messenger {
         finish_attachment_download(att, mmcs_cfg, &auth)
     }
 
+    /// Fetch an oversized APNs `c=100`/`118`/`190` payload that Apple offloaded to
+    /// MMCS (omitting inline `"P"`). Requests `c=151` download authorization when no
+    /// inline auth token is present, downloads the MMCS object via `mmcs_agent()`,
+    /// and decrypts with AES-256-CTR when `offloaded.decryption_key` is provided.
+    ///
+    /// Courier socket failures (`Io`, `Apns`, courier EOF) propagate as transport
+    /// errors; per-object MMCS auth timeouts and HTTP failures return
+    /// [`IMessageError::Protocol`] so callers emit [`ReceivedEvent::DecodeError`]
+    /// without dropping subsequent queued APNs notifications.
+    pub fn fetch_offloaded_payload(
+        &mut self,
+        offloaded: &OffloadedPayloadRef,
+        mmcs_cfg: &MmcsConfig,
+    ) -> Result<Vec<u8>> {
+        crate::mmcs::validate_apple_mmcs_url(&offloaded.mmcs_url, mmcs_cfg.allow_insecure_http)?;
+        let att = AttachmentXml {
+            name: "offloaded-payload".to_owned(),
+            mmcs_url: offloaded.mmcs_url.clone(),
+            mmcs_owner: offloaded.mmcs_owner.clone(),
+            signature: offloaded.signature.clone(),
+            decryption_key: offloaded.decryption_key.unwrap_or([0u8; 32]),
+            file_size: offloaded.file_size,
+            ..Default::default()
+        };
+        let auth = if let Some(tok) = &offloaded.auth_token {
+            MmcsDownloadAuth {
+                auth_token: Some(tok.clone()),
+                inline_cb: None,
+                requestor_id: None,
+            }
+        } else {
+            match self.request_attachment_download_auth(&att, mmcs_cfg) {
+                Ok(auth) => auth,
+                Err(e @ (IMessageError::Io(_) | IMessageError::Apns(_))) => return Err(e),
+                Err(IMessageError::Network(msg)) if msg.contains("courier") => {
+                    return Err(IMessageError::Network(msg));
+                }
+                Err(e) => {
+                    return Err(IMessageError::Protocol(format!(
+                        "offloaded payload MMCS auth failed: {e}"
+                    )));
+                }
+            }
+        };
+        let fetched = if offloaded.decryption_key.is_some() {
+            finish_attachment_download(&att, mmcs_cfg, &auth)
+        } else {
+            finish_attachment_download_raw(&att, mmcs_cfg, &auth)
+        };
+        fetched.map_err(|e| {
+            IMessageError::Protocol(format!("offloaded payload MMCS download failed: {e}"))
+        })
+    }
+
     /// Rename a group chat (`c = 190`, `type = "n"`).
     pub fn rename_group(
         &mut self,
@@ -2804,7 +3118,20 @@ impl Messenger {
         if notif.topic_hash != madrid_hash {
             return Ok(None);
         }
-        self.handle_madrid_payload(&notif.payload, signer)
+        match self.handle_madrid_payload(&notif.payload, signer) {
+            Ok(ev) => Ok(ev),
+            Err(e @ (IMessageError::Io(_) | IMessageError::Apns(_) | IMessageError::Network(_))) => {
+                Err(e)
+            }
+            Err(e) => {
+                let (command, outer_keys) = extract_outer_plist_summary(&notif.payload);
+                Ok(Some(ReceivedEvent::DecodeError {
+                    command,
+                    outer_keys,
+                    error: e.to_string(),
+                }))
+            }
+        }
     }
 
     /// Poll incoming APNs notifications for up to `timeout`, resolving unknown
@@ -3238,23 +3565,40 @@ impl Messenger {
                     .get("E")
                     .and_then(plist::Value::as_string)
                     .unwrap_or("pair");
-                let enc_payload = d
-                    .get("P")
-                    .and_then(plist::Value::as_data)
-                    .ok_or_else(|| IMessageError::Protocol(format!("c={cmd} missing 'P'")))?;
                 let wants_delivered = d
                     .get("D")
                     .and_then(plist::Value::as_boolean)
                     .unwrap_or(false);
 
-                let (plain, verified) = self.open_incoming_payload(
-                    enc_mode,
-                    enc_payload,
-                    sender.as_deref(),
-                    target_uri.as_deref(),
-                    sender_token.as_deref(),
-                    signer,
-                )?;
+                let (plain, verified) = if let Some(enc_payload) =
+                    d.get("P").and_then(plist::Value::as_data)
+                {
+                    self.open_incoming_payload(
+                        enc_mode,
+                        enc_payload,
+                        sender.as_deref(),
+                        target_uri.as_deref(),
+                        sender_token.as_deref(),
+                        signer,
+                    )?
+                } else if let Some(offloaded) = extract_offloaded_payload_ref(d) {
+                    let mmcs_cfg = self.mmcs_cfg.clone();
+                    let fetched = self.fetch_offloaded_payload(&offloaded, &mmcs_cfg)?;
+                    self.open_offloaded_payload(
+                        enc_mode,
+                        &fetched,
+                        sender.as_deref(),
+                        target_uri.as_deref(),
+                        sender_token.as_deref(),
+                        signer,
+                    )?
+                } else {
+                    let mut outer_keys: Vec<String> = d.keys().cloned().collect();
+                    outer_keys.sort();
+                    return Err(IMessageError::Protocol(format!(
+                        "c={cmd} missing 'P' and no MMCS offload pointers (outer_keys={outer_keys:?})"
+                    )));
+                };
                 let meta = EventMeta {
                     sender: sender.clone(),
                     uuid: uuid.clone(),
@@ -3299,7 +3643,11 @@ impl Messenger {
                             let payload = parse_reaction_dict(inner_dict)?;
                             return Ok(Some(ReceivedEvent::Reaction { payload, meta }));
                         }
-                        if inner_dict.contains_key("bid") {
+                        let has_file_attachments = inner_dict
+                            .get("x")
+                            .and_then(plist::Value::as_string)
+                            .is_some_and(|xml| !parse_attachments_xml(xml).is_empty());
+                        if inner_dict.contains_key("bid") && !has_file_attachments {
                             let payload = parse_balloon_dict(inner_dict)?;
                             return Ok(Some(ReceivedEvent::Balloon { payload, meta }));
                         }
@@ -3323,6 +3671,65 @@ impl Messenger {
                 raw: d.clone(),
             })),
         }
+    }
+
+    fn open_offloaded_payload(
+        &mut self,
+        enc_mode: &str,
+        fetched: &[u8],
+        sender_uri: Option<&str>,
+        target_uri: Option<&str>,
+        sender_token: Option<&[u8]>,
+        signer: Option<&IdSigningKey<'_>>,
+    ) -> Result<(Vec<u8>, Option<bool>)> {
+        let primary_err = match self.open_incoming_payload(
+            enc_mode,
+            fetched,
+            sender_uri,
+            target_uri,
+            sender_token,
+            signer,
+        ) {
+            Ok(res) => return Ok(res),
+            Err(e) => e,
+        };
+        let maybe_decompressed = if fetched.starts_with(&[0x1f, 0x8b]) {
+            gzip_decompress(fetched).ok()
+        } else {
+            None
+        };
+        if let Some(ref raw) = maybe_decompressed {
+            if let Ok(res) = self.open_incoming_payload(
+                enc_mode,
+                raw,
+                sender_uri,
+                target_uri,
+                sender_token,
+                signer,
+            ) {
+                return Ok(res);
+            }
+        }
+        let candidate = maybe_decompressed.as_deref().unwrap_or(fetched);
+        if let Ok(val) = plist::from_bytes::<plist::Value>(candidate) {
+            if let Some(dict) = val.as_dictionary() {
+                if let Some(inner_p) = dict.get("P").and_then(plist::Value::as_data) {
+                    let inner_mode = dict
+                        .get("E")
+                        .and_then(plist::Value::as_string)
+                        .unwrap_or(enc_mode);
+                    return self.open_incoming_payload(
+                        inner_mode,
+                        inner_p,
+                        sender_uri,
+                        target_uri,
+                        sender_token,
+                        signer,
+                    );
+                }
+            }
+        }
+        Err(primary_err)
     }
 
     fn resolve_peer(
@@ -3479,6 +3886,22 @@ impl Messenger {
 
 fn topic_sha1(topic: &str) -> Vec<u8> {
     Sha1::digest(topic.as_bytes()).to_vec()
+}
+
+fn extract_outer_plist_summary(payload: &[u8]) -> (i64, Vec<String>) {
+    let Ok(val) = plist::from_bytes::<plist::Value>(payload) else {
+        return (-1, Vec::new());
+    };
+    let Some(d) = val.as_dictionary() else {
+        return (-1, Vec::new());
+    };
+    let cmd = d
+        .get("c")
+        .and_then(plist::Value::as_signed_integer)
+        .unwrap_or(-1);
+    let mut keys: Vec<String> = d.keys().cloned().collect();
+    keys.sort();
+    (cmd, keys)
 }
 
 fn extract_nickname_key_bytes(val: &plist::Value) -> Option<Vec<u8>> {
@@ -3771,33 +4194,7 @@ fn parse_private_ids_control(payload: &[u8]) -> Option<ReceivedEvent> {
 }
 
 fn validate_mmcs_url(url: &str, allow_insecure_http: bool) -> Result<()> {
-    let rest = if let Some(r) = url.strip_prefix("https://") {
-        r
-    } else if allow_insecure_http {
-        url.strip_prefix("http://")
-            .ok_or_else(|| IMessageError::Network(format!("invalid MMCS URL '{url}'")))?
-    } else {
-        return Err(IMessageError::Network(format!(
-            "refusing non-HTTPS MMCS URL '{url}'"
-        )));
-    };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = host_port.split(':').next().unwrap_or("").to_ascii_lowercase();
-    let allowed = host == "apple.com"
-        || host.ends_with(".apple.com")
-        || host == "icloud.com"
-        || host.ends_with(".icloud.com")
-        || host == "icloud-content.com"
-        || host.ends_with(".icloud-content.com")
-        || host == "mzstatic.com"
-        || host.ends_with(".mzstatic.com")
-        || (allow_insecure_http && (host == "127.0.0.1" || host == "localhost"));
-    if !allowed {
-        return Err(IMessageError::Network(format!(
-            "refusing MMCS download from non-Apple host '{host}'"
-        )));
-    }
-    Ok(())
+    crate::mmcs::validate_apple_mmcs_url(url, allow_insecure_http)
 }
 
 #[cfg(test)]
@@ -4059,5 +4456,386 @@ mod tests {
         let m3 = IMMessage::from_inner_dict(&d3, "ID3", "mailto:a@example.com").unwrap();
         assert_eq!(m3.nickname_record_id.as_deref(), Some("NICK-REC-3"));
         assert_eq!(m3.nickname_record_key.as_deref(), Some(key_bytes.as_slice()));
+    }
+
+    #[test]
+    fn decode_error_does_not_drop_burst_in_poll_messages_with_signer() {
+        let alice = IdsMessageIdentity::generate().unwrap();
+        let bob = IdsMessageIdentity::generate().unwrap();
+        let alice_tok = vec![0xAA; 32];
+        let bob_tok = vec![0xBB; 32];
+
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(bob_tok),
+            bob,
+            "mailto:bob@example.com".into(),
+        );
+        let mut known = HashMap::new();
+        known.insert(
+            alice_tok.clone(),
+            DeviceTarget {
+                participant: "mailto:alice@example.com".into(),
+                push_token: alice_tok.clone(),
+                session_token: vec![1, 2, 3],
+                identity: alice.public_identity(),
+                ngm: None,
+                tetra: None,
+                capabilities: PeerCapabilities::default(),
+                linked_uris: vec![],
+            },
+        );
+
+        let madrid_hash = topic_sha1(TOPIC_MADRID);
+
+        // 1. Malformed c=100 missing 'P' and no MMCS offload pointers (e.g., sc + sP + e)
+        let missing_p_env = write_bplist(&BValue::Dict(vec![
+            ("U".into(), BValue::data(&[0x11; 16])),
+            ("c".into(), BValue::UInt(100)),
+            ("e".into(), BValue::UInt(1_700_000_000_000)),
+            ("sP".into(), BValue::str("mailto:alice@example.com")),
+            ("sc".into(), BValue::UInt(1)),
+        ]));
+
+        // 2. Malformed c=100 with corrupt Legacy Pair 'P' bytes
+        let bad_crypto_env = write_bplist(&BValue::Dict(vec![
+            ("E".into(), BValue::str("pair")),
+            ("P".into(), BValue::data(&[0xDE, 0xAD, 0xBE, 0xEF])),
+            ("U".into(), BValue::data(&[0x22; 16])),
+            ("c".into(), BValue::UInt(100)),
+            ("sP".into(), BValue::str("mailto:alice@example.com")),
+            ("t".into(), BValue::data(&alice_tok)),
+        ]));
+
+        // 3. Valid c=100 carrying BOTH `bid` and `x` `<FILE/>` attachment + U+FFFC in `t`
+        let att = AttachmentXml {
+            name: "clip.mov".into(),
+            mmcs_url: "https://p42-content.icloud.com/clip".into(),
+            mmcs_owner: "OWNER-42".into(),
+            signature: vec![0x81, 0x01, 0x02, 0x03],
+            decryption_key: [0x33; 32],
+            file_size: 4096,
+            uti_type: Some("com.apple.quicktime-movie".into()),
+            mime_type: Some("video/quicktime".into()),
+            ..Default::default()
+        };
+        let mut rich_msg = IMMessage::new_attachments(
+            vec![att.clone()],
+            Some("\u{fffc}Watch this!"),
+            vec![
+                "mailto:bob@example.com".into(),
+                "mailto:alice@example.com".into(),
+            ],
+            "mailto:alice@example.com".into(),
+        );
+        rich_msg.balloon_bundle_id = Some("com.apple.DigitalTouchBalloonProvider".into());
+        rich_msg.balloon_payload = Some(vec![0xCA, 0xFE]);
+        let inner = rich_msg.to_inner_payload().unwrap();
+        let sealed = pair_encrypt(&alice, &messenger.identity.public_identity(), &inner).unwrap();
+        let valid_msg_env = write_bplist(&BValue::Dict(vec![
+            ("D".into(), BValue::Bool(true)),
+            ("E".into(), BValue::str("pair")),
+            ("P".into(), BValue::data(&sealed)),
+            ("U".into(), BValue::data(&[0x33; 16])),
+            ("c".into(), BValue::UInt(100)),
+            ("e".into(), BValue::UInt(1_700_000_000_003)),
+            ("sP".into(), BValue::str("mailto:alice@example.com")),
+            ("t".into(), BValue::data(&alice_tok)),
+        ]));
+
+        // 4. Valid c=101 Delivered receipt
+        let delivered_env = write_bplist(&BValue::Dict(vec![
+            ("U".into(), BValue::data(&[0x44; 16])),
+            ("c".into(), BValue::UInt(101)),
+            ("sP".into(), BValue::str("mailto:alice@example.com")),
+        ]));
+
+        for (idx, payload) in [missing_p_env, bad_crypto_env, valid_msg_env, delivered_env]
+            .into_iter()
+            .enumerate()
+        {
+            messenger.pending_notifications.push_back(ApnsNotification {
+                topic_hash: madrid_hash.clone(),
+                payload,
+                message_id: (idx as u32 + 1).to_be_bytes().to_vec(),
+                token: vec![],
+            });
+        }
+
+        let events = messenger
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .expect("burst poll must not abort on malformed packets");
+        assert_eq!(events.len(), 4, "all 4 burst notifications must be drained");
+
+        match &events[0] {
+            ReceivedEvent::DecodeError {
+                command,
+                outer_keys,
+                error,
+            } => {
+                assert_eq!(*command, 100);
+                assert_eq!(outer_keys, &vec!["U", "c", "e", "sP", "sc"]);
+                assert!(error.contains("missing 'P'"), "unexpected error: {error}");
+                assert!(error.contains("outer_keys"), "error should record wire shape: {error}");
+                assert!(
+                    !error.contains("alice@example.com"),
+                    "DecodeError must never leak handles or secrets"
+                );
+            }
+            other => panic!("expected DecodeError for missing P, got {other:?}"),
+        }
+
+        match &events[1] {
+            ReceivedEvent::DecodeError {
+                command,
+                outer_keys,
+                ..
+            } => {
+                assert_eq!(*command, 100);
+                assert_eq!(outer_keys, &vec!["E", "P", "U", "c", "sP", "t"]);
+            }
+            other => panic!("expected DecodeError for corrupt P, got {other:?}"),
+        }
+
+        match &events[2] {
+            ReceivedEvent::Message { msg, sender, .. } => {
+                assert_eq!(sender, "mailto:alice@example.com");
+                assert_eq!(msg.text, "Watch this!");
+                assert_eq!(msg.attachments.len(), 1);
+                assert_eq!(msg.attachments[0].name, "clip.mov");
+                assert_eq!(
+                    msg.balloon_bundle_id.as_deref(),
+                    Some("com.apple.DigitalTouchBalloonProvider")
+                );
+                assert_eq!(msg.balloon_payload.as_deref(), Some(&[0xCA, 0xFE][..]));
+            }
+            other => panic!("expected valid Message after DecodeErrors, got {other:?}"),
+        }
+
+        assert!(matches!(events[3], ReceivedEvent::Delivered { .. }));
+    }
+
+    #[test]
+    fn offloaded_payload_key_detection_and_loopback_fetch_path() {
+        // 1. Top-level mR/mS/mO/mK (33-byte 0x00-prefixed key) + mL
+        let mut key33 = vec![0x00u8];
+        key33.extend_from_slice(&[0x77u8; 32]);
+        let mut d1 = plist::Dictionary::new();
+        d1.insert(
+            "mR".into(),
+            plist::Value::String("https://p10-content.icloud.com/obj".into()),
+        );
+        d1.insert("mS".into(), plist::Value::Data(vec![0x81, 0x10, 0x20]));
+        d1.insert("mO".into(), plist::Value::String("OWNER-1".into()));
+        d1.insert("mK".into(), plist::Value::Data(key33));
+        d1.insert("mL".into(), plist::Value::Integer(1024u64.into()));
+        let r1 = extract_offloaded_payload_ref(&d1).expect("mR/mS/mO/mK detected");
+        assert_eq!(r1.mmcs_url, "https://p10-content.icloud.com/obj");
+        assert_eq!(r1.mmcs_owner, "OWNER-1");
+        assert_eq!(r1.signature, vec![0x81, 0x10, 0x20]);
+        assert_eq!(r1.decryption_key, Some([0x77u8; 32]));
+        assert_eq!(r1.file_size, 1024);
+
+        // 2. Short keys u/s/o/k with hex strings
+        let mut d2 = plist::Dictionary::new();
+        d2.insert(
+            "u".into(),
+            plist::Value::String("https://p10-content.icloud.com/short".into()),
+        );
+        d2.insert("s".into(), plist::Value::String("81aabbcc".into()));
+        d2.insert("o".into(), plist::Value::String("OWNER-2".into()));
+        d2.insert("k".into(), plist::Value::String(hex::encode([0x44u8; 32])));
+        let r2 = extract_offloaded_payload_ref(&d2).expect("u/s/o/k detected");
+        assert_eq!(r2.signature, vec![0x81, 0xaa, 0xbb, 0xcc]);
+        assert_eq!(r2.decryption_key, Some([0x44u8; 32]));
+
+        // 3. Nested dict under `sc` with outer owner/key inheritance
+        let mut sub = plist::Dictionary::new();
+        sub.insert(
+            "u".into(),
+            plist::Value::String("https://p10-content.icloud.com/nested".into()),
+        );
+        sub.insert("s".into(), plist::Value::Data(vec![0x81, 0x99]));
+        let mut d3 = plist::Dictionary::new();
+        d3.insert("sc".into(), plist::Value::Dictionary(sub));
+        d3.insert("mO".into(), plist::Value::String("OUTER-OWNER".into()));
+        let r3 = extract_offloaded_payload_ref(&d3).expect("nested sc detected");
+        assert_eq!(r3.mmcs_owner, "OUTER-OWNER");
+        assert_eq!(r3.decryption_key, None);
+
+        // 4. Status integer 's' without MMCS URL must NOT false-match
+        let mut d4 = plist::Dictionary::new();
+        d4.insert("c".into(), plist::Value::Integer(100u64.into()));
+        d4.insert("s".into(), plist::Value::Integer(0u64.into()));
+        assert!(extract_offloaded_payload_ref(&d4).is_none());
+
+        // 5. End-to-end loopback fetch path through poll_messages_with_signer:
+        //    - AES-256-CTR offloaded c=100 (with mK)
+        //    - Raw offloaded c=100 (without mK)
+        //    - Failed 404 offloaded c=100 -> DecodeError (does NOT drop following receipt)
+        let alice = IdsMessageIdentity::generate().unwrap();
+        let bob = IdsMessageIdentity::generate().unwrap();
+        let alice_tok = vec![0xAA; 32];
+        let bob_tok = vec![0xBB; 32];
+
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(bob_tok),
+            bob,
+            "mailto:bob@example.com".into(),
+        );
+        messenger.set_mmcs_config(MmcsConfig {
+            allow_insecure_http: true,
+            ..MmcsConfig::default()
+        });
+        let mut known = HashMap::new();
+        known.insert(
+            alice_tok.clone(),
+            DeviceTarget {
+                participant: "mailto:alice@example.com".into(),
+                push_token: alice_tok.clone(),
+                session_token: vec![1, 2, 3],
+                identity: alice.public_identity(),
+                ngm: None,
+                tetra: None,
+                capabilities: PeerCapabilities::default(),
+                linked_uris: vec![],
+            },
+        );
+
+        let mmcs_key = [0x5Au8; 32];
+        let msg_ctr = IMMessage::new_text(
+            "oversized video payload",
+            vec!["mailto:bob@example.com".into(), "mailto:alice@example.com".into()],
+            "mailto:alice@example.com".into(),
+        );
+        let sealed_ctr = pair_encrypt(
+            &alice,
+            &messenger.identity.public_identity(),
+            &msg_ctr.to_inner_payload().unwrap(),
+        )
+        .unwrap();
+        let encrypted_blob = crate::mmcs::aes256_ctr_crypt(&mmcs_key, &[0u8; 16], &sealed_ctr);
+
+        let msg_raw = IMMessage::new_text(
+            "raw offloaded payload",
+            vec!["mailto:bob@example.com".into(), "mailto:alice@example.com".into()],
+            "mailto:alice@example.com".into(),
+        );
+        let sealed_raw = pair_encrypt(
+            &alice,
+            &messenger.identity.public_identity(),
+            &msg_raw.to_inner_payload().unwrap(),
+        )
+        .unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let enc_for_srv = encrypted_blob.clone();
+        let raw_for_srv = sealed_raw.clone();
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            // Each download tries POST .../authorizeGet (which gets 404) then GET direct URL.
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body): (&str, &[u8]) = if first_line.starts_with("GET /ok ") {
+                    ("200 OK", &enc_for_srv)
+                } else if first_line.starts_with("GET /raw ") {
+                    ("200 OK", &raw_for_srv)
+                } else {
+                    ("404 Not Found", b"not found")
+                };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+
+        let madrid_hash = topic_sha1(TOPIC_MADRID);
+        let env_ctr = write_bplist(&BValue::Dict(vec![
+            ("E".into(), BValue::str("pair")),
+            ("U".into(), BValue::data(&[0x51; 16])),
+            ("c".into(), BValue::UInt(100)),
+            ("mA".into(), BValue::str("TEST-TOKEN")),
+            ("mK".into(), BValue::data(&mmcs_key)),
+            ("mO".into(), BValue::str("OWNER-OK")),
+            ("mR".into(), BValue::str(&format!("http://127.0.0.1:{port}/ok"))),
+            ("mS".into(), BValue::data(&[0x81, 0xAA, 0xBB])),
+            ("sP".into(), BValue::str("mailto:alice@example.com")),
+            ("t".into(), BValue::data(&alice_tok)),
+        ]));
+        let env_raw = write_bplist(&BValue::Dict(vec![
+            ("E".into(), BValue::str("pair")),
+            ("U".into(), BValue::data(&[0x52; 16])),
+            ("c".into(), BValue::UInt(100)),
+            ("mA".into(), BValue::str("TEST-TOKEN")),
+            ("mO".into(), BValue::str("OWNER-RAW")),
+            ("mR".into(), BValue::str(&format!("http://127.0.0.1:{port}/raw"))),
+            ("mS".into(), BValue::data(&[0x81, 0xCC, 0xDD])),
+            ("sP".into(), BValue::str("mailto:alice@example.com")),
+            ("t".into(), BValue::data(&alice_tok)),
+        ]));
+        let env_404 = write_bplist(&BValue::Dict(vec![
+            ("E".into(), BValue::str("pair")),
+            ("U".into(), BValue::data(&[0x53; 16])),
+            ("c".into(), BValue::UInt(100)),
+            ("mA".into(), BValue::str("TEST-TOKEN")),
+            ("mO".into(), BValue::str("OWNER-404")),
+            ("mR".into(), BValue::str(&format!("http://127.0.0.1:{port}/missing"))),
+            ("mS".into(), BValue::data(&[0x81, 0xEE])),
+            ("sP".into(), BValue::str("mailto:alice@example.com")),
+            ("t".into(), BValue::data(&alice_tok)),
+        ]));
+        let env_after = write_bplist(&BValue::Dict(vec![
+            ("U".into(), BValue::data(&[0x54; 16])),
+            ("c".into(), BValue::UInt(101)),
+            ("sP".into(), BValue::str("mailto:alice@example.com")),
+        ]));
+
+        for (idx, payload) in [env_ctr, env_raw, env_404, env_after]
+            .into_iter()
+            .enumerate()
+        {
+            messenger.pending_notifications.push_back(ApnsNotification {
+                topic_hash: madrid_hash.clone(),
+                payload,
+                message_id: (idx as u32 + 10).to_be_bytes().to_vec(),
+                token: vec![],
+            });
+        }
+
+        let events = messenger
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .expect("offloaded burst poll succeeds");
+        srv.join().unwrap();
+        assert_eq!(events.len(), 4);
+
+        match &events[0] {
+            ReceivedEvent::Message { msg, .. } => {
+                assert_eq!(msg.text, "oversized video payload");
+            }
+            other => panic!("expected decrypted AES-CTR offloaded message, got {other:?}"),
+        }
+        match &events[1] {
+            ReceivedEvent::Message { msg, .. } => {
+                assert_eq!(msg.text, "raw offloaded payload");
+            }
+            other => panic!("expected decrypted raw offloaded message, got {other:?}"),
+        }
+        match &events[2] {
+            ReceivedEvent::DecodeError { command, error, .. } => {
+                assert_eq!(*command, 100);
+                assert!(error.contains("offloaded payload MMCS download failed"), "got: {error}");
+            }
+            other => panic!("expected DecodeError on 404 offload, got {other:?}"),
+        }
+        assert!(matches!(events[3], ReceivedEvent::Delivered { .. }));
     }
 }

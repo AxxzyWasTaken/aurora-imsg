@@ -828,15 +828,14 @@ fn slice_container_chunk<'a>(
     Ok(&container_bytes[offset..end])
 }
 
-/// Download a direct pre-authorized MMCS V1 URL and decrypt with AES-256-CTR (zero IV).
-pub fn download_v1_direct(
+/// Download raw bytes from a direct pre-authorized MMCS V1 URL without decrypting.
+pub fn download_raw_v1_direct(
     agent: &ureq::Agent,
     cfg: &crate::mmcs_upload::MmcsConfig,
     url: &str,
     mmcs_owner: &str,
     signature: &[u8],
     auth_token: &str,
-    decryption_key: &[u8; 32],
 ) -> Result<Vec<u8>> {
     validate_apple_mmcs_url(url, cfg.allow_insecure_http)?;
     let sig_hex = hex::encode_upper(signature);
@@ -854,17 +853,29 @@ pub fn download_v1_direct(
         .set("User-Agent", &cfg.user_agent)
         .call()
         .map_err(|e| IMessageError::Network(format!("MMCS V1 direct GET: {e}")))?;
-    let ciphertext = read_bounded(resp, MAX_MMCS_DOWNLOAD_BYTES)?;
+    read_bounded(resp, MAX_MMCS_DOWNLOAD_BYTES)
+}
+
+/// Download a direct pre-authorized MMCS V1 URL and decrypt with AES-256-CTR (zero IV).
+pub fn download_v1_direct(
+    agent: &ureq::Agent,
+    cfg: &crate::mmcs_upload::MmcsConfig,
+    url: &str,
+    mmcs_owner: &str,
+    signature: &[u8],
+    auth_token: &str,
+    decryption_key: &[u8; 32],
+) -> Result<Vec<u8>> {
+    let ciphertext = download_raw_v1_direct(agent, cfg, url, mmcs_owner, signature, auth_token)?;
     Ok(decrypt_v1_attachment(decryption_key, &ciphertext))
 }
 
-/// Download and decrypt a V1 MMCS attachment from an already-decoded
-/// [`mmcs_proto::AuthorizeGetResponse`].
-pub fn download_attachment_from_response(
+/// Download and assemble raw MMCS V1 bytes from an already-decoded
+/// [`mmcs_proto::AuthorizeGetResponse`] without applying AES-256-CTR decryption.
+pub fn download_raw_attachment_from_response(
     agent: &ureq::Agent,
     cfg: &crate::mmcs_upload::MmcsConfig,
     auth_resp: &mmcs_proto::AuthorizeGetResponse,
-    decryption_key: &[u8; 32],
 ) -> Result<Vec<u8>> {
     let body = auth_resp
         .body
@@ -876,7 +887,7 @@ pub fn download_attachment_from_response(
         .ok_or_else(|| IMessageError::Protocol("MMCS AuthorizeGetResponse has no references".into()))?;
 
     let mut container_cache: Vec<Option<Vec<u8>>> = vec![None; body.containers.len()];
-    let mut ciphertext = Vec::new();
+    let mut assembled = Vec::new();
     for cref in &refs.chunk_references {
         let cidx = cref.container_index as usize;
         let kidx = cref.chunk_index as usize;
@@ -895,15 +906,50 @@ pub fn download_attachment_from_response(
             IMessageError::Protocol(format!("MMCS chunk_index {kidx} out of range"))
         })?;
         let raw_chunk = slice_container_chunk(container_cache[cidx].as_ref().unwrap(), chunk_wrapper)?;
-        if ciphertext.len().saturating_add(raw_chunk.len()) > MAX_MMCS_DOWNLOAD_BYTES {
+        if assembled.len().saturating_add(raw_chunk.len()) > MAX_MMCS_DOWNLOAD_BYTES {
             return Err(IMessageError::Protocol(
                 "MMCS V1 assembled attachment exceeds size limit".into(),
             ));
         }
-        ciphertext.extend_from_slice(raw_chunk);
+        assembled.extend_from_slice(raw_chunk);
     }
 
+    Ok(assembled)
+}
+
+/// Download and decrypt a V1 MMCS attachment from an already-decoded
+/// [`mmcs_proto::AuthorizeGetResponse`].
+pub fn download_attachment_from_response(
+    agent: &ureq::Agent,
+    cfg: &crate::mmcs_upload::MmcsConfig,
+    auth_resp: &mmcs_proto::AuthorizeGetResponse,
+    decryption_key: &[u8; 32],
+) -> Result<Vec<u8>> {
+    let ciphertext = download_raw_attachment_from_response(agent, cfg, auth_resp)?;
     Ok(decrypt_v1_attachment(decryption_key, &ciphertext))
+}
+
+/// Download and assemble raw iMessage V1 MMCS bytes (`AuthorizeGet` + chunk assembly,
+/// falling back to direct GET) without applying AES-256-CTR decryption.
+pub fn download_raw_attachment(
+    agent: &ureq::Agent,
+    cfg: &crate::mmcs_upload::MmcsConfig,
+    mmcs_url: &str,
+    mmcs_owner: &str,
+    signature: &[u8],
+    auth_token: &str,
+) -> Result<Vec<u8>> {
+    validate_apple_mmcs_url(mmcs_url, cfg.allow_insecure_http)?;
+    let auth_resp = match authorize_get(agent, cfg, mmcs_url, mmcs_owner, signature, auth_token, 81)
+    {
+        Ok(r) => r,
+        Err(_) => {
+            return download_raw_v1_direct(
+                agent, cfg, mmcs_url, mmcs_owner, signature, auth_token,
+            );
+        }
+    };
+    download_raw_attachment_from_response(agent, cfg, &auth_resp)
 }
 
 /// Download and decrypt an iMessage V1 MMCS attachment (`AuthorizeGet` + chunk assembly
@@ -918,23 +964,8 @@ pub fn download_attachment(
     auth_token: &str,
     decryption_key: &[u8; 32],
 ) -> Result<Vec<u8>> {
-    validate_apple_mmcs_url(mmcs_url, cfg.allow_insecure_http)?;
-    let auth_resp = match authorize_get(agent, cfg, mmcs_url, mmcs_owner, signature, auth_token, 81)
-    {
-        Ok(r) => r,
-        Err(_) => {
-            return download_v1_direct(
-                agent,
-                cfg,
-                mmcs_url,
-                mmcs_owner,
-                signature,
-                auth_token,
-                decryption_key,
-            );
-        }
-    };
-    download_attachment_from_response(agent, cfg, &auth_resp, decryption_key)
+    let ciphertext = download_raw_attachment(agent, cfg, mmcs_url, mmcs_owner, signature, auth_token)?;
+    Ok(decrypt_v1_attachment(decryption_key, &ciphertext))
 }
 
 /// Download and decrypt an MMCS V2 attachment using its encrypted chunk manifest

@@ -47,6 +47,19 @@ pub struct MmcsConfig {
     pub allow_insecure_http: bool,
 }
 
+impl Default for MmcsConfig {
+    fn default() -> Self {
+        let dev = crate::ids::DeviceIdentity::default_mac();
+        let mini_ua = dev.user_agent();
+        Self {
+            mme_client_info: dev.client_info(),
+            user_agent: format!("IMTransferAgent/1000 {mini_ua}"),
+            mini_ua,
+            allow_insecure_http: false,
+        }
+    }
+}
+
 /// One 5 MiB encrypted V1 chunk and its derived MMCS signature/key metadata.
 #[derive(Clone, Debug)]
 pub struct PreparedChunk {

@@ -846,26 +846,36 @@ pub fn project_message_record_into_store(
         }
     }
 
-    // Enrich any attachments parsed from `cm` / `attachments` fields too.
+    // Enrich any attachments parsed from `cm` / `attachments` fields too,
+    // upgrading `has_cloud_asset` and `mmcs_url` when iCloud quota-recovery uploaded assets.
     for att in &mut attachments {
-        if att.mmcs_url.is_none() {
+        if att.mmcs_url.is_none() || att.has_cloud_asset != Some(true) {
             if let Some(indexed) = store.lookup_cloud_attachment(&att.guid) {
-                if att.filename.is_none() {
+                let upgrading =
+                    att.has_cloud_asset != Some(true) && indexed.has_cloud_asset == Some(true);
+                if att.filename.is_none() || (upgrading && indexed.filename.is_some()) {
                     att.filename = indexed.filename.clone();
                 }
-                if att.mime_type.is_none() {
+                if att.mime_type.is_none() || (upgrading && indexed.mime_type.is_some()) {
                     att.mime_type = indexed.mime_type.clone();
                 }
-                if att.uti.is_none() {
+                if att.uti.is_none() || (upgrading && indexed.uti.is_some()) {
                     att.uti = indexed.uti.clone();
                 }
-                if att.size.is_none() {
+                if att.size.is_none()
+                    || (indexed.size.is_some_and(|s| s > 0)
+                        && (att.size == Some(0) || upgrading))
+                {
                     att.size = indexed.size;
                 }
-                if att.has_cloud_asset.is_none() {
+                if (att.has_cloud_asset.is_none() && indexed.has_cloud_asset.is_some())
+                    || upgrading
+                {
                     att.has_cloud_asset = indexed.has_cloud_asset;
                 }
-                att.mmcs_url = indexed.mmcs_url.clone();
+                if att.mmcs_url.is_none() || (upgrading && indexed.mmcs_url.is_some()) {
+                    att.mmcs_url = indexed.mmcs_url.clone();
+                }
             }
         }
     }

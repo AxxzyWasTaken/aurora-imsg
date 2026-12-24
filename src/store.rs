@@ -379,8 +379,8 @@ impl LocalStore {
                         filename: Some(a.name.clone()),
                         mime_type: a.mime_type.clone(),
                         uti: a.uti_type.clone(),
-                        mmcs_url: Some(a.mmcs_url.clone()),
-                        mmcs_owner: Some(a.mmcs_owner.clone()),
+                        mmcs_url: (!a.mmcs_url.is_empty()).then(|| a.mmcs_url.clone()),
+                        mmcs_owner: (!a.mmcs_owner.is_empty()).then(|| a.mmcs_owner.clone()),
                         size: Some(a.file_size),
                         local_path: None,
                         mmcs_signature_hex: if a.signature.is_empty() {
@@ -413,6 +413,11 @@ impl LocalStore {
                     effect_id: msg.effect.clone(),
                     is_audio_message: msg.is_audio_message,
                     attachments,
+                    balloon_bundle_id: msg.balloon_bundle_id.clone(),
+                    balloon_payload_b64: msg
+                        .balloon_payload
+                        .as_ref()
+                        .map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
                     ..Default::default()
                 };
                 self.upsert_message(stored);
@@ -547,6 +552,78 @@ impl LocalStore {
                 }
                 false
             }
+            ReceivedEvent::Balloon { payload, meta } => {
+                let Some(uuid) = meta.uuid.as_ref().filter(|u| !u.trim().is_empty()) else {
+                    return false;
+                };
+                let sender = meta.sender.clone().unwrap_or_default();
+                let chat_id = if payload.participants.len() > 2 {
+                    payload
+                        .sender_guid
+                        .clone()
+                        .filter(|g| !g.is_empty())
+                        .unwrap_or_else(|| sender.clone())
+                } else {
+                    sender.clone()
+                };
+                let parsed_atts = payload.attachments();
+                let attachments = parsed_atts
+                    .iter()
+                    .map(|a| StoredAttachment {
+                        guid: a.name.clone(),
+                        filename: Some(a.name.clone()),
+                        mime_type: a.mime_type.clone(),
+                        uti: a.uti_type.clone(),
+                        mmcs_url: (!a.mmcs_url.is_empty()).then(|| a.mmcs_url.clone()),
+                        mmcs_owner: (!a.mmcs_owner.is_empty()).then(|| a.mmcs_owner.clone()),
+                        size: Some(a.file_size),
+                        local_path: None,
+                        mmcs_signature_hex: if a.signature.is_empty() {
+                            None
+                        } else {
+                            Some(hex::encode(&a.signature))
+                        },
+                        decryption_key_hex: if a.decryption_key == [0u8; 32] {
+                            None
+                        } else {
+                            Some(hex::encode(a.decryption_key))
+                        },
+                        has_cloud_asset: None,
+                    })
+                    .collect::<Vec<_>>();
+                let text = if !attachments.is_empty() && payload.text.contains('\u{fffc}') {
+                    let cleaned = payload.text.replace('\u{fffc}', "");
+                    let trimmed = cleaned.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                } else if payload.text.is_empty() {
+                    None
+                } else {
+                    Some(payload.text.clone())
+                };
+                let stored = StoredMessage {
+                    guid: uuid.to_uppercase(),
+                    chat_id: chat_id.clone(),
+                    sender,
+                    text,
+                    timestamp_ns: meta.timestamp_ns,
+                    is_from_me: false,
+                    verified: meta.verified,
+                    attachments,
+                    balloon_bundle_id: Some(payload.app.bundle_id.clone()),
+                    balloon_payload_b64: payload
+                        .balloon_part
+                        .as_ref()
+                        .map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+                    ..Default::default()
+                };
+                self.upsert_message(stored);
+                if let Some(name) = &payload.group_name {
+                    if let Some(conv) = self.data.conversations.get_mut(&chat_id) {
+                        conv.display_name = Some(name.clone());
+                    }
+                }
+                true
+            }
             ReceivedEvent::Played { uuid, sender, .. } => {
                 if let Some(u) = uuid {
                     if let Some(m) = self.data.messages.get_mut(&u.to_uppercase()) {
@@ -559,6 +636,7 @@ impl LocalStore {
                 }
                 false
             }
+            ReceivedEvent::DecodeError { .. } => false,
             _ => false,
         }
     }
@@ -725,6 +803,11 @@ impl LocalStore {
     /// Index an `attachmentManateeZone` record by its attachment GUID (`aguid`) so
     /// message records referencing that transfer GUID resolve filename, MIME type,
     /// size, and CloudKit download locator (`cloudkit:attachmentManateeZone:<record_name>`).
+    ///
+    /// Upgrades `has_cloud_asset` monotonically (`None` / `Some(false)` -> `Some(true)`)
+    /// along with refreshed `mmcs_url` and metadata when iCloud quota-recovery uploads
+    /// previously metadata-only records, without ever downgrading `Some(true)` back to
+    /// `Some(false)`.
     pub fn upsert_cloud_attachment(&mut self, att: StoredAttachment) {
         let key = att.guid.trim().to_uppercase();
         if key.is_empty() {
@@ -732,14 +815,18 @@ impl LocalStore {
         }
         // Also index stripped suffix if key has `at_N_` prefix (e.g. `at_0_<UUID>` -> `<UUID>`).
         let stripped = strip_attachment_part_prefix(&key).to_string();
-        self.data.cloud_attachments.insert(key.clone(), att.clone());
+        match self.data.cloud_attachments.get_mut(&key) {
+            Some(existing) => {
+                merge_cloud_attachment_index_entry(existing, &att);
+            }
+            None => {
+                self.data.cloud_attachments.insert(key.clone(), att.clone());
+            }
+        }
         if stripped != key && !stripped.is_empty() {
             match self.data.cloud_attachments.get_mut(&stripped) {
                 Some(existing) => {
-                    // Refresh stale stripped alias whenever richer metadata arrives.
-                    if existing.has_cloud_asset != Some(true) || att.has_cloud_asset == Some(true) {
-                        *existing = att;
-                    }
+                    merge_cloud_attachment_index_entry(existing, &att);
                 }
                 None => {
                     self.data.cloud_attachments.insert(stripped, att);
@@ -808,51 +895,28 @@ impl LocalStore {
                     .get(&key)
                     .or_else(|| index.get(strip_attachment_part_prefix(&key)));
                 if let Some(meta) = found {
-                    let mut changed = false;
-                    if att.filename.is_none() && meta.filename.is_some() {
-                        att.filename = meta.filename.clone();
-                        changed = true;
-                    }
-                    if att.mime_type.is_none() && meta.mime_type.is_some() {
-                        att.mime_type = meta.mime_type.clone();
-                        changed = true;
-                    }
-                    if att.uti.is_none() && meta.uti.is_some() {
-                        att.uti = meta.uti.clone();
-                        changed = true;
-                    }
-                    if att.size.is_none() && meta.size.is_some() {
-                        att.size = meta.size;
-                        changed = true;
-                    }
-                    if att.mmcs_url.is_none() && meta.mmcs_url.is_some() {
-                        att.mmcs_url = meta.mmcs_url.clone();
-                        changed = true;
-                    }
-                    if (att.has_cloud_asset.is_none() && meta.has_cloud_asset.is_some())
-                        || (att.has_cloud_asset != Some(true) && meta.has_cloud_asset == Some(true))
-                    {
-                        att.has_cloud_asset = meta.has_cloud_asset;
-                        changed = true;
-                    }
-                    if changed {
+                    if upgrade_attachment_from_cloud(att, meta) {
                         enriched += 1;
                     }
                 }
             }
 
-            // Attach `at_<part>_<MSG_GUID>` CloudKit records directly onto their owning message.
+            // Attach `at_<part>_<MSG_GUID>` CloudKit records directly onto their owning message,
+            // upgrading already-linked entries when quota-recovery flips `has_cloud_asset` to `Some(true)`.
             let msg_key = msg.guid.trim().to_uppercase();
             if let Some(cloud_atts) = by_msg_guid.get(&msg_key) {
                 for meta in cloud_atts {
                     let meta_key = meta.guid.trim().to_uppercase();
-                    let already_present = msg.attachments.iter().any(|existing| {
+                    if let Some(existing) = msg.attachments.iter_mut().find(|existing| {
                         let ek = existing.guid.trim().to_uppercase();
                         ek == meta_key
                             || (cloud_atts.len() == 1
                                 && strip_attachment_part_prefix(&ek) == msg_key)
-                    });
-                    if !already_present {
+                    }) {
+                        if upgrade_attachment_from_cloud(existing, meta) {
+                            enriched += 1;
+                        }
+                    } else {
                         msg.attachments.push(meta.clone());
                         enriched += 1;
                     }
@@ -1053,15 +1117,45 @@ impl LocalStore {
                     .iter()
                     .find(|a| a.guid.eq_ignore_ascii_case(&att.guid))
                 {
-                    if att.local_path.is_none() {
-                        att.local_path = old_att.local_path.clone();
+                    let mut merged = old_att.clone();
+                    upgrade_attachment_from_cloud(&mut merged, att);
+                    // When both old and incoming carry a cloud asset, prefer incoming refreshed fields.
+                    if old_att.has_cloud_asset == Some(true) && att.has_cloud_asset == Some(true) {
+                        if att.mmcs_url.is_some() && merged.mmcs_signature_hex.is_none() {
+                            merged.mmcs_url = att.mmcs_url.clone();
+                        }
+                        if att.filename.is_some() {
+                            merged.filename = att.filename.clone();
+                        }
+                        if att.mime_type.is_some() {
+                            merged.mime_type = att.mime_type.clone();
+                        }
+                        if att.uti.is_some() {
+                            merged.uti = att.uti.clone();
+                        }
+                        if att.size.is_some_and(|s| s > 0) {
+                            merged.size = att.size;
+                        }
                     }
-                    if att.mmcs_url.is_none() {
-                        att.mmcs_url = old_att.mmcs_url.clone();
+                    if merged.local_path.is_none() {
+                        merged.local_path = att.local_path.clone();
                     }
-                    if att.mmcs_owner.is_none() {
-                        att.mmcs_owner = old_att.mmcs_owner.clone();
+                    if merged.mmcs_signature_hex.is_none() {
+                        merged.mmcs_signature_hex = att.mmcs_signature_hex.clone();
                     }
+                    if merged.decryption_key_hex.is_none() {
+                        merged.decryption_key_hex = att.decryption_key_hex.clone();
+                    }
+                    *att = merged;
+                }
+            }
+            for old_att in &existing.attachments {
+                if !msg
+                    .attachments
+                    .iter()
+                    .any(|a| a.guid.eq_ignore_ascii_case(&old_att.guid))
+                {
+                    msg.attachments.push(old_att.clone());
                 }
             }
         }
@@ -1248,6 +1342,125 @@ fn push_reaction_dedup(list: &mut Vec<StoredReaction>, reaction: StoredReaction)
     } else {
         false
     }
+}
+
+/// Merge an incoming `attachmentManateeZone` record into an existing index entry,
+/// upgrading `has_cloud_asset` monotonically (`None`/`Some(false)` -> `Some(true)`)
+/// and refreshing `mmcs_url` + metadata while never downgrading `Some(true)`.
+fn merge_cloud_attachment_index_entry(
+    existing: &mut StoredAttachment,
+    incoming: &StoredAttachment,
+) {
+    let upgrading = existing.has_cloud_asset != Some(true) && incoming.has_cloud_asset == Some(true);
+    let both_have_asset =
+        existing.has_cloud_asset == Some(true) && incoming.has_cloud_asset == Some(true);
+    let neither_has_asset =
+        existing.has_cloud_asset != Some(true) && incoming.has_cloud_asset != Some(true);
+
+    if upgrading || (existing.has_cloud_asset.is_none() && incoming.has_cloud_asset.is_some()) {
+        existing.has_cloud_asset = incoming.has_cloud_asset;
+    }
+
+    let prefer_incoming = upgrading || both_have_asset || neither_has_asset;
+
+    if incoming.mmcs_url.is_some() && (prefer_incoming || existing.mmcs_url.is_none()) {
+        existing.mmcs_url = incoming.mmcs_url.clone();
+    }
+    if incoming.mmcs_owner.is_some() && (prefer_incoming || existing.mmcs_owner.is_none()) {
+        existing.mmcs_owner = incoming.mmcs_owner.clone();
+    }
+    if incoming.filename.is_some() && (prefer_incoming || existing.filename.is_none()) {
+        existing.filename = incoming.filename.clone();
+    }
+    if incoming.mime_type.is_some() && (prefer_incoming || existing.mime_type.is_none()) {
+        existing.mime_type = incoming.mime_type.clone();
+    }
+    if incoming.uti.is_some() && (prefer_incoming || existing.uti.is_none()) {
+        existing.uti = incoming.uti.clone();
+    }
+    if let Some(sz) = incoming.size {
+        if existing.size.is_none()
+            || (sz > 0 && (prefer_incoming || existing.size == Some(0)))
+        {
+            existing.size = Some(sz);
+        }
+    }
+    if existing.local_path.is_none() && incoming.local_path.is_some() {
+        existing.local_path = incoming.local_path.clone();
+    }
+    if existing.mmcs_signature_hex.is_none() && incoming.mmcs_signature_hex.is_some() {
+        existing.mmcs_signature_hex = incoming.mmcs_signature_hex.clone();
+    }
+    if existing.decryption_key_hex.is_none() && incoming.decryption_key_hex.is_some() {
+        existing.decryption_key_hex = incoming.decryption_key_hex.clone();
+    }
+}
+
+/// Propagate `cloud_attachments` metadata onto a message's `StoredAttachment`,
+/// upgrading `has_cloud_asset: None | Some(false) -> Some(true)` along with
+/// updated `mmcs_url`, `filename`, `mime_type`, `uti`, and `size` while
+/// preserving any existing `local_path` and live APNs MMCS descriptors.
+fn upgrade_attachment_from_cloud(att: &mut StoredAttachment, meta: &StoredAttachment) -> bool {
+    let mut changed = false;
+    let upgrading_to_cloud_asset =
+        att.has_cloud_asset != Some(true) && meta.has_cloud_asset == Some(true);
+    let existing_has_live_mmcs = att.mmcs_signature_hex.is_some();
+
+    if (att.has_cloud_asset.is_none() && meta.has_cloud_asset.is_some())
+        || upgrading_to_cloud_asset
+    {
+        att.has_cloud_asset = meta.has_cloud_asset;
+        changed = true;
+    }
+
+    if meta.filename.is_some()
+        && (att.filename.is_none() || (upgrading_to_cloud_asset && att.filename != meta.filename))
+    {
+        att.filename = meta.filename.clone();
+        changed = true;
+    }
+    if meta.mime_type.is_some()
+        && (att.mime_type.is_none()
+            || (upgrading_to_cloud_asset && att.mime_type != meta.mime_type))
+    {
+        att.mime_type = meta.mime_type.clone();
+        changed = true;
+    }
+    if meta.uti.is_some()
+        && (att.uti.is_none() || (upgrading_to_cloud_asset && att.uti != meta.uti))
+    {
+        att.uti = meta.uti.clone();
+        changed = true;
+    }
+    if let Some(meta_size) = meta.size {
+        let should_update_size = att.size.is_none()
+            || (meta_size > 0
+                && (att.size == Some(0)
+                    || (upgrading_to_cloud_asset && att.size != Some(meta_size))));
+        if should_update_size {
+            att.size = Some(meta_size);
+            changed = true;
+        }
+    }
+    if meta.mmcs_url.is_some() {
+        let can_replace_url = att.mmcs_url.is_none()
+            || (upgrading_to_cloud_asset
+                && !existing_has_live_mmcs
+                && att.mmcs_url != meta.mmcs_url);
+        if can_replace_url {
+            att.mmcs_url = meta.mmcs_url.clone();
+            changed = true;
+        }
+    }
+    if att.mmcs_owner.is_none() && meta.mmcs_owner.is_some() {
+        att.mmcs_owner = meta.mmcs_owner.clone();
+        changed = true;
+    }
+    if att.local_path.is_none() && meta.local_path.is_some() {
+        att.local_path = meta.local_path.clone();
+        changed = true;
+    }
+    changed
 }
 
 /// Strip Apple's `at_N_` prefix from an attachment transfer GUID (`at_0_<UUID>` -> `<UUID>`).
@@ -1537,6 +1750,171 @@ mod tests {
         assert!(reloaded.delete_conversation("tel:+14155550100"));
         assert!(reloaded.messages_for_chat("tel:+14155550100").is_empty());
         assert_eq!(reloaded.message_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quota_recovery_upgrades_cloud_attachment_and_ignores_decode_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "imsg-localstore-quota-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = LocalStore::open(&dir).unwrap();
+
+        // DecodeError is cleanly ignored and does not mutate store.
+        assert!(!store.apply_event(&ReceivedEvent::DecodeError {
+            command: 100,
+            outer_keys: vec!["c".into(), "sc".into()],
+            error: "c=100 missing 'P'".into(),
+        }));
+        assert_eq!(store.message_count(), 0);
+
+        // 1. Initial quota-exhausted sync: attachment record has has_cloud_asset = Some(false)
+        //    and already populates mmcs_url with the metadata-only record locator.
+        store.upsert_cloud_attachment(StoredAttachment {
+            guid: "at_0_MSG-QUOTA-1".into(),
+            filename: Some("clip.mov".into()),
+            mime_type: None,
+            uti: None,
+            mmcs_url: Some("cloudkit:attachmentManateeZone:OLD-EMPTY-REC".into()),
+            size: Some(0),
+            has_cloud_asset: Some(false),
+            ..Default::default()
+        });
+        store.merge_cloud_message(StoredMessage {
+            guid: "MSG-QUOTA-1".into(),
+            chat_id: "tel:+14155550100".into(),
+            sender: "tel:+14155550100".into(),
+            text: Some("\u{fffc}".into()),
+            timestamp_ns: Some(1000),
+            attachments: vec![StoredAttachment {
+                guid: "at_0_MSG-QUOTA-1".into(),
+                filename: Some("clip.mov".into()),
+                mmcs_url: Some("cloudkit:attachmentManateeZone:OLD-EMPTY-REC".into()),
+                size: Some(0),
+                local_path: Some("/cache/local-clip.mov".into()),
+                has_cloud_asset: Some(false),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        store.link_all_cloud_attachments();
+        let before = &store.get_message("MSG-QUOTA-1").unwrap().attachments[0];
+        assert_eq!(before.has_cloud_asset, Some(false));
+        assert_eq!(
+            before.mmcs_url.as_deref(),
+            Some("cloudkit:attachmentManateeZone:OLD-EMPTY-REC")
+        );
+
+        // 2. User upgrades iCloud storage -> incremental sync delivers updated record
+        //    with has_cloud_asset = Some(true), refreshed mmcs_url, mime_type, uti, and size!
+        store.upsert_cloud_attachment(StoredAttachment {
+            guid: "at_0_MSG-QUOTA-1".into(),
+            filename: Some("clip.mov".into()),
+            mime_type: Some("video/quicktime".into()),
+            uti: Some("com.apple.quicktime-movie".into()),
+            mmcs_url: Some("cloudkit:attachmentManateeZone:NEW-UPLOADED-REC".into()),
+            size: Some(9_876_543),
+            has_cloud_asset: Some(true),
+            ..Default::default()
+        });
+        let enriched = store.link_all_cloud_attachments();
+        assert!(enriched >= 1, "link_all_cloud_attachments must propagate quota upgrade");
+
+        let after = &store.get_message("MSG-QUOTA-1").unwrap().attachments[0];
+        assert_eq!(after.has_cloud_asset, Some(true));
+        assert_eq!(
+            after.mmcs_url.as_deref(),
+            Some("cloudkit:attachmentManateeZone:NEW-UPLOADED-REC")
+        );
+        assert_eq!(after.mime_type.as_deref(), Some("video/quicktime"));
+        assert_eq!(after.uti.as_deref(), Some("com.apple.quicktime-movie"));
+        assert_eq!(after.size, Some(9_876_543));
+        assert_eq!(
+            after.local_path.as_deref(),
+            Some("/cache/local-clip.mov"),
+            "existing local_path must be preserved"
+        );
+
+        // 3. Stale metadata-only record must NEVER downgrade Some(true) back to Some(false).
+        store.upsert_cloud_attachment(StoredAttachment {
+            guid: "at_0_MSG-QUOTA-1".into(),
+            mmcs_url: Some("cloudkit:attachmentManateeZone:STALE-EMPTY".into()),
+            has_cloud_asset: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(
+            store.lookup_cloud_attachment("at_0_MSG-QUOTA-1").unwrap().has_cloud_asset,
+            Some(true)
+        );
+        assert_eq!(
+            store
+                .lookup_cloud_attachment("MSG-QUOTA-1")
+                .unwrap()
+                .mmcs_url
+                .as_deref(),
+            Some("cloudkit:attachmentManateeZone:NEW-UPLOADED-REC")
+        );
+
+        // 4. merge_cloud_message upgrades Some(false) -> Some(true) while preserving local_path,
+        //    and never downgrades Some(true) when a later message update has None/Some(false).
+        store.merge_cloud_message(StoredMessage {
+            guid: "MSG-QUOTA-2".into(),
+            chat_id: "tel:+14155550100".into(),
+            sender: "tel:+14155550100".into(),
+            attachments: vec![StoredAttachment {
+                guid: "AT_0_MSG-QUOTA-2".into(),
+                mmcs_url: Some("cloudkit:attachmentManateeZone:Q2-OLD".into()),
+                local_path: Some("/cache/q2.heic".into()),
+                has_cloud_asset: Some(false),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        store.merge_cloud_message(StoredMessage {
+            guid: "MSG-QUOTA-2".into(),
+            chat_id: "tel:+14155550100".into(),
+            sender: "tel:+14155550100".into(),
+            attachments: vec![StoredAttachment {
+                guid: "AT_0_MSG-QUOTA-2".into(),
+                filename: Some("photo.heic".into()),
+                mmcs_url: Some("cloudkit:attachmentManateeZone:Q2-NEW".into()),
+                size: Some(250_000),
+                has_cloud_asset: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let q2 = &store.get_message("MSG-QUOTA-2").unwrap().attachments[0];
+        assert_eq!(q2.has_cloud_asset, Some(true));
+        assert_eq!(
+            q2.mmcs_url.as_deref(),
+            Some("cloudkit:attachmentManateeZone:Q2-NEW")
+        );
+        assert_eq!(q2.local_path.as_deref(), Some("/cache/q2.heic"));
+        assert_eq!(q2.size, Some(250_000));
+
+        // Later message merge with has_cloud_asset: None preserves Some(true) and local_path.
+        store.merge_cloud_message(StoredMessage {
+            guid: "MSG-QUOTA-2".into(),
+            chat_id: "tel:+14155550100".into(),
+            sender: "tel:+14155550100".into(),
+            attachments: vec![StoredAttachment {
+                guid: "AT_0_MSG-QUOTA-2".into(),
+                has_cloud_asset: None,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let q2_after = &store.get_message("MSG-QUOTA-2").unwrap().attachments[0];
+        assert_eq!(q2_after.has_cloud_asset, Some(true));
+        assert_eq!(
+            q2_after.mmcs_url.as_deref(),
+            Some("cloudkit:attachmentManateeZone:Q2-NEW")
+        );
+        assert_eq!(q2_after.local_path.as_deref(), Some("/cache/q2.heic"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1064,11 +1064,48 @@ fn xml_escape(s: &str) -> String {
 }
 
 fn xml_unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let max_end = (i + 16).min(bytes.len());
+            if let Some(rel_semi) = bytes[i + 1..max_end].iter().position(|&b| b == b';') {
+                let entity = &s[i + 1..i + 1 + rel_semi];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .filter(|&cp| cp != 0)
+                            .and_then(char::from_u32)
+                    }
+                    _ if entity.starts_with('#') => entity[1..]
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&cp| cp != 0)
+                        .and_then(char::from_u32),
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i = i + 1 + rel_semi + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Render one or more [`AttachmentXml`] entries (plus optional caption text)
@@ -1130,23 +1167,95 @@ pub fn render_attachment_xml(attachments: &[AttachmentXml], caption: Option<&str
     out
 }
 
+/// Locate the next `<FILE` tag (case-insensitive) followed by whitespace, `/`, or `>`.
+fn find_file_tag_start(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i + 5 <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1..i + 5].eq_ignore_ascii_case(b"FILE")
+        {
+            let next = bytes.get(i + 5).copied();
+            if next.is_none_or(|b| b.is_ascii_whitespace() || b == b'/' || b == b'>') {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Find the closing `>` of an XML tag, ignoring any `>` inside single- or double-quoted attributes.
+fn find_tag_end_quote_aware(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Some(i),
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+fn parse_u64_attr(s: &str) -> Option<u64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = trimmed.parse::<u64>() {
+        return Some(v);
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= u64::MAX as f64)
+        .map(|v| v.round() as u64)
+}
+
+fn decode_hex_attr(s: &str) -> Option<Vec<u8>> {
+    let trimmed = s.trim();
+    let clean = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if clean.is_empty() {
+        return None;
+    }
+    hex::decode(clean).ok()
+}
+
 /// Extract all `<FILE .../>` attachment elements from an iMessage `x` XML string.
 pub fn parse_attachments_xml(xml: &str) -> Vec<AttachmentXml> {
     let mut out = Vec::new();
     let mut rest = xml;
-    while let Some(start) = rest.find("<FILE") {
+    while let Some(start) = find_file_tag_start(rest) {
         rest = &rest[start + 5..];
-        let Some(end) = rest.find('>') else { break };
-        let tag_body = rest[..end].trim_end_matches('/');
+        let Some(end) = find_tag_end_quote_aware(rest) else {
+            break;
+        };
+        let tag_body = rest[..end].trim_end().trim_end_matches('/').trim_end();
         rest = &rest[end + 1..];
 
         let attrs = parse_xml_attrs(tag_body);
         let get = |k: &str| attrs.get(k).cloned();
-        let sig_bytes = get("mmcs-signature-hex")
-            .and_then(|s| hex::decode(s.trim()).ok())
+        let get_nonempty = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|k| attrs.get(*k).filter(|v| !v.is_empty()).cloned())
+        };
+        let sig_bytes = get_nonempty(&["mmcs-signature-hex", "mmcs_signature_hex", "mmcs-signature"])
+            .and_then(|s| decode_hex_attr(&s))
             .unwrap_or_default();
-        let dec_key = get("decryption-key")
-            .and_then(|s| hex::decode(s.trim()).ok())
+        let dec_key = get_nonempty(&["decryption-key", "decryption_key"])
+            .and_then(|s| decode_hex_attr(&s))
             .and_then(|b| {
                 if b.len() == 32 {
                     <[u8; 32]>::try_from(b.as_slice()).ok()
@@ -1158,27 +1267,41 @@ pub fn parse_attachments_xml(xml: &str) -> Vec<AttachmentXml> {
             })
             .unwrap_or([0u8; 32]);
 
+        let parsed_sizes: Vec<u64> = ["datasize", "file-size", "file_size"]
+            .iter()
+            .filter_map(|k| attrs.get(*k).and_then(|s| parse_u64_attr(s)))
+            .collect();
+        let file_size = parsed_sizes
+            .iter()
+            .copied()
+            .find(|&n| n > 0)
+            .or_else(|| parsed_sizes.first().copied())
+            .unwrap_or(0);
+
         out.push(AttachmentXml {
-            name: get("name").unwrap_or_default(),
-            mmcs_url: get("mmcs-url").unwrap_or_default(),
-            mmcs_owner: get("mmcs-owner").unwrap_or_default(),
+            name: get("name")
+                .or_else(|| get("filename"))
+                .unwrap_or_default(),
+            mmcs_url: get_nonempty(&["mmcs-url", "mmcs_url"]).unwrap_or_default(),
+            mmcs_owner: get_nonempty(&["mmcs-owner", "mmcs_owner"]).unwrap_or_default(),
             signature: sig_bytes,
             decryption_key: dec_key,
-            file_size: get("datasize")
-                .or_else(|| get("file-size"))
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0),
-            uti_type: get("uti-type"),
-            mime_type: get("mime-type"),
-            width: get("width").and_then(|s| s.parse::<u64>().ok()),
-            height: get("height").and_then(|s| s.parse::<u64>().ok()),
-            is_inline: get("inline-file")
-                .or_else(|| get("inline"))
+            file_size,
+            uti_type: get_nonempty(&["uti-type", "uti_type"]),
+            mime_type: get_nonempty(&["mime-type", "mime_type"]),
+            width: get("width").and_then(|s| parse_u64_attr(&s)),
+            height: get("height").and_then(|s| parse_u64_attr(&s)),
+            is_inline: get_nonempty(&["inline-file", "inline_file", "inline"])
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
-            audio_transcription: get("audio-transcription"),
-            iris: get("iris"),
-            genmoji: get("emoji-image-id"),
-            sticker: get("sticker-hash"),
+            audio_transcription: get_nonempty(&["audio-transcription", "audio_transcription"]),
+            iris: get_nonempty(&["iris"]),
+            genmoji: get_nonempty(&["emoji-image-id", "emoji_image_id", "genmoji"]),
+            sticker: get_nonempty(&[
+                "sticker-hash",
+                "sticker_hash",
+                "sticker",
+                "sticker-pack-guid",
+            ]),
         });
     }
     out
@@ -1189,17 +1312,25 @@ fn parse_xml_attrs(s: &str) -> std::collections::HashMap<String, String> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
         }
+        if i >= bytes.len() {
+            break;
+        }
         let key_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
             i += 1;
         }
         if key_start == i {
-            break;
+            i += 1;
+            continue;
         }
-        let key = &s[key_start..i];
+        let key = s[key_start..i].to_ascii_lowercase();
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -1224,13 +1355,13 @@ fn parse_xml_attrs(s: &str) -> std::collections::HashMap<String, String> {
             if i < bytes.len() {
                 i += 1;
             }
-            map.insert(key.to_owned(), val);
+            map.insert(key, val);
         } else {
             let val_start = i;
-            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
                 i += 1;
             }
-            map.insert(key.to_owned(), xml_unescape(&s[val_start..i]));
+            map.insert(key, xml_unescape(&s[val_start..i]));
         }
     }
     map
@@ -1258,6 +1389,16 @@ pub struct BalloonPayload {
     pub sender_guid: Option<String>,
     pub group_name: Option<String>,
     pub balloon_part: Option<Vec<u8>>,
+}
+
+impl BalloonPayload {
+    /// Extract any `<FILE .../>` MMCS attachments embedded in this balloon's `x` XML payload.
+    pub fn attachments(&self) -> Vec<AttachmentXml> {
+        self.xml
+            .as_deref()
+            .map(parse_attachments_xml)
+            .unwrap_or_default()
+    }
 }
 
 /// Maximum embedded `LPLinkMetadata` preview image / icon size accepted (2 MiB).
@@ -1693,5 +1834,79 @@ mod tests {
         };
         let parsed_huge = parse_url_preview(&huge_balloon).unwrap();
         assert!(parsed_huge.image_data.is_none());
+    }
+
+    #[test]
+    fn parse_attachments_xml_multi_attachment_quotes_entities_and_ios26_attrs() {
+        let key1 = [0x11u8; 32];
+        let mut key1_33 = [0u8; 33];
+        key1_33[1..].copy_from_slice(&key1);
+        let key2 = [0x22u8; 32];
+
+        let xml = format!(
+            concat!(
+                "<HTML><BODY>",
+                "<FILESET name=\"should-be-ignored\"/>",
+                "<SPAN><FILE\n",
+                "  name=\"Beach &amp; &quot;Sun&quot; &#39;26 > clip.mov\"\n",
+                "  width=\"1920.0\"\n",
+                "  height=\"1080\"\n",
+                "  datasize=\"\"\n",
+                "  file-size=\"8388608\"\n",
+                "  mime-type=\"video/quicktime\"\n",
+                "  uti-type=\"com.apple.quicktime-movie\"\n",
+                "  mmcs-url=\"https://p42-content.icloud.com/v1/vid?a=1&amp;b=2\"\n",
+                "  mmcs-owner=\"OWNER-1\"\n",
+                "  mmcs-signature-hex=\"81AABBCC\"\n",
+                "  decryption-key=\"{k1}\"\n",
+                "  iris=\"yes\"\n",
+                "  /></SPAN>",
+                "<file name='voice.caf' datasize='44100' mime-type='audio/x-caf' ",
+                "uti-type='com.apple.coreaudio-format' ",
+                "mmcs-url='https://p42-content.icloud.com/v1/aud' mmcs-owner='OWNER-2' ",
+                "mmcs-signature-hex='810102' decryption-key='{k2}' ",
+                "audio_transcription='Don&#39;t forget &quot;milk&quot; &amp; bread' ",
+                "sticker-hash='STK-99'></file>",
+                "<SPAN><FILE name=\"genmoji.heic\" inline-file=\"1\" ",
+                "audio-transcription=\"a &gt; b\" emoji-image-id=\"GENMOJI-1\" ",
+                "mmcs-url=\"https://p42-content.icloud.com/v1/g\" mmcs-owner=\"OWNER-3\" ",
+                "mmcs-signature-hex=\"81FF\" decryption-key=\"{k2}\" file-size=\"512\"/></SPAN>",
+                "</BODY></HTML>"
+            ),
+            k1 = hex::encode_upper(key1_33),
+            k2 = hex::encode_upper(key2),
+        );
+
+        let parsed = parse_attachments_xml(&xml);
+        assert_eq!(parsed.len(), 3, "all 3 <FILE> attachments must parse without dropping any");
+
+        assert_eq!(parsed[0].name, "Beach & \"Sun\" '26 > clip.mov");
+        assert_eq!(parsed[0].width, Some(1920));
+        assert_eq!(parsed[0].height, Some(1080));
+        assert_eq!(parsed[0].file_size, 8_388_608);
+        assert_eq!(parsed[0].mime_type.as_deref(), Some("video/quicktime"));
+        assert_eq!(parsed[0].uti_type.as_deref(), Some("com.apple.quicktime-movie"));
+        assert_eq!(parsed[0].mmcs_url, "https://p42-content.icloud.com/v1/vid?a=1&b=2");
+        assert_eq!(parsed[0].mmcs_owner, "OWNER-1");
+        assert_eq!(parsed[0].signature, vec![0x81, 0xaa, 0xbb, 0xcc]);
+        assert_eq!(parsed[0].decryption_key, key1);
+        assert_eq!(parsed[0].iris.as_deref(), Some("yes"));
+
+        assert_eq!(parsed[1].name, "voice.caf");
+        assert_eq!(parsed[1].file_size, 44_100);
+        assert_eq!(parsed[1].mime_type.as_deref(), Some("audio/x-caf"));
+        assert_eq!(parsed[1].uti_type.as_deref(), Some("com.apple.coreaudio-format"));
+        assert_eq!(parsed[1].decryption_key, key2);
+        assert_eq!(
+            parsed[1].audio_transcription.as_deref(),
+            Some("Don't forget \"milk\" & bread")
+        );
+        assert_eq!(parsed[1].sticker.as_deref(), Some("STK-99"));
+
+        assert_eq!(parsed[2].name, "genmoji.heic");
+        assert!(parsed[2].is_inline);
+        assert_eq!(parsed[2].audio_transcription.as_deref(), Some("a > b"));
+        assert_eq!(parsed[2].genmoji.as_deref(), Some("GENMOJI-1"));
+        assert_eq!(parsed[2].file_size, 512);
     }
 }

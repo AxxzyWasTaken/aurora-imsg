@@ -3006,6 +3006,32 @@ pub struct Courier {
 }
 
 impl Courier {
+    /// Construct an offline loopback-backed `Courier` for unit tests that drive
+    /// [`crate::messages::Messenger`] via queued notifications without live TLS I/O.
+    #[cfg(test)]
+    pub(crate) fn dummy_for_test(token: Vec<u8>) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let addr = listener.local_addr().expect("loopback addr");
+        let tcp = TcpStream::connect(addr).expect("loopback connect");
+        let _accepted = listener.accept().expect("loopback accept");
+        let tls_cfg = crate::tls::apple_tls_config();
+        let sni = rustls::pki_types::ServerName::try_from(DEFAULT_COURIER_HOSTNAME.to_owned())
+            .expect("valid courier SNI");
+        let conn = rustls::ClientConnection::new(tls_cfg, sni).expect("client connection");
+        Self {
+            stream: rustls::StreamOwned::new(conn, tcp),
+            token,
+            alpn: "apns-pack-v1".to_owned(),
+            send_cache: SendCache::new(0),
+            recv_cache: RecvCache::new(DEFAULT_CACHE_LIMIT),
+            next_id: 1,
+            enabled_topics: vec![
+                "com.apple.madrid".to_owned(),
+                "com.apple.private.ids".to_owned(),
+            ],
+        }
+    }
+
     /// Connect to a randomly selected `<1..50>-courier.push.apple.com:5223` host,
     /// perform the `0x07` Connect / `0x08` ConnectAck handshake, and return a
     /// live `Courier`.

@@ -3214,6 +3214,13 @@ fn print_received_event(ev: &ReceivedEvent) {
         ReceivedEvent::RegistrationRefreshRequired { command } => {
             eprintln!("[ids] registration refresh required (command={command})");
         }
+        ReceivedEvent::DecodeError {
+            command,
+            outer_keys,
+            error,
+        } => {
+            eprintln!("[decode-error] c={command} keys={outer_keys:?} error={error}");
+        }
         _ => {}
     }
     let _ = std::io::stdout().flush();
