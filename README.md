@@ -4,7 +4,7 @@
 [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue?style=flat-square)](LICENSE)
 [![Platform: Apple Silicon Linux (M1–M6)](https://img.shields.io/badge/platform-Apple%20Silicon%20Linux%20(M1%E2%80%93M6)-10b981?style=flat-square)](#quick-start)
 
-**Enclave (`enclave-imsg`)** — pure-Rust iMessage protocol library & `imsg` CLI for Apple Silicon Linux (and any Linux host with a remote BAA signer). Fork of [`ehmo/imsg`](https://github.com/ehmo/imsg) (by [@synopsi](https://x.com/synopsi)) that talks directly to your Mac's Secure Enclave over Linux `/dev/sep-key`, so iMessage works out of the box with **no macOS boot, no VM, no iPhone dongle, no SIP toggle, and no relay server**.
+**Enclave (`enclave-imsg`)** — pure-Rust iMessage protocol library & `imsg` CLI for Apple Silicon Linux. Fork of [`ehmo/imsg`](https://github.com/ehmo/imsg) (by [@synopsi](https://x.com/synopsi)) that talks directly to your Mac's Secure Enclave over Linux `/dev/sep-key`, so iMessage works out of the box with **no macOS boot, no VM, no iPhone dongle, no SIP toggle, and no relay server**.
 
 Independent community project. Not affiliated with Apple Inc. or Aurora Silicon.
 
@@ -107,14 +107,14 @@ sent attachment guid=22222222-3333-4444-8555-666666666666 file=photo.png (7850 b
 ## Hardware Trust Requirement
 
 > [!IMPORTANT]
-> Only one step requires Apple hardware: **one-time Secure Enclave BAA signing during `id-register`** (roughly once every 90 days). Once `ids_cert.der` is issued, all daily operations run in pure Rust on Linux, macOS, or BSD.
+> On **Apple Silicon Linux (M1–M6)**, Secure Enclave BAA signing happens **natively on-device over `/dev/sep-key`** via `aurora-baa-signer` — no macOS boot, no VM, no iPhone dongle, and no SIP changes required.
 
-- **Supported Apple hardware:** A spare jailbroken iPhone/iPad dongle (`scripts/baa-signer/build-ios.sh`, recommended so every Mac stays 100% stock SIP-enabled), a dedicated Apple Silicon/T2 Mac mini with SIP/AMFI disabled (`scripts/baa-signer/build-macos.sh`), or a 5-minute temporary SIP toggle once every ~90 days. Stock macOS with SIP + AMFI always enabled blocks `DeviceIdentity.framework` (`Code=-25`); do not disable SIP permanently on an everyday Mac.
-- **No dedicated or unregistered Mac needed:** `imsg` registers as a separate independent device on your Apple ID and never touches `Messages.app` or macOS `identityservicesd`.
+- **Native Apple Silicon Secure Enclave (`/dev/sep-key`):** `aurora-baa-signer` generates hardware-bound P-256 keys inside your Mac's Secure Enclave (private keys never leave SEP silicon) and mints Apple-signed BAA chains directly from `humb.apple.com` for both APNs (~3-year validity) and IDS (~100-day validity), auto-renewing locally.
+- **Independent device registration:** `imsg` registers as a separate independent device on your Apple ID and never touches macOS `Messages.app` or `identityservicesd`.
 - **Fail-closed verification:** `imsg register` checks live `id-query` immediately after registration and fails if Apple did not publish your exact push token. Run `imsg verify --loopback` at any time to test registration, delivery, and renewal independently.
 - **Account safety and recovery:** Activate new Apple IDs on a real Apple device first, and use a spare account for testing. If Apple blocks an account (`6005`/`6009`) and genuine devices fail iMessage activation, stop retrying and request manual reinstatement at [apple.co/IMFT-mac](https://apple.co/IMFT-mac).
 
-Read [docs/13-setup-and-baa-helper-guide.md](docs/13-setup-and-baa-helper-guide.md) and [scripts/baa-signer/README.md](scripts/baa-signer/README.md) for full instructions.
+See [AURORA.md](AURORA.md) for local hardware SEP BAA architecture details, systemd hardening, and troubleshooting.
 
 ## Protocol Cookbook (`docs/`)
 
@@ -214,8 +214,8 @@ See [NOTICE](NOTICE) for file-level attribution and certificate provenance.
 
 ## FAQ
 
-**Can `imsg` run on Linux without a Mac?**
-Yes. Only one step needs Apple hardware: signing the `id-register` request with an Apple Secure Enclave roughly once every 90 days. After Apple issues `ids_cert.der`, all sending, receiving, MMCS transfers, and CloudKit sync run in pure Rust on Linux, macOS, or BSD.
+**Does `imsg` require macOS, a VM, or disabling SIP?**
+No. On Apple Silicon Linux (M1–M6), `aurora-baa-signer` talks directly to your Mac's Secure Enclave via Linux `/dev/sep-key` to mint and auto-renew Apple-signed APNs and IDS BAA certificates natively — no macOS boot, no VM, no SIP changes, and no external Apple hardware needed.
 
 **Does `imsg` touch or break `Messages.app`?**
 No. `imsg` registers as an independent device on your Apple ID and never reads or modifies `Messages.app` or macOS `identityservicesd`.
