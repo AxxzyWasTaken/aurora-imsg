@@ -322,7 +322,7 @@ pub fn unwrap_key_hierarchy_with_tlk_uuid(
 
 /// Format a UNIX timestamp (seconds) as UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`)
 /// matching Apple CKKS `dateValue` SIV AAD encoding.
-pub(crate) fn format_unix_rfc3339_secs(secs: i64) -> String {
+pub fn format_unix_rfc3339_secs(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let secs_of_day = secs.rem_euclid(86_400);
     let hour = secs_of_day / 3_600;

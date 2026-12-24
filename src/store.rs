@@ -73,6 +73,12 @@ pub struct StoredMessage {
     pub delivered_by: Vec<String>,
     pub read_by: Vec<String>,
     pub played_by: Vec<String>,
+    /// Optional iMessage balloon bundle ID (e.g. `com.apple.messages.URLBalloonProvider`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balloon_bundle_id: Option<String>,
+    /// Optional base64-encoded balloon payload bplist (`LPLinkMetadata` / plugin payload).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balloon_payload_b64: Option<String>,
 }
 
 /// Conversation / chat thread state persisted in [`LocalStore`].
@@ -160,6 +166,12 @@ struct StoreData {
     /// participant list so 1:1 and group threads stay unified across restarts.
     #[serde(default)]
     thread_group_ids: BTreeMap<String, String>,
+    /// Indexed `attachmentManateeZone` metadata keyed by uppercase attachment GUID (`aguid`).
+    #[serde(default)]
+    cloud_attachments: BTreeMap<String, StoredAttachment>,
+    /// Enrichment version for CloudKit message history (bumped when balloons/attachments/tapbacks added).
+    #[serde(default)]
+    cloud_enrichment_version: u32,
 }
 
 impl Default for StoreData {
@@ -175,6 +187,8 @@ impl Default for StoreData {
             registration_registered_at_s: None,
             registration_renew_at_s: None,
             thread_group_ids: BTreeMap::new(),
+            cloud_attachments: BTreeMap::new(),
+            cloud_enrichment_version: 0,
         }
     }
 }
@@ -608,6 +622,156 @@ impl LocalStore {
         self.data.conversations.clear();
         self.data.messages.clear();
         self.data.sync_tokens_b64.clear();
+        self.data.cloud_attachments.clear();
+        self.data.cloud_enrichment_version = 0;
+    }
+
+    /// Current CloudKit enrichment version stored on disk (`>= 2` includes
+    /// `attachmentManateeZone` links, `URLBalloonProvider` previews, and tapbacks).
+    pub fn cloud_enrichment_version(&self) -> u32 {
+        self.data.cloud_enrichment_version
+    }
+
+    /// Update the CloudKit enrichment version persisted in `store.json`.
+    pub fn set_cloud_enrichment_version(&mut self, ver: u32) {
+        self.data.cloud_enrichment_version = ver;
+    }
+
+    /// Index an `attachmentManateeZone` record by its attachment GUID (`aguid`) so
+    /// message records referencing that transfer GUID resolve filename, MIME type,
+    /// size, and CloudKit download locator (`cloudkit:attachmentManateeZone:<record_name>`).
+    pub fn upsert_cloud_attachment(&mut self, att: StoredAttachment) {
+        let key = att.guid.trim().to_uppercase();
+        if key.is_empty() {
+            return;
+        }
+        // Also index stripped suffix if key has `at_N_` prefix (e.g. `at_0_<UUID>` -> `<UUID>`).
+        let stripped = strip_attachment_part_prefix(&key).to_string();
+        self.data.cloud_attachments.insert(key.clone(), att.clone());
+        if stripped != key && !stripped.is_empty() {
+            self.data.cloud_attachments.entry(stripped).or_insert(att);
+        }
+    }
+
+    /// Look up cached `attachmentManateeZone` metadata by attachment GUID.
+    pub fn lookup_cloud_attachment(&self, guid: &str) -> Option<&StoredAttachment> {
+        let key = guid.trim().to_uppercase();
+        if let Some(a) = self.data.cloud_attachments.get(&key) {
+            return Some(a);
+        }
+        let stripped = strip_attachment_part_prefix(&key);
+        if stripped != key {
+            return self.data.cloud_attachments.get(stripped);
+        }
+        None
+    }
+
+    /// Re-link every message's placeholder attachments against the `cloud_attachments` index.
+    /// Returns the number of attachments enriched.
+    pub fn link_all_cloud_attachments(&mut self) -> usize {
+        let index = &self.data.cloud_attachments;
+        if index.is_empty() {
+            return 0;
+        }
+        let mut enriched = 0usize;
+        for msg in self.data.messages.values_mut() {
+            for att in &mut msg.attachments {
+                let key = att.guid.trim().to_uppercase();
+                let found = index
+                    .get(&key)
+                    .or_else(|| index.get(strip_attachment_part_prefix(&key)));
+                if let Some(meta) = found {
+                    let mut changed = false;
+                    if att.filename.is_none() && meta.filename.is_some() {
+                        att.filename = meta.filename.clone();
+                        changed = true;
+                    }
+                    if att.mime_type.is_none() && meta.mime_type.is_some() {
+                        att.mime_type = meta.mime_type.clone();
+                        changed = true;
+                    }
+                    if att.uti.is_none() && meta.uti.is_some() {
+                        att.uti = meta.uti.clone();
+                        changed = true;
+                    }
+                    if att.size.is_none() && meta.size.is_some() {
+                        att.size = meta.size;
+                        changed = true;
+                    }
+                    if att.mmcs_url.is_none() && meta.mmcs_url.is_some() {
+                        att.mmcs_url = meta.mmcs_url.clone();
+                        changed = true;
+                    }
+                    if changed {
+                        enriched += 1;
+                    }
+                }
+            }
+        }
+        enriched
+    }
+
+    /// Apply a CloudKit tapback (`associated_message_type` 2000..=2006 or 3000..=3006)
+    /// directly onto the target message, removing any earlier standalone tapback copy.
+    pub fn apply_cloud_tapback(
+        &mut self,
+        tapback_msg_guid: &str,
+        target_guid: &str,
+        sender: &str,
+        reaction_label: &str,
+        removed: bool,
+        timestamp_ns: Option<u64>,
+    ) {
+        let tb_key = tapback_msg_guid.trim().to_uppercase();
+        if !tb_key.is_empty() {
+            self.data.messages.remove(&tb_key);
+        }
+        let target_key = target_guid.trim().to_uppercase();
+        let Some(target) = self.data.messages.get_mut(&target_key) else {
+            return;
+        };
+        let already = target.reactions.iter().any(|r| {
+            r.sender
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(sender))
+                && r.reaction_label == reaction_label
+                && r.removed == removed
+        });
+        if !already {
+            target.reactions.push(StoredReaction {
+                sender: Some(sender.to_string()),
+                reaction_label: reaction_label.to_string(),
+                part_index: 0,
+                removed,
+                timestamp_ns,
+            });
+        }
+    }
+
+    /// Preserve existing reactions/local attachment paths when re-upserting an existing
+    /// message during CloudKit enrichment so downloaded files and tapbacks are never lost.
+    pub fn merge_cloud_message(&mut self, mut msg: StoredMessage) -> bool {
+        let guid = msg.guid.to_uppercase();
+        if let Some(existing) = self.data.messages.get(&guid) {
+            if msg.reactions.is_empty() && !existing.reactions.is_empty() {
+                msg.reactions = existing.reactions.clone();
+            }
+            if msg.edits.is_empty() && !existing.edits.is_empty() {
+                msg.edits = existing.edits.clone();
+            }
+            for att in &mut msg.attachments {
+                if att.local_path.is_none() {
+                    if let Some(old_att) = existing
+                        .attachments
+                        .iter()
+                        .find(|a| a.guid.eq_ignore_ascii_case(&att.guid))
+                    {
+                        att.local_path = old_att.local_path.clone();
+                    }
+                }
+            }
+        }
+        self.upsert_message_with_options(msg, false)
     }
 
     /// Cache resolved IDS device targets for a set of participants.
@@ -727,6 +891,17 @@ impl LocalStore {
             .thread_group_ids
             .insert(key, group_id.to_string());
     }
+}
+
+/// Strip Apple's `at_N_` prefix from an attachment transfer GUID (`at_0_<UUID>` -> `<UUID>`).
+fn strip_attachment_part_prefix(s: &str) -> &str {
+    let up = s.trim();
+    if let Some(rest) = up.strip_prefix("AT_").or_else(|| up.strip_prefix("at_")) {
+        if let Some((_, uuid)) = rest.split_once('_') {
+            return uuid;
+        }
+    }
+    up
 }
 
 fn ensure_dir_0700(dir: &Path) -> Result<()> {

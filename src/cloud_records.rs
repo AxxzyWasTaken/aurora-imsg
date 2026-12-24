@@ -41,8 +41,16 @@ use std::collections::{HashMap, HashSet};
 pub const CHAT_MANATEE_ZONES: &[&str] = &["chatManateeZone", "chat1ManateeZone"];
 /// CloudKit zone storing Messages-in-iCloud message records (`MessageRecord`).
 pub const MESSAGE_MANATEE_ZONE: &str = "messageManateeZone";
+/// CloudKit zone storing Messages-in-iCloud attachment metadata + MMCS assets (`attachment`).
+pub const ATTACHMENT_MANATEE_ZONE: &str = "attachmentManateeZone";
+/// CloudKit zone storing message updates (edits, unsends, tapbacks).
+pub const MESSAGE_UPDATE_ZONE: &str = "messageUpdateZone";
+/// Current CloudKit history enrichment version (balloons + attachmentManateeZone + tapbacks).
+pub const CLOUD_ENRICHMENT_VERSION: u32 = 2;
 /// Seconds between Unix epoch (1970-01-01) and Apple CoreData/Cocoa epoch (2001-01-01).
 const APPLE_EPOCH_OFFSET_SECS: u64 = 978_307_200;
+/// Maximum balloon payload size persisted per message in `store.json` (128 KiB).
+const MAX_STORED_BALLOON_BYTES: usize = 128 * 1024;
 
 /// An unencrypted CloudKit record field value preserved alongside decrypted
 /// PCS fields.
@@ -604,9 +612,56 @@ pub fn project_chat_record_into_store(
     Some(canonical_id)
 }
 
+/// Project one decrypted `attachmentManateeZone` record into [`LocalStore`]'s
+/// attachment metadata index so message records referencing its `aguid` resolve
+/// filename, MIME type, size, and `cloudkit:attachmentManateeZone:<record_name>`.
+pub fn project_attachment_record_into_store(
+    rec: &DecryptedRecord,
+    store: &mut LocalStore,
+) -> Option<StoredAttachment> {
+    let all_fields = combined_record_fields(rec);
+    let parsed = crate::msgtext::decode_attachment_record(&rec.record_name, &all_fields).ok()?;
+    let guid = parsed
+        .guid
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| rec.record_name.clone());
+    let att = StoredAttachment {
+        guid,
+        filename: parsed.filename.or(parsed.transfer_name),
+        mime_type: parsed.mime_type,
+        uti: parsed.uti,
+        mmcs_url: Some(format!("cloudkit:{ATTACHMENT_MANATEE_ZONE}:{}", rec.record_name)),
+        mmcs_owner: None,
+        size: parsed.total_bytes,
+        local_path: None,
+    };
+    store.upsert_cloud_attachment(att.clone());
+    Some(att)
+}
+
+fn cloud_tapback_label_and_removed(assoc_type: u32) -> Option<(&'static str, bool)> {
+    match assoc_type {
+        2000 => Some(("love", false)),
+        2001 => Some(("like", false)),
+        2002 => Some(("dislike", false)),
+        2003 => Some(("laugh", false)),
+        2004 => Some(("emphasis", false)),
+        2005 => Some(("question", false)),
+        2006 => Some(("emoji", false)),
+        3000 => Some(("love", true)),
+        3001 => Some(("like", true)),
+        3002 => Some(("dislike", true)),
+        3003 => Some(("laugh", true)),
+        3004 => Some(("emphasis", true)),
+        3005 => Some(("question", true)),
+        3006 => Some(("emoji", true)),
+        _ => None,
+    }
+}
+
 /// Project one decrypted `messageManateeZone` record into [`LocalStore`],
 /// preserving message text, sender, normalized Unix timestamp, reply GUID,
-/// `is_from_me`, and attachment metadata.
+/// `is_from_me`, tapbacks, balloons (`URLBalloonProvider`), and attachment metadata.
 pub fn project_message_record_into_store(
     rec: &DecryptedRecord,
     store: &mut LocalStore,
@@ -722,6 +777,10 @@ pub fn project_message_record_into_store(
         }
     }
 
+    let mut balloon_bundle_id: Option<String> = None;
+    let mut balloon_payload: Option<Vec<u8>> = None;
+    let mut assoc_type: Option<u32> = None;
+    let mut assoc_guid: Option<String> = None;
     if let Ok(parsed) = crate::msgtext::decode_message_v3_record(&rec.record_name, &all_fields) {
         if text.is_none() {
             text = parsed.text;
@@ -750,9 +809,56 @@ pub fn project_message_record_into_store(
         if date_read_ns.is_none() {
             date_read_ns = parsed.date_read;
         }
+        balloon_bundle_id = parsed.balloon_bundle_id;
+        balloon_payload = parsed.balloon_payload;
+        assoc_type = parsed.associated_message_type;
+        assoc_guid = parsed.associated_message_guid;
+        for aguid in parsed.attachment_guids {
+            if !attachments
+                .iter()
+                .any(|a| a.guid.eq_ignore_ascii_case(&aguid))
+            {
+                if let Some(indexed) = store.lookup_cloud_attachment(&aguid).cloned() {
+                    let mut linked = indexed;
+                    linked.guid = aguid;
+                    attachments.push(linked);
+                } else {
+                    attachments.push(StoredAttachment {
+                        guid: aguid,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
     }
 
-    if text.is_none() && chat_raw.is_none() && attachments.is_empty() {
+    // Enrich any attachments parsed from `cm` / `attachments` fields too.
+    for att in &mut attachments {
+        if att.mmcs_url.is_none() {
+            if let Some(indexed) = store.lookup_cloud_attachment(&att.guid) {
+                if att.filename.is_none() {
+                    att.filename = indexed.filename.clone();
+                }
+                if att.mime_type.is_none() {
+                    att.mime_type = indexed.mime_type.clone();
+                }
+                if att.uti.is_none() {
+                    att.uti = indexed.uti.clone();
+                }
+                if att.size.is_none() {
+                    att.size = indexed.size;
+                }
+                att.mmcs_url = indexed.mmcs_url.clone();
+            }
+        }
+    }
+
+    if text.is_none()
+        && chat_raw.is_none()
+        && attachments.is_empty()
+        && balloon_bundle_id.is_none()
+        && assoc_type.is_none()
+    {
         return None;
     }
 
@@ -803,6 +909,48 @@ pub fn project_message_record_into_store(
         .or_else(|| (!is_from_me && !sender.is_empty()).then(|| sender.clone()))
         .unwrap_or_else(|| "unknown".into());
 
+    let msg_guid = guid
+        .unwrap_or_else(|| rec.record_name.clone())
+        .to_uppercase();
+    let normalized_ts = time_ns.map(normalize_apple_timestamp_ns);
+
+    // If this CloudKit record is a Tapback (`associated_message_type` 2000..=2006 / 3000..=3006),
+    // fold it onto its target message instead of showing a duplicate "Loved \"...\"" bubble.
+    if let (Some(at), Some(ag)) = (assoc_type, assoc_guid.as_deref()) {
+        if let Some((label, removed)) = cloud_tapback_label_and_removed(at) {
+            let target_guid = crate::msgtext::strip_associated_guid_prefix(ag);
+            if !target_guid.is_empty() {
+                let reactor = if sender.is_empty() {
+                    resolved_chat.as_str()
+                } else {
+                    sender.as_str()
+                };
+                store.apply_cloud_tapback(
+                    &msg_guid,
+                    target_guid,
+                    reactor,
+                    label,
+                    removed,
+                    normalized_ts,
+                );
+                return None;
+            }
+        }
+    }
+
+    // Strip U+FFFC attachment object-replacement glyphs when attachments are present.
+    if !attachments.is_empty() {
+        if let Some(ref t) = text {
+            let cleaned = t.replace('\u{fffc}', "");
+            let trimmed = cleaned.trim();
+            text = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+    }
+
     let delivered_by = if is_from_me && date_delivered_ns.is_some() {
         vec![resolved_chat.clone()]
     } else {
@@ -814,11 +962,12 @@ pub fn project_message_record_into_store(
         Vec::new()
     };
 
-    let normalized_ts = time_ns.map(normalize_apple_timestamp_ns);
+    let balloon_payload_b64 = balloon_payload
+        .filter(|b| !b.is_empty() && b.len() <= MAX_STORED_BALLOON_BYTES)
+        .map(|b| base64::engine::Engine::encode(&base64::engine::general_purpose::STANDARD, b));
+
     let stored = StoredMessage {
-        guid: guid
-            .unwrap_or_else(|| rec.record_name.clone())
-            .to_uppercase(),
+        guid: msg_guid,
         chat_id: resolved_chat,
         sender,
         text,
@@ -828,19 +977,223 @@ pub fn project_message_record_into_store(
         attachments,
         delivered_by,
         read_by,
+        balloon_bundle_id,
+        balloon_payload_b64,
         ..Default::default()
     };
 
-    let is_new = store.upsert_message_with_options(stored.clone(), false);
+    let is_new = store.merge_cloud_message(stored.clone());
     Some((stored, is_new))
+}
+
+/// Sync `attachmentManateeZone` records into `store`'s CloudKit attachment index.
+/// When `newest_first_pages` is `Some(n)`, fetches the newest `n` pages (500/page)
+/// without overwriting the incremental continuation token; otherwise performs a full
+/// incremental sync and persists the continuation token.
+pub fn sync_attachments_from_icloud<F>(
+    ck: &crate::cloudkit::CloudKitClient,
+    pcs_key_bytes: &[u8],
+    store: &mut LocalStore,
+    anisette: &mut dyn crate::anisette::AnisetteProvider,
+    newest_first_pages: Option<usize>,
+    mut on_progress: F,
+) -> Result<usize>
+where
+    F: FnMut(usize, &str),
+{
+    let (_pubx, svc_priv) = crate::pcs_zone::parse_pcs_private_key(pcs_key_bytes)?;
+    let owner = ck.owner_id();
+    let att_zone = ck.fetch_zone(anisette, ATTACHMENT_MANATEE_ZONE, &owner)?;
+    let zone_pi = att_zone
+        .protection_info
+        .as_ref()
+        .and_then(|p| p.protection_info.clone())
+        .ok_or_else(|| {
+            IMessageError::CloudKit("attachmentManateeZone has no protection info".into())
+        })?;
+    let (zone_master, zone_ec_priv) = crate::pcs_zone::unwrap_zone(&zone_pi, &svc_priv)?;
+    let zone_record_key: Option<Vec<u8>> = att_zone
+        .record_protection_info
+        .as_ref()
+        .and_then(|p| p.protection_info.clone())
+        .and_then(|der| crate::pcs_zone::unwrap_record(&der, &zone_ec_priv).ok());
+
+    let (max_pages, newest_first, persist_token) = match newest_first_pages {
+        Some(n) => (n, Some(true), false),
+        None => (2_000, None, true),
+    };
+    let mut token = if persist_token {
+        store.sync_token(ATTACHMENT_MANATEE_ZONE)
+    } else {
+        None
+    };
+    let mut indexed = 0usize;
+
+    for _ in 0..max_pages {
+        let page = ck.retrieve_changes_opts(
+            anisette,
+            ATTACHMENT_MANATEE_ZONE,
+            &owner,
+            token.as_deref(),
+            500,
+            newest_first,
+        )?;
+        let more_coming = match page.status {
+            1 => true,
+            3 => false,
+            _ => !page.changes.is_empty(),
+        };
+        for change in &page.changes {
+            let Some(rec) = &change.record else { continue };
+            let decrypted = decrypt_record_fields(
+                rec,
+                ATTACHMENT_MANATEE_ZONE,
+                &zone_master,
+                &zone_ec_priv,
+                zone_record_key.as_deref(),
+            );
+            if project_attachment_record_into_store(&decrypted, store).is_some() {
+                indexed += 1;
+            }
+        }
+        let unchanged = page.continuation_token.as_deref() == token.as_deref();
+        if let Some(t) = page.continuation_token.filter(|t| !t.is_empty()) {
+            if persist_token {
+                store.set_sync_token(ATTACHMENT_MANATEE_ZONE, &t);
+            }
+            token = Some(t);
+        } else {
+            break;
+        }
+        on_progress(indexed, &format!("Indexed {indexed} iCloud photo/attachment(s)..."));
+        if !more_coming || unchanged {
+            break;
+        }
+    }
+    store.link_all_cloud_attachments();
+    Ok(indexed)
+}
+
+/// Fast macOS-Messages-style newest-first sync (~4-6 seconds): pulls the newest
+/// `attachmentManateeZone` records and newest `messageManateeZone` pages FIRST so
+/// recent chats, blue outgoing bubbles, inline photos, links, and tapbacks appear
+/// immediately without waiting for older history backfill.
+pub fn sync_recent_messages_fast<F>(
+    ck: &crate::cloudkit::CloudKitClient,
+    pcs_key_bytes: &[u8],
+    store: &mut LocalStore,
+    self_handle: Option<&str>,
+    anisette: &mut dyn crate::anisette::AnisetteProvider,
+    max_msg_pages: usize,
+    max_att_pages: usize,
+    mut on_progress: F,
+) -> Result<MessagesCloudSyncSummary>
+where
+    F: FnMut(usize, bool, &str),
+{
+    let (_pubx, svc_priv) = crate::pcs_zone::parse_pcs_private_key(pcs_key_bytes)?;
+    let owner = ck.owner_id();
+    let mut summary = MessagesCloudSyncSummary::default();
+    let mut touched_set: HashSet<String> = HashSet::new();
+    let chat_id_aliases: HashMap<String, String> = HashMap::new();
+
+    // 1. Index newest attachments FIRST so messages resolve photos immediately.
+    on_progress(0, true, "Indexing recent iCloud photos & attachments...");
+    let _ = sync_attachments_from_icloud(
+        ck,
+        pcs_key_bytes,
+        store,
+        anisette,
+        Some(max_att_pages),
+        |n, status| on_progress(n, true, status),
+    );
+
+    // 2. Pull newest `messageManateeZone` pages (`newest_first = Some(true)`).
+    let msg_zone = ck.fetch_zone(anisette, MESSAGE_MANATEE_ZONE, &owner)?;
+    let zone_pi = msg_zone
+        .protection_info
+        .as_ref()
+        .and_then(|p| p.protection_info.clone())
+        .ok_or_else(|| {
+            IMessageError::CloudKit("messageManateeZone has no protection info".into())
+        })?;
+    let (zone_master, zone_ec_priv) = crate::pcs_zone::unwrap_zone(&zone_pi, &svc_priv)?;
+    let zone_record_key: Option<Vec<u8>> = msg_zone
+        .record_protection_info
+        .as_ref()
+        .and_then(|p| p.protection_info.clone())
+        .and_then(|der| crate::pcs_zone::unwrap_record(&der, &zone_ec_priv).ok());
+
+    let mut token: Option<Vec<u8>> = None;
+    for _ in 0..max_msg_pages {
+        let page = ck.retrieve_changes_opts(
+            anisette,
+            MESSAGE_MANATEE_ZONE,
+            &owner,
+            token.as_deref(),
+            500,
+            Some(true),
+        )?;
+        let more_coming = match page.status {
+            1 => true,
+            3 => false,
+            _ => !page.changes.is_empty(),
+        };
+        for change in &page.changes {
+            let Some(rec) = &change.record else { continue };
+            let decrypted = decrypt_record_fields(
+                rec,
+                MESSAGE_MANATEE_ZONE,
+                &zone_master,
+                &zone_ec_priv,
+                zone_record_key.as_deref(),
+            );
+            if let Some((stored, is_new)) = project_message_record_into_store(
+                &decrypted,
+                store,
+                &chat_id_aliases,
+                self_handle,
+            ) {
+                touched_set.insert(stored.chat_id.clone());
+                summary.synced_messages += 1;
+                if is_new {
+                    summary.new_messages += 1;
+                }
+                summary.messages.push(stored);
+            }
+        }
+        let unchanged = page.continuation_token.as_deref() == token.as_deref();
+        if let Some(t) = page.continuation_token.filter(|t| !t.is_empty()) {
+            token = Some(t);
+        } else {
+            break;
+        }
+        on_progress(
+            summary.synced_messages,
+            true,
+            &format!("Loaded {} recent message(s)...", summary.synced_messages),
+        );
+        if !more_coming || unchanged {
+            break;
+        }
+    }
+
+    store.link_all_cloud_attachments();
+    store.set_cloud_enrichment_version(CLOUD_ENRICHMENT_VERSION);
+
+    let mut touched_chat_ids: Vec<String> = touched_set.into_iter().collect();
+    touched_chat_ids.sort();
+    summary.touched_chat_ids = touched_chat_ids;
+    Ok(summary)
 }
 
 /// Shared Messages-in-iCloud incremental sync used by both `imsg read` /
 /// `imsg recover-pcs` and Aurora Messages' live backend.
 ///
-/// 1. Pulls `chatManateeZone` (falling back to `chat1ManateeZone`) for display
-///    names, participants, and group IDs into `store`.
-/// 2. Pulls `messageManateeZone` page by page, persisting the server change
+/// 1. Pulls `attachmentManateeZone` metadata incrementally into `store`.
+/// 2. Pulls `chatManateeZone` + `chat1ManateeZone` for display names,
+///    participants, and group IDs into `store`.
+/// 3. Pulls `messageManateeZone` page by page, persisting the server change
 ///    token after each page and invoking `on_progress(total, running, status)`.
 pub fn sync_messages_from_icloud<F>(
     ck: &crate::cloudkit::CloudKitClient,
@@ -859,6 +1212,12 @@ where
     let mut summary = MessagesCloudSyncSummary::default();
     let mut touched_set: HashSet<String> = HashSet::new();
     let mut chat_id_aliases: HashMap<String, String> = HashMap::new();
+
+    // 0. Sync `attachmentManateeZone` incrementally so photos/videos link cleanly.
+    on_progress(0, true, "Syncing iCloud attachment index...");
+    let _ = sync_attachments_from_icloud(ck, pcs_key_bytes, store, anisette, None, |n, status| {
+        on_progress(n, true, status);
+    });
 
     // 1. Sync chat metadata from ALL chat zones (`chatManateeZone` + `chat1ManateeZone`).
     on_progress(0, true, "Syncing iCloud conversation list...");
@@ -973,6 +1332,9 @@ where
             break;
         }
     }
+
+    store.link_all_cloud_attachments();
+    store.set_cloud_enrichment_version(CLOUD_ENRICHMENT_VERSION);
 
     let mut touched_chat_ids: Vec<String> = touched_set.into_iter().collect();
     touched_chat_ids.sort();
@@ -1245,6 +1607,158 @@ mod tests {
         assert_eq!(cid, "tel:+15551234567");
         let conv2 = store.get_conversation("tel:+15551234567").unwrap();
         assert_eq!(conv2.display_name, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloudkit_attachments_balloons_tapbacks_and_replies_decode_and_link() {
+        let dir = std::env::temp_dir().join(format!(
+            "imsg-cloud-rich-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = LocalStore::open(&dir).unwrap();
+        let aliases = HashMap::new();
+
+        // 1. Index a real-format gzipped `attachmentManateeZone` `cm` bplist record.
+        let mut cm_dict = plist::Dictionary::new();
+        cm_dict.insert("aguid".into(), plist::Value::String("at_0_11111111-2222-3333-4444-555555555555".into()));
+        cm_dict.insert("mimet".into(), plist::Value::String("image/heic".into()));
+        cm_dict.insert("fn".into(), plist::Value::String("IMG_1234.HEIC".into()));
+        cm_dict.insert("t".into(), plist::Value::String("public.heic".into()));
+        cm_dict.insert("tb".into(), plist::Value::Integer(420_000.into()));
+        let mut cm_bp = Vec::new();
+        plist::to_writer_binary(&mut cm_bp, &plist::Value::Dictionary(cm_dict)).unwrap();
+        let mut gz_cm = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz_cm, &cm_bp).unwrap();
+        let cm_gz = gz_cm.finish().unwrap();
+
+        let att_rec = DecryptedRecord {
+            record_name: "ATT-CK-REC-001".into(),
+            record_type: "attachment".into(),
+            fields: vec![("cm".into(), cm_gz)],
+            unencrypted_fields: vec![],
+        };
+        let att = project_attachment_record_into_store(&att_rec, &mut store).unwrap();
+        assert_eq!(att.filename.as_deref(), Some("IMG_1234.HEIC"));
+        assert_eq!(att.mime_type.as_deref(), Some("image/heic"));
+        assert_eq!(att.size, Some(420_000));
+        assert_eq!(
+            att.mmcs_url.as_deref(),
+            Some("cloudkit:attachmentManateeZone:ATT-CK-REC-001")
+        );
+
+        let mk_ck_str = |s: &str| -> Vec<u8> {
+            let mut out = vec![0x32, s.len() as u8];
+            out.extend_from_slice(s.as_bytes());
+            out
+        };
+        let gz_bytes = |raw: &[u8]| -> Vec<u8> {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut gz, raw).unwrap();
+            gz.finish().unwrap()
+        };
+
+        // 2. Message carrying U+FFFC text, streamtyped __kIMFileTransferGUIDAttributeName,
+        //    URLBalloonProvider (field 5) + bplist (field 6), and msgProto2 field 2 reply GUID.
+        let mut st_blob = Vec::new();
+        st_blob.extend_from_slice(b"__kIMFileTransferGUIDAttributeName\x86\x84\x01+");
+        let aguid_str = b"at_0_11111111-2222-3333-4444-555555555555";
+        st_blob.push(aguid_str.len() as u8);
+        st_blob.extend_from_slice(aguid_str);
+
+        let mut mp = Vec::new();
+        // field 3: "\u{fffc} check this"
+        let body = "\u{fffc} check this".as_bytes();
+        mp.push(0x1a);
+        mp.push(body.len() as u8);
+        mp.extend_from_slice(body);
+        // field 4: streamtyped blob
+        mp.push(0x22);
+        mp.push(st_blob.len() as u8);
+        mp.extend_from_slice(&st_blob);
+        // field 5: URLBalloonProvider
+        let bid = b"com.apple.messages.URLBalloonProvider";
+        mp.push(0x2a);
+        mp.push(bid.len() as u8);
+        mp.extend_from_slice(bid);
+        // field 6: bplist payload
+        let bpl = b"bplist00dummy";
+        mp.push(0x32);
+        mp.push(bpl.len() as u8);
+        mp.extend_from_slice(bpl);
+
+        // msgProto2 field 2: "p:0/PARENT-MSG-GUID"
+        let mut mp2 = Vec::new();
+        let rep = b"p:0/PARENT-MSG-GUID";
+        mp2.push(0x12);
+        mp2.push(rep.len() as u8);
+        mp2.extend_from_slice(rep);
+
+        let msg_rec = DecryptedRecord {
+            record_name: "MSG-RICH-1".into(),
+            record_type: "MessageEncryptedV3".into(),
+            fields: vec![
+                ("msgProto".into(), gz_bytes(&mp)),
+                ("msgProto2".into(), gz_bytes(&mp2)),
+                ("chatID".into(), mk_ck_str("iMessage;-;+15551234567")),
+                ("sender".into(), mk_ck_str("+15551234567")),
+                ("flags".into(), vec![0x18, 0x81, 0xe0, 0x40]),
+                ("guid".into(), mk_ck_str("TARGET-GUID-99")),
+            ],
+            unencrypted_fields: vec![],
+        };
+        let (stored, _) =
+            project_message_record_into_store(&msg_rec, &mut store, &aliases, None).unwrap();
+        assert_eq!(stored.text.as_deref(), Some("check this"));
+        assert_eq!(stored.reply_to_guid.as_deref(), Some("PARENT-MSG-GUID"));
+        assert_eq!(
+            stored.balloon_bundle_id.as_deref(),
+            Some("com.apple.messages.URLBalloonProvider")
+        );
+        assert!(stored.balloon_payload_b64.is_some());
+        assert_eq!(stored.attachments.len(), 1);
+        assert_eq!(stored.attachments[0].filename.as_deref(), Some("IMG_1234.HEIC"));
+        assert_eq!(
+            stored.attachments[0].mmcs_url.as_deref(),
+            Some("cloudkit:attachmentManateeZone:ATT-CK-REC-001")
+        );
+
+        // 3. Tapback record (field 15 = 2000 Love, field 16 = "p:0/TARGET-GUID-99") folds onto target.
+        let mut tb_mp = Vec::new();
+        tb_mp.extend_from_slice(&[0x78, 0xd0, 0x0f]); // field 15 varint 2000
+        let target_ref = b"p:0/TARGET-GUID-99";
+        tb_mp.extend_from_slice(&[0x82, 0x01, target_ref.len() as u8]); // field 16 bytes
+        tb_mp.extend_from_slice(target_ref);
+        let tb_rec = DecryptedRecord {
+            record_name: "MSG-TB-1".into(),
+            record_type: "MessageEncryptedV3".into(),
+            fields: vec![
+                ("msgProto".into(), gz_bytes(&tb_mp)),
+                ("chatID".into(), mk_ck_str("iMessage;-;+15551234567")),
+                ("sender".into(), vec![0x32, 0x00]),
+                ("flags".into(), vec![0x18, 0x85, 0xe0, 0x42]),
+                ("guid".into(), mk_ck_str("TAPBACK-GUID-1")),
+            ],
+            unencrypted_fields: vec![],
+        };
+        assert!(
+            project_message_record_into_store(
+                &tb_rec,
+                &mut store,
+                &aliases,
+                Some("mailto:me@example.com")
+            )
+            .is_none()
+        );
+        let target_after = store.get_message("TARGET-GUID-99").unwrap();
+        assert_eq!(target_after.reactions.len(), 1);
+        assert_eq!(target_after.reactions[0].reaction_label, "love");
+        assert_eq!(
+            target_after.reactions[0].sender.as_deref(),
+            Some("mailto:me@example.com")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

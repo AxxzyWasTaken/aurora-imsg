@@ -208,6 +208,11 @@ pub struct ParsedMessageV3 {
     pub date_read: Option<u64>,
     pub flags: Option<u64>,
     pub reply_to_guid: Option<String>,
+    pub balloon_bundle_id: Option<String>,
+    pub balloon_payload: Option<Vec<u8>>,
+    pub associated_message_type: Option<u32>,
+    pub associated_message_guid: Option<String>,
+    pub attachment_guids: Vec<String>,
     pub extra_protos: Vec<(String, Vec<(u64, Vec<u8>)>)>,
 }
 
@@ -234,6 +239,7 @@ pub struct ParsedAttachmentRecord {
     pub uti: Option<String>,
     pub mime_type: Option<String>,
     pub transfer_name: Option<String>,
+    pub total_bytes: Option<u64>,
     pub user_info: Option<plist::Value>,
     pub metadata_plist: Option<plist::Value>,
 }
@@ -286,6 +292,15 @@ pub fn decode_message_v3_record(
                     }
                 }
                 (4, WireValue::Bytes(b)) => {
+                    for aguid in extract_streamtyped_attachment_guids(b) {
+                        if !out
+                            .attachment_guids
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(&aguid))
+                        {
+                            out.attachment_guids.push(aguid);
+                        }
+                    }
                     if let Ok(attr) = crate::nsarchive::parse_streamtyped_attributed_string(b) {
                         if out.text.is_none() && !attr.text.is_empty() {
                             out.text = Some(attr.text.clone());
@@ -295,17 +310,43 @@ pub fn decode_message_v3_record(
                 }
                 (5, WireValue::Bytes(b)) => {
                     if let Ok(s) = std::str::from_utf8(b) {
-                        out.sender = Some(s.to_string());
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            if t.contains('.') && !t.contains('@') && !t.starts_with('+') {
+                                out.balloon_bundle_id = Some(t.to_string());
+                            } else {
+                                out.sender = Some(t.to_string());
+                            }
+                        }
                     }
                 }
                 (6, WireValue::Varint(v)) => out.flags = Some(v),
+                (6, WireValue::Bytes(b)) if !b.is_empty() => {
+                    out.balloon_payload = Some(b.to_vec());
+                }
                 (7, WireValue::Bytes(b)) => {
-                    if let Ok(s) = std::str::from_utf8(b) {
-                        out.chat_guid = Some(s.to_string());
+                    if !b.starts_with(b"bplist00") {
+                        if let Ok(s) = std::str::from_utf8(b) {
+                            let t = s.trim();
+                            if !t.is_empty() {
+                                out.chat_guid = Some(t.to_string());
+                            }
+                        }
                     }
                 }
                 (9, WireValue::Varint(v)) if v > 0 => out.date_delivered = Some(v),
                 (13, WireValue::Varint(v)) if v > 0 => out.date_read = Some(v),
+                (15, WireValue::Varint(v)) if v > 0 => {
+                    out.associated_message_type = u32::try_from(v).ok();
+                }
+                (16, WireValue::Bytes(b)) => {
+                    if let Ok(s) = std::str::from_utf8(b) {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            out.associated_message_guid = Some(t.to_string());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -323,9 +364,12 @@ pub fn decode_message_v3_record(
                                         out.service = Some(s.to_string());
                                     }
                                 }
-                                if key == "msgProto2" && f.number == 1 {
+                                if key == "msgProto2" && (f.number == 2 || (f.number == 1 && out.reply_to_guid.is_none())) {
                                     if let Ok(s) = std::str::from_utf8(b) {
-                                        out.reply_to_guid = Some(s.to_string());
+                                        let t = strip_associated_guid_prefix(s.trim());
+                                        if !t.is_empty() {
+                                            out.reply_to_guid = Some(t.to_string());
+                                        }
                                     }
                                 }
                                 parsed_sub.push((f.number, b.to_vec()));
@@ -586,7 +630,8 @@ pub fn decode_chat_record(
     Ok(out)
 }
 
-/// Decode a decrypted `attachmentEncryptedv2` record (`cm` bplist + `ui` user info).
+/// Decode a decrypted `attachmentEncryptedv2` / `attachment` record (`cm` gzipped or raw
+/// bplist + optional `ui` user info).
 pub fn decode_attachment_record(
     record_name: &str,
     fields: &[(String, Vec<u8>)],
@@ -596,21 +641,132 @@ pub fn decode_attachment_record(
         ..Default::default()
     };
     if let Some(cm) = find_field(fields, "cm") {
-        if let Ok(val) = plist::from_bytes::<plist::Value>(cm) {
+        let inflated = decode_msgproto(cm).unwrap_or_else(|_| cm.to_vec());
+        let bp_slice = if inflated.starts_with(b"bplist00") {
+            inflated.as_slice()
+        } else if let Some(pos) = inflated.windows(8).position(|w| w == b"bplist00") {
+            &inflated[pos..]
+        } else {
+            inflated.as_slice()
+        };
+        if let Ok(val) = plist::from_bytes::<plist::Value>(bp_slice) {
             if let Some(d) = val.as_dictionary() {
-                out.guid = d.get("g").or_else(|| d.get("guid")).and_then(plist::Value::as_string).map(str::to_owned);
-                out.filename = d.get("f").or_else(|| d.get("filename")).and_then(plist::Value::as_string).map(str::to_owned);
-                out.uti = d.get("u").or_else(|| d.get("uti")).and_then(plist::Value::as_string).map(str::to_owned);
-                out.mime_type = d.get("m").or_else(|| d.get("mimeType")).and_then(plist::Value::as_string).map(str::to_owned);
-                out.transfer_name = d.get("tn").or_else(|| d.get("transferName")).and_then(plist::Value::as_string).map(str::to_owned);
+                out.guid = d
+                    .get("aguid")
+                    .or_else(|| d.get("g"))
+                    .or_else(|| d.get("guid"))
+                    .and_then(plist::Value::as_string)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                out.filename = d
+                    .get("fn")
+                    .or_else(|| d.get("f"))
+                    .or_else(|| d.get("filename"))
+                    .or_else(|| d.get("tn"))
+                    .and_then(plist::Value::as_string)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                out.uti = d
+                    .get("t")
+                    .or_else(|| d.get("u"))
+                    .or_else(|| d.get("uti"))
+                    .and_then(plist::Value::as_string)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                out.mime_type = d
+                    .get("mimet")
+                    .or_else(|| d.get("m"))
+                    .or_else(|| d.get("mimeType"))
+                    .and_then(plist::Value::as_string)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                out.transfer_name = d
+                    .get("tn")
+                    .or_else(|| d.get("transferName"))
+                    .or_else(|| d.get("fn"))
+                    .and_then(plist::Value::as_string)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                out.total_bytes = d
+                    .get("tb")
+                    .or_else(|| d.get("size"))
+                    .and_then(|v| {
+                        v.as_unsigned_integer()
+                            .or_else(|| v.as_signed_integer().and_then(|i| u64::try_from(i).ok()))
+                    });
             }
             out.metadata_plist = Some(val);
         }
     }
     if let Some(ui) = find_field(fields, "ui") {
-        out.user_info = plist::from_bytes::<plist::Value>(ui).ok();
+        let inflated = decode_msgproto(ui).unwrap_or_else(|_| ui.to_vec());
+        out.user_info = plist::from_bytes::<plist::Value>(&inflated).ok();
     }
     Ok(out)
+}
+
+/// Strip Apple's `p:0/` or `bp:` part prefix from an `associated_message_guid` or `thread_originator_guid`.
+pub fn strip_associated_guid_prefix(raw: &str) -> &str {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("bp:") {
+        return rest.trim();
+    }
+    if let Some(rest) = s.strip_prefix("p:") {
+        if let Some((_, guid)) = rest.split_once('/') {
+            return guid.trim();
+        }
+    }
+    s
+}
+
+/// Scan a raw Apple `streamtyped` `NSAttributedString` blob for
+/// `__kIMFileTransferGUIDAttributeName` attachment GUIDs (`at_0_<UUID>` or `<UUID>`).
+pub fn extract_streamtyped_attachment_guids(blob: &[u8]) -> Vec<String> {
+    const MARKER: &[u8] = b"__kIMFileTransferGUIDAttributeName";
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while let Some(rel) = blob[start..].windows(MARKER.len()).position(|w| w == MARKER) {
+        let after = start + rel + MARKER.len();
+        let window_end = (after + 160).min(blob.len());
+        let window = &blob[after..window_end];
+        // In streamtyped, the attribute value NSString follows shortly after `+` + length byte.
+        for i in 0..window.len() {
+            if window[i] == b'+' && i + 2 < window.len() {
+                let len = window[i + 1] as usize;
+                if (16..=80).contains(&len) && i + 2 + len <= window.len() {
+                    if let Ok(s) = std::str::from_utf8(&window[i + 2..i + 2 + len]) {
+                        let cand = s.trim();
+                        if is_plausible_transfer_guid(cand)
+                            && !out.iter().any(|e: &String| e.eq_ignore_ascii_case(cand))
+                        {
+                            out.push(cand.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        start = after;
+    }
+    out
+}
+
+fn is_plausible_transfer_guid(s: &str) -> bool {
+    let core = if let Some(rest) = s.strip_prefix("at_") {
+        rest.split_once('_').map_or(rest, |(_, u)| u)
+    } else {
+        s
+    };
+    core.len() >= 16
+        && core.contains('-')
+        && core
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Decode a decrypted `messageUpdateV1` record.
