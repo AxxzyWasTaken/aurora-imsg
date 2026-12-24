@@ -3644,6 +3644,15 @@ impl Messenger {
                         sender_token.as_deref(),
                         signer,
                     )?
+                } else if cmd == 100
+                    && !d.contains_key("E")
+                    && d.get("htu").and_then(plist::Value::as_boolean) == Some(true)
+                    && d.get("nr").and_then(plist::Value::as_boolean) == Some(true)
+                {
+                    log::debug!(
+                        "Ignoring unencrypted c=100 ephemeral control envelope (htu=true, nr=true)"
+                    );
+                    return Ok(None);
                 } else {
                     let mut outer_keys: Vec<String> = d.keys().cloned().collect();
                     outer_keys.sort();
@@ -4909,5 +4918,31 @@ mod tests {
             other => panic!("expected DecodeError on 404 offload, got {other:?}"),
         }
         assert!(matches!(events[3], ReceivedEvent::Delivered { .. }));
+    }
+
+    #[test]
+    fn test_unencrypted_ephemeral_c100_ignored() {
+        let bob = IdsMessageIdentity::generate().unwrap();
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(vec![0xBB; 32]),
+            bob,
+            "mailto:bob@example.com".into(),
+        );
+        let payload = write_bplist(&BValue::Dict(vec![
+            ("U".into(), BValue::data(&[0x61; 16])),
+            ("c".into(), BValue::UInt(100)),
+            ("e".into(), BValue::UInt(1_700_000_000_000_000_000)),
+            ("eX".into(), BValue::UInt(0)),
+            ("htu".into(), BValue::Bool(true)),
+            ("nr".into(), BValue::Bool(true)),
+            ("sP".into(), BValue::str("mailto:alice@example.com")),
+            ("t".into(), BValue::data(&[0xAA; 32])),
+            ("tP".into(), BValue::str("mailto:bob@example.com")),
+            ("v".into(), BValue::UInt(27001001)),
+        ]));
+        let res = messenger
+            .handle_madrid_payload(&payload, None)
+            .expect("ephemeral c=100 should not return Protocol error");
+        assert!(res.is_none(), "expected Ok(None), got {res:?}");
     }
 }

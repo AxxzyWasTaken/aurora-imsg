@@ -58,11 +58,31 @@ pub fn mmcs_agent() -> ureq::Agent {
         .build()
 }
 
+fn is_apple_cloud_s3_or_blob_host(lower: &str) -> bool {
+    if let Some(prefix) = lower.strip_suffix(".blob.core.windows.net") {
+        return !prefix.is_empty() && !prefix.contains('.');
+    }
+    let Some(rest) = lower.strip_suffix(".amazonaws.com") else {
+        return false;
+    };
+    let labels: Vec<&str> = rest.split('.').collect();
+    match labels.as_slice() {
+        // <bucket>.s3.amazonaws.com
+        [bucket, "s3"] => !bucket.is_empty(),
+        // <bucket>.s3.<region>.amazonaws.com
+        [bucket, "s3", region] => !bucket.is_empty() && !region.is_empty(),
+        // <bucket>.s3.dualstack.<region>.amazonaws.com (e.g. us-std-00001.s3.dualstack.us-east-1.amazonaws.com)
+        [bucket, "s3", "dualstack", region] => !bucket.is_empty() && !region.is_empty(),
+        _ => false,
+    }
+}
+
 /// Validate a bare hostname against strict Apple MMCS host policy.
 ///
 /// Rejects empty hosts, IP literals, path/query/fragment/port/CRLF/backslash
 /// characters (`?`, `#`, `:`, `\r`, `\n`, `\`, `/`, `@`), and any host outside
-/// Apple's MMCS/iCloud domains.
+/// Apple's MMCS/iCloud domains (including Apple's GCS, AWS S3, and Azure Blob
+/// MMCS chunk storage hosts).
 pub fn validate_apple_mmcs_host(host: &str) -> Result<()> {
     if host.is_empty() || host.len() > 253 {
         return Err(IMessageError::Protocol(format!(
@@ -102,7 +122,7 @@ pub fn validate_apple_mmcs_host(host: &str) -> Result<()> {
             || (lower.len() > suffix.len()
                 && lower.ends_with(suffix)
                 && lower.as_bytes()[lower.len() - suffix.len() - 1] == b'.')
-    });
+    }) || is_apple_cloud_s3_or_blob_host(&lower);
     if !allowed {
         return Err(IMessageError::Protocol(format!(
             "non-Apple MMCS host rejected: {host}"
@@ -1549,6 +1569,11 @@ mod tests {
         let ct21 = aes256_ctr_crypt(&ctr_key, &iv, chunk_pt);
         assert_eq!(decrypt_v2_chunk(&chunk_key, &id21_wire, &ct21).unwrap(), chunk_pt);
         assert!(validate_apple_mmcs_host("gcs-us-00003.content-storage-download.googleapis.com").is_ok());
+        assert!(validate_apple_mmcs_host("us-std-00001.s3.dualstack.us-east-1.amazonaws.com").is_ok());
+        assert!(validate_apple_mmcs_host("us-std-00001.s3.us-east-1.amazonaws.com").is_ok());
+        assert!(validate_apple_mmcs_host("applebucket.blob.core.windows.net").is_ok());
+        assert!(validate_apple_mmcs_host("evil.amazonaws.com").is_err());
+        assert!(validate_apple_mmcs_host("s3.dualstack.us-east-1.amazonaws.com").is_err());
     }
 
     #[test]
