@@ -78,11 +78,17 @@ pub const MAX_PACK_DEPTH: usize = 32;
 /// Maximum entry count in a single packed dict/array container.
 pub const MAX_PACK_CONTAINER_ENTRIES: usize = 1024;
 
-/// Default FIFO cache limit for `apns-pack-v1` when server omits explicit limits.
-pub const DEFAULT_CACHE_LIMIT: usize = 256;
+/// Default FIFO value-cache byte budget for `apns-pack-v1` when server omits explicit limits.
+pub const DEFAULT_CACHE_LIMIT: usize = 4096;
 
-/// Upper bound on negotiated cache size to bound per-connection memory.
-const MAX_CACHE_LIMIT: usize = 4096;
+/// Fixed rolling FIFO capacity for the `apns-pack-v1` key cache (`0x20` entries, 5-bit direct index `0..=31`).
+pub const KCACHE_MAX_ENTRIES: usize = 32;
+
+/// Per-entry HPACK-style byte overhead accounted in the `apns-pack-v1` value cache (`0x20` bytes).
+pub const VCACHE_ENTRY_OVERHEAD: usize = 32;
+
+/// Upper bound on negotiated value-cache byte budget to bound per-connection memory.
+const MAX_CACHE_LIMIT: usize = 65536;
 
 /// APNs packet command IDs.
 pub const CMD_CONNECT: u8 = 0x07;
@@ -1848,12 +1854,89 @@ impl PackedValue {
     }
 }
 
+fn varint_encoded_len(mut val: usize) -> usize {
+    let mut n = 1usize;
+    while val >= 0x80 {
+        val >>= 7;
+        n += 1;
+    }
+    n
+}
+
+fn tagged_encoded_len(bits: u8, val: usize) -> usize {
+    let mask = (1usize << bits) - 1;
+    if val < mask {
+        1
+    } else {
+        1 + varint_encoded_len(val - mask)
+    }
+}
+
+/// Exact wire-encoded length of a scalar `PackedValue` (conservative bound for `SendCache`).
+fn packed_value_encoded_len(val: &PackedValue) -> usize {
+    match val {
+        PackedValue::Bytes(b) => tagged_encoded_len(6, b.len()).saturating_add(b.len()),
+        PackedValue::String(s) => tagged_encoded_len(5, s.len()).saturating_add(s.len()),
+        PackedValue::Int(n) => {
+            if *n >= 0 && *n <= 31 {
+                1
+            } else {
+                let raw = n.unsigned_abs().to_be_bytes();
+                let first_nz = raw.iter().position(|&b| b != 0).unwrap_or(7);
+                1 + (8 - first_nz)
+            }
+        }
+        PackedValue::Bool(_) => 1,
+        PackedValue::Array(items) => {
+            let body: usize = items.iter().map(packed_value_encoded_len).sum();
+            tagged_encoded_len(4, items.len()).saturating_add(body)
+        }
+        PackedValue::Dict(entries) => {
+            let body: usize = entries
+                .iter()
+                .map(|(k, v)| {
+                    let klen = match k {
+                        PackedKey::FieldId(id) if *id <= 15 => 1,
+                        PackedKey::FieldId(_) => 2,
+                        PackedKey::Bytes(b) if b.is_empty() => 1,
+                        PackedKey::Bytes(b) => tagged_encoded_len(4, b.len() - 1) + b.len(),
+                    };
+                    klen.saturating_add(packed_value_encoded_len(v))
+                })
+                .sum();
+            tagged_encoded_len(4, entries.len()).saturating_add(body)
+        }
+    }
+}
+
+/// Conservative `vcache` byte cost for `RecvCache`: `min(wire_len, 1 + content_len) + 32`.
+///
+/// Exact match with `apsd` for all short values (`len + 33`), and never over-evicts
+/// relative to either `wire_len + 32` or `(type_byte + content_len) + 32` accounting.
+fn packed_value_recv_cost(val: &PackedValue, wire_len: usize) -> usize {
+    let content_plus_tag = match val {
+        PackedValue::Bytes(b) => b.len().saturating_add(1),
+        PackedValue::String(s) => s.len().saturating_add(1),
+        _ => wire_len,
+    };
+    wire_len
+        .min(content_plus_tag)
+        .saturating_add(VCACHE_ENTRY_OVERHEAD)
+}
+
 /// Connection-scoped FIFO compression cache for outbound `apns-pack-v1` packets.
+///
+/// Matches Apple's `apns-pack-v1` wire specification:
+/// - `kcache`: fixed 32-entry (`0x20`) rolling FIFO table (5-bit direct index `0..=31`).
+/// - `vcache`: byte-budget FIFO table capped at the negotiated ALPN limit (e.g. `4096` bytes),
+///   charging `encoded_wire_len + 32` bytes per cached value.
+/// - Passing `limit = 0` disables both caches (stateless encoding).
 #[derive(Clone, Debug)]
 pub struct SendCache {
     limit: usize,
     kcache: VecDeque<Vec<u8>>,
-    vcache: VecDeque<PackedValue>,
+    vcache: VecDeque<(PackedValue, usize)>,
+    vcache_bytes: usize,
 }
 
 impl SendCache {
@@ -1861,8 +1944,9 @@ impl SendCache {
         let clamped = limit.min(MAX_CACHE_LIMIT);
         Self {
             limit: clamped,
-            kcache: VecDeque::with_capacity(clamped.min(256)),
-            vcache: VecDeque::with_capacity(clamped.min(256)),
+            kcache: VecDeque::with_capacity(if clamped > 0 { KCACHE_MAX_ENTRIES } else { 0 }),
+            vcache: VecDeque::with_capacity(if clamped > 0 { 64 } else { 0 }),
+            vcache_bytes: 0,
         }
     }
 
@@ -1870,7 +1954,11 @@ impl SendCache {
         self.limit
     }
 
-    /// Find `key` in `kcache`, returning its 0-based index from the most recent entry.
+    pub fn vcache_bytes(&self) -> usize {
+        self.vcache_bytes
+    }
+
+    /// Find `key` in `kcache`, returning its 0-based index (`0..32`) from the most recent entry.
     pub fn find_key(&self, key: &[u8]) -> Option<usize> {
         let len = self.kcache.len();
         for idx in 0..len {
@@ -1881,12 +1969,12 @@ impl SendCache {
         None
     }
 
-    /// Insert `key` into the FIFO `kcache` (evicting oldest if at `limit`).
+    /// Insert `key` into the fixed 32-entry FIFO `kcache` (no-op when stateless `limit == 0`).
     pub fn push_key(&mut self, key: Vec<u8>) {
         if self.limit == 0 {
             return;
         }
-        if self.kcache.len() >= self.limit {
+        while self.kcache.len() >= KCACHE_MAX_ENTRIES {
             self.kcache.pop_front();
         }
         self.kcache.push_back(key);
@@ -1896,22 +1984,44 @@ impl SendCache {
     pub fn find_value(&self, val: &PackedValue) -> Option<usize> {
         let len = self.vcache.len();
         for idx in 0..len {
-            if &self.vcache[len - 1 - idx] == val {
+            if &self.vcache[len - 1 - idx].0 == val {
                 return Some(idx);
             }
         }
         None
     }
 
-    /// Insert `val` into the FIFO `vcache` (evicting oldest if at `limit`).
+    /// Return `true` if `val` is eligible for `vcache` insertion within this cache's byte budget.
+    pub fn can_cache_value(&self, val: &PackedValue) -> bool {
+        if self.limit == 0 || !should_cache_value(val) {
+            return false;
+        }
+        packed_value_encoded_len(val).saturating_add(VCACHE_ENTRY_OVERHEAD) <= self.limit
+    }
+
+    /// Insert `val` into the byte-budget FIFO `vcache` (evicting oldest entries while over `limit`).
     pub fn push_value(&mut self, val: PackedValue) {
+        let wire_len = packed_value_encoded_len(&val);
+        self.push_value_with_wire_len(val, wire_len);
+    }
+
+    /// Insert `val` with its measured encoded `wire_len` into the byte-budget FIFO `vcache`.
+    pub fn push_value_with_wire_len(&mut self, val: PackedValue, wire_len: usize) {
         if self.limit == 0 {
             return;
         }
-        if self.vcache.len() >= self.limit {
-            self.vcache.pop_front();
+        let cost = wire_len.saturating_add(VCACHE_ENTRY_OVERHEAD);
+        if cost > self.limit {
+            return;
         }
-        self.vcache.push_back(val);
+        while self.vcache_bytes.saturating_add(cost) > self.limit {
+            let Some((_, old_cost)) = self.vcache.pop_front() else {
+                break;
+            };
+            self.vcache_bytes = self.vcache_bytes.saturating_sub(old_cost);
+        }
+        self.vcache_bytes = self.vcache_bytes.saturating_add(cost);
+        self.vcache.push_back((val, cost));
     }
 }
 
@@ -1922,11 +2032,16 @@ impl Default for SendCache {
 }
 
 /// Connection-scoped FIFO decompression cache for inbound `apns-pack-v1` packets.
+///
+/// Matches Apple's `apns-pack-v1` wire specification:
+/// - `kcache`: always a fixed 32-entry (`0x20`) rolling FIFO table (5-bit direct index `0..=31`).
+/// - `vcache`: byte-budget FIFO table capped at the negotiated ALPN limit (e.g. `4096` bytes).
 #[derive(Clone, Debug)]
 pub struct RecvCache {
     limit: usize,
     kcache: VecDeque<Vec<u8>>,
-    vcache: VecDeque<PackedValue>,
+    vcache: VecDeque<(PackedValue, usize)>,
+    vcache_bytes: usize,
 }
 
 impl RecvCache {
@@ -1934,13 +2049,18 @@ impl RecvCache {
         let clamped = limit.min(MAX_CACHE_LIMIT);
         Self {
             limit: clamped,
-            kcache: VecDeque::with_capacity(clamped.min(256)),
-            vcache: VecDeque::with_capacity(clamped.min(256)),
+            kcache: VecDeque::with_capacity(KCACHE_MAX_ENTRIES),
+            vcache: VecDeque::with_capacity(if clamped > 0 { 64 } else { 0 }),
+            vcache_bytes: 0,
         }
     }
 
     pub fn limit(&self) -> usize {
         self.limit
+    }
+
+    pub fn vcache_bytes(&self) -> usize {
+        self.vcache_bytes
     }
 
     pub fn get_key(&self, idx_from_recent: usize) -> Result<Vec<u8>> {
@@ -1954,10 +2074,7 @@ impl RecvCache {
     }
 
     pub fn push_key(&mut self, key: Vec<u8>) {
-        if self.limit == 0 {
-            return;
-        }
-        if self.kcache.len() >= self.limit {
+        while self.kcache.len() >= KCACHE_MAX_ENTRIES {
             self.kcache.pop_front();
         }
         self.kcache.push_back(key);
@@ -1970,17 +2087,32 @@ impl RecvCache {
                 "packed vcache index {idx_from_recent} out of range (len {len})"
             )));
         }
-        Ok(self.vcache[len - 1 - idx_from_recent].clone())
+        Ok(self.vcache[len - 1 - idx_from_recent].0.clone())
     }
 
     pub fn push_value(&mut self, val: PackedValue) {
+        let wire_len = packed_value_encoded_len(&val);
+        self.push_value_with_wire_len(val, wire_len);
+    }
+
+    pub fn push_value_with_wire_len(&mut self, val: PackedValue, wire_len: usize) {
         if self.limit == 0 {
             return;
         }
-        if self.vcache.len() >= self.limit {
-            self.vcache.pop_front();
+        let cost = packed_value_recv_cost(&val, wire_len);
+        if cost > self.limit {
+            self.vcache.clear();
+            self.vcache_bytes = 0;
+            return;
         }
-        self.vcache.push_back(val);
+        while self.vcache_bytes.saturating_add(cost) > self.limit {
+            let Some((_, old_cost)) = self.vcache.pop_front() else {
+                break;
+            };
+            self.vcache_bytes = self.vcache_bytes.saturating_sub(old_cost);
+        }
+        self.vcache_bytes = self.vcache_bytes.saturating_add(cost);
+        self.vcache.push_back((val, cost));
     }
 }
 
@@ -2157,7 +2289,7 @@ pub fn pack_encode_attr(
     } else {
         None
     };
-    let insert_val = vref.is_none() && cache.limit() > 0 && should_cache_value(val);
+    let insert_val = vref.is_none() && cache.can_cache_value(val);
     let val_flags: u8 = if vref.is_some() {
         0x80
     } else if insert_val {
@@ -2167,6 +2299,8 @@ pub fn pack_encode_attr(
     };
 
     // Encode attr_tag + key bytes.
+    // `kcache` is capped at 32 entries (`0..=31`), so key back-references use a direct
+    // 5-bit index (`val_flags | 0x20 | kidx`) with NO continuation varint at `kidx == 31`.
     match key {
         PackedKey::FieldId(id) if *id <= 15 => {
             out.push(val_flags | (*id & 0x0F));
@@ -2174,7 +2308,8 @@ pub fn pack_encode_attr(
         PackedKey::FieldId(id) => {
             let kb = [*id];
             if let Some(kidx) = cache.find_key(&kb) {
-                write_tagged(5, val_flags | 0x20, kidx, out);
+                debug_assert!(kidx < KCACHE_MAX_ENTRIES);
+                out.push(val_flags | 0x20 | (kidx as u8));
             } else {
                 write_tagged(4, val_flags | 0x10, 0, out); // len - 1 = 0 => len = 1
                 out.push(*id);
@@ -2187,7 +2322,8 @@ pub fn pack_encode_attr(
         }
         PackedKey::Bytes(kb) => {
             if let Some(kidx) = cache.find_key(kb) {
-                write_tagged(5, val_flags | 0x20, kidx, out);
+                debug_assert!(kidx < KCACHE_MAX_ENTRIES);
+                out.push(val_flags | 0x20 | (kidx as u8));
             } else {
                 write_tagged(4, val_flags | 0x10, kb.len() - 1, out);
                 out.extend_from_slice(kb);
@@ -2200,9 +2336,11 @@ pub fn pack_encode_attr(
     if let Some(idx) = vref {
         write_tagged(8, 0x00, idx, out);
     } else {
+        let start = out.len();
         pack_encode_value(val, cache, out);
         if insert_val {
-            cache.push_value(val.clone());
+            let wire_len = out.len().saturating_sub(start);
+            cache.push_value_with_wire_len(val.clone(), wire_len);
         }
     }
 }
@@ -2348,9 +2486,18 @@ pub fn pack_decode_attr(
         .ok_or_else(|| IMessageError::Apns("truncated packed attr tag".into()))?;
     *input = rest;
 
-    // Decode key according to bits 5..4 (`0x20` = 5-bit kcache ref, `0x10` = literal, `0x00` = inline 4-bit ID).
+    if tag & 0xC0 == 0xC0 {
+        return Err(IMessageError::Apns(format!(
+            "invalid packed attr tag 0x{tag:02x}"
+        )));
+    }
+
+    // Decode key according to bits 5..4:
+    // - `tag & 0x20 != 0`: direct 5-bit `kcache` index (`0..=31`, NO continuation varint at 31).
+    // - `tag & 0x10 != 0`: literal key (`len = read_tagged(4) + 1`), inserted into 32-entry `kcache`.
+    // - `tag & 0x30 == 0`: inline 4-bit field ID (`0..=15`).
     let key = if tag & 0x20 != 0 {
-        let idx = read_tagged(5, tag, input)?;
+        let idx = (tag & 0x1F) as usize;
         PackedKey::Bytes(cache.get_key(idx)?)
     } else if tag & 0x10 != 0 {
         let len = read_tagged(4, tag, input)?
@@ -2379,9 +2526,11 @@ pub fn pack_decode_attr(
         let idx = read_tagged(8, first, input)?;
         cache.get_value(idx)?
     } else {
+        let before_len = input.len();
         let v = pack_decode_value(input, cache, depth)?;
         if tag & 0x40 != 0 {
-            cache.push_value(v.clone());
+            let wire_len = before_len.saturating_sub(input.len());
+            cache.push_value_with_wire_len(v.clone(), wire_len);
         }
         v
     };
@@ -3181,9 +3330,15 @@ impl Courier {
         &self.token
     }
 
-    /// Server-negotiated ALPN protocol string (e.g. `apns-pack-v1:256:256`).
+    /// Server-negotiated ALPN protocol string (e.g. `apns-pack-v1:4096:4096`).
     pub fn negotiated_alpn(&self) -> &str {
         &self.alpn
+    }
+
+    /// Return `true` when this courier stream has suffered a framing/cache desync or fatal I/O
+    /// error and must be reconnected before reuse.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     /// Generate the next positive 32-bit message ID.
@@ -3214,12 +3369,14 @@ impl Courier {
                 "APNs courier stream desynced; reconnect required".into(),
             ));
         }
-        self.stream
-            .write_all(wire)
-            .map_err(|e| IMessageError::Network(format!("courier write: {e}")))?;
-        self.stream
-            .flush()
-            .map_err(|e| IMessageError::Network(format!("courier flush: {e}")))?;
+        if let Err(e) = self.stream.write_all(wire) {
+            self.poisoned = true;
+            return Err(IMessageError::Network(format!("courier write: {e}")));
+        }
+        if let Err(e) = self.stream.flush() {
+            self.poisoned = true;
+            return Err(IMessageError::Network(format!("courier flush: {e}")));
+        }
         Ok(())
     }
 
@@ -3497,12 +3654,13 @@ impl Courier {
                     let start = off.saturating_sub(4);
                     let end = (off + 8).min(body.len());
                     log::warn!(
-                        "APNs packed decode failed (cmd=0x{command:02x} alpn={} body_len={} off={} klen={} vlen={} bytes={}): {e}",
+                        "APNs packed decode failed (cmd=0x{command:02x} alpn={} body_len={} off={} klen={} vlen={} vbytes={} bytes={}): {e}",
                         self.alpn,
                         body.len(),
                         off,
                         self.recv_cache.kcache.len(),
                         self.recv_cache.vcache.len(),
+                        self.recv_cache.vcache_bytes(),
                         hex::encode(&body[start..end]),
                     );
                     return Err(e);
@@ -3520,7 +3678,10 @@ impl Courier {
             ));
         }
         let mut cmd_buf = [0u8; 1];
-        self.stream.read_exact(&mut cmd_buf)?;
+        if let Err(e) = self.stream.read_exact(&mut cmd_buf) {
+            self.poisoned = true;
+            return Err(IMessageError::Io(e));
+        }
         self.read_packet_body(cmd_buf[0])
     }
 
@@ -3535,7 +3696,10 @@ impl Courier {
         self.set_read_timeout(Some(timeout))?;
         let mut cmd_buf = [0u8; 1];
         match self.stream.read(&mut cmd_buf) {
-            Ok(0) => Err(IMessageError::Network("courier EOF".into())),
+            Ok(0) => {
+                self.poisoned = true;
+                Err(IMessageError::Network("courier EOF".into()))
+            }
             Ok(1) => {
                 // Header byte arrived; give full body a generous read timeout so we never split a frame.
                 let _ = self.set_read_timeout(Some(timeout.max(Duration::from_secs(10))));
@@ -3550,7 +3714,10 @@ impl Courier {
             {
                 Ok(None)
             }
-            Err(e) => Err(IMessageError::Io(e)),
+            Err(e) => {
+                self.poisoned = true;
+                Err(IMessageError::Io(e))
+            }
         }
     }
 }
@@ -3768,8 +3935,8 @@ mod tests {
 
     #[test]
     fn packed_codec_roundtrips_all_value_types_and_fifo_caches() {
-        let mut sc = SendCache::new(4);
-        let mut rc = RecvCache::new(4);
+        let mut sc = SendCache::new(DEFAULT_CACHE_LIMIT);
+        let mut rc = RecvCache::new(DEFAULT_CACHE_LIMIT);
 
         let token = vec![0xAA; 32];
         let nested_dict = PackedValue::Dict(vec![
@@ -3820,8 +3987,10 @@ mod tests {
 
     #[test]
     fn packed_codec_evicts_fifo_at_cache_limit() {
-        let mut sc = SendCache::new(2);
-        let mut rc = RecvCache::new(2);
+        // Each 8-byte Data value costs (1 + 8) + 32 = 41 bytes in vcache.
+        // A 90-byte budget fits at most 2 entries (82 bytes); the 3rd evicts vals[0].
+        let mut sc = SendCache::new(90);
+        let mut rc = RecvCache::new(90);
         let vals = [
             vec![1u8; 8],
             vec![2u8; 8],
@@ -3838,9 +4007,22 @@ mod tests {
         assert_eq!(pkt.get_bytes(2), Some(vals[1].as_slice()));
         assert_eq!(pkt.get_bytes(3), Some(vals[2].as_slice()));
         assert_eq!(rc.vcache.len(), 2);
+        assert_eq!(rc.vcache_bytes(), 82);
         assert_eq!(rc.get_value(0).unwrap(), PackedValue::Bytes(vals[2].clone()));
         assert_eq!(rc.get_value(1).unwrap(), PackedValue::Bytes(vals[1].clone()));
         assert!(rc.get_value(2).is_err());
+
+        // Oversized 0x40 literal value (> limit) must never underflow vcache_bytes.
+        let mut big_wire = vec![CMD_MESSAGE];
+        let mut body = vec![0x41]; // FieldId(1) + 0x40 cache-insert
+        write_tagged(6, 0x00, 100, &mut body);
+        body.extend_from_slice(&vec![0xEF; 100]);
+        encode_body_len(body.len(), &mut big_wire);
+        big_wire.extend_from_slice(&body);
+        let big_pkt = pack_decode_packet(&big_wire, &mut rc).unwrap();
+        assert_eq!(big_pkt.get_bytes(1).map(<[u8]>::len), Some(100));
+        assert_eq!(rc.vcache.len(), 0);
+        assert_eq!(rc.vcache_bytes(), 0);
     }
 
     #[test]
@@ -4115,48 +4297,192 @@ mod tests {
     }
 
     #[test]
-    fn packed_kcache_4bit_ref_handles_index_15_and_above() {
-        let mut sc = SendCache::new(64);
-        let mut rc = RecvCache::new(64);
+    fn packed_kcache_direct_5bit_index_31_and_32_entry_cap() {
+        let mut sc = SendCache::new(DEFAULT_CACHE_LIMIT);
+        let mut rc = RecvCache::new(DEFAULT_CACHE_LIMIT);
 
-        // Push 20 distinct keys into kcache.
+        // Push 37 distinct literal keys (matching live session klen=37 before cap).
+        // Both SendCache and RecvCache must cap kcache at exactly 32 entries (keys 05..=36).
         let mut init_attrs = Vec::new();
-        for i in 0..20usize {
+        for i in 0..37usize {
             init_attrs.push((
-                PackedKey::Bytes(format!("key_{i:02}").into_bytes()),
+                PackedKey::Bytes(format!("k{i:02}").into_bytes()),
                 PackedValue::Int(i as i64),
             ));
         }
         let wire1 = pack_encode_with_cache(CMD_MESSAGE, &init_attrs, &mut sc);
         let pkt1 = pack_decode_packet(&wire1, &mut rc).unwrap();
-        assert_eq!(pkt1.attrs.len(), 20);
+        assert_eq!(pkt1.attrs.len(), 37);
+        assert_eq!(sc.kcache.len(), KCACHE_MAX_ENTRIES);
+        assert_eq!(rc.kcache.len(), KCACHE_MAX_ENTRIES);
+        // Index 31 is the oldest surviving key ("k05"); index 28 is "k08"; index 0 is "k36".
+        assert_eq!(rc.get_key(31).unwrap(), b"k05");
+        assert_eq!(rc.get_key(28).unwrap(), b"k08");
+        assert_eq!(rc.get_key(0).unwrap(), b"k36");
+        assert!(rc.get_key(32).is_err());
 
-        // Now reference key index 15 ("key_04"), index 16 ("key_03"), and index 19 ("key_00")
-        // with a 126-byte Data payload (0x3F 0x3F) right after index 15 (0x2F 0x00) — the exact
-        // sequence that previously triggered "packed kcache index 94 out of range" under 5-bit decode.
-        let payload_126 = vec![0x42u8; 126];
-        let attrs2 = vec![
+        // Populate 11 distinct vcache entries (matching live capture vlen=11).
+        let mut vcache_attrs = Vec::new();
+        for i in 0..11usize {
+            vcache_attrs.push((
+                PackedKey::FieldId(1),
+                PackedValue::String(format!("cached_val_{i:02}")),
+            ));
+        }
+        let vwire = pack_encode_with_cache(CMD_MESSAGE, &vcache_attrs, &mut sc);
+        let _ = pack_decode_packet(&vwire, &mut rc).unwrap();
+        assert_eq!(rc.vcache.len(), 11);
+
+        // Reproduce the EXACT live Apple wire capture (`2026-12-24T15:38:42.611Z`):
+        //   body[27..39] = a0 78 bf 08 3c 10 42 fb 44 73 62 3b ...
+        // - attr 0: inline field 1, value = a0 78 (1-byte positive int = 120, e.g. c=120)
+        // - attr 1: bf 08 => tag=0xbf (0x80 vcache ref | 0x20 kcache ref | idx=31), vcache idx=8
+        // - attr 2: 3c 10 42 fb 44 73 62 3b ... => tag=0x3c (kcache idx=28), 16-byte Data UUID
+        let uuid16: [u8; 16] = [
+            0x42, 0xfb, 0x44, 0x73, 0x62, 0x3b, 0x4a, 0x11, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44,
+            0x33, 0x22,
+        ];
+        let mut raw_body = vec![
+            0x01, // FieldId(1), uncached literal
+            0xa0, 0x78, // Int(120)
+            0xbf, 0x08, // kcache[31] ("k05") + vcache[8] ("cached_val_02")
+            0x3c, 0x10, // kcache[28] ("k08") + 16-byte Data
+        ];
+        raw_body.extend_from_slice(&uuid16);
+        let mut live_pkt = vec![CMD_MESSAGE];
+        encode_body_len(raw_body.len(), &mut live_pkt);
+        live_pkt.extend_from_slice(&raw_body);
+
+        let decoded_live = pack_decode_packet(&live_pkt, &mut rc).unwrap();
+        assert_eq!(decoded_live.attrs.len(), 3);
+        assert_eq!(decoded_live.attrs[0], (PackedKey::FieldId(1), PackedValue::Int(120)));
+        assert_eq!(
+            decoded_live.attrs[1],
             (
-                PackedKey::Bytes(b"key_04".to_vec()),
+                PackedKey::Bytes(b"k05".to_vec()),
+                PackedValue::String("cached_val_02".into())
+            )
+        );
+        assert_eq!(
+            decoded_live.attrs[2],
+            (
+                PackedKey::Bytes(b"k08".to_vec()),
+                PackedValue::Bytes(uuid16.to_vec())
+            )
+        );
+
+        // Also reproduce the 13:14:53Z live capture pattern: kcache[31] (0x3f / 0x7f) directly
+        // followed by a Data payload whose vtag is 0x3f (63) — previously parsed as 31 + 63 = 94!
+        let payload_300 = vec![0x33u8; 300]; // > 256 B => uncached (tag = 0x3f, vtag = 0x3f ...)
+        let payload_126 = vec![0x42u8; 126]; // 4..=256 B => cached (tag = 0x7f, vtag = 0x3f 0x3f ...)
+        let attrs_roundtrip = vec![
+            // kcache[31] + vcache[8] hit (0xbf 0x08) — verify encoder emits NO spurious 0x00 byte!
+            (
+                PackedKey::Bytes(b"k05".to_vec()),
+                PackedValue::String("cached_val_02".into()),
+            ),
+            // kcache[31] + uncached 300-byte Data (0x3f 0x3f ...)
+            (
+                PackedKey::Bytes(b"k05".to_vec()),
+                PackedValue::Bytes(payload_300.clone()),
+            ),
+            // kcache[31] + cached 126-byte Data (0x7f 0x3f 0x3f ...)
+            (
+                PackedKey::Bytes(b"k05".to_vec()),
                 PackedValue::Bytes(payload_126.clone()),
             ),
-            (
-                PackedKey::Bytes(b"key_03".to_vec()),
-                PackedValue::String("idx16".into()),
-            ),
-            (
-                PackedKey::Bytes(b"key_00".to_vec()),
-                PackedValue::Int(19),
-            ),
         ];
-        let wire2 = pack_encode_with_cache(CMD_MESSAGE, &attrs2, &mut sc);
+        let wire2 = pack_encode_with_cache(CMD_MESSAGE, &attrs_roundtrip, &mut sc);
+        // Verify the encoded attr for kcache[31] + vcache[8] contains exact bytes [0xbf, 0x08],
+        // NOT [0xbf, 0x00, 0x08], and kcache[31] + 0x3f Data emits [0x3f, 0x3f] and [0x7f, 0x3f, 0x3f].
+        assert!(
+            wire2.windows(2).any(|w| w == [0xbf, 0x08]),
+            "encoder must emit single-byte direct 5-bit kcache[31] tag 0xbf followed by vcache idx 0x08"
+        );
+        assert!(
+            !wire2.windows(3).any(|w| w == [0xbf, 0x00, 0x08]),
+            "encoder must not emit continuation byte after kcache[31]"
+        );
+        assert!(wire2.windows(2).any(|w| w == [0x3f, 0x3f]));
+        assert!(wire2.windows(3).any(|w| w == [0x7f, 0x3f, 0x3f]));
+
         let pkt2 = pack_decode_packet(&wire2, &mut rc).unwrap();
         assert_eq!(pkt2.attrs.len(), 3);
-        assert_eq!(pkt2.attrs[0].0, PackedKey::Bytes(b"key_04".to_vec()));
-        assert_eq!(pkt2.attrs[0].1, PackedValue::Bytes(payload_126));
-        assert_eq!(pkt2.attrs[1].0, PackedKey::Bytes(b"key_03".to_vec()));
-        assert_eq!(pkt2.attrs[1].1, PackedValue::String("idx16".into()));
-        assert_eq!(pkt2.attrs[2].0, PackedKey::Bytes(b"key_00".to_vec()));
-        assert_eq!(pkt2.attrs[2].1, PackedValue::Int(19));
+        assert_eq!(
+            pkt2.attrs[0],
+            (
+                PackedKey::Bytes(b"k05".to_vec()),
+                PackedValue::String("cached_val_02".into())
+            )
+        );
+        assert_eq!(
+            pkt2.attrs[1],
+            (
+                PackedKey::Bytes(b"k05".to_vec()),
+                PackedValue::Bytes(payload_300)
+            )
+        );
+        assert_eq!(
+            pkt2.attrs[2],
+            (
+                PackedKey::Bytes(b"k05".to_vec()),
+                PackedValue::Bytes(payload_126)
+            )
+        );
+
+        // Invalid attribute tag mode 0b11 (0xC0..0xFF) must be rejected cleanly.
+        let bad_pkt = vec![CMD_MESSAGE, 2, 0xc1, 0x80];
+        assert!(pack_decode_packet(&bad_pkt, &mut rc).is_err());
+    }
+
+    #[test]
+    fn packed_codec_4096_byte_stream_cycles_kcache_and_vcache_without_desync() {
+        let mut sc = SendCache::new(DEFAULT_CACHE_LIMIT);
+        let mut rc = RecvCache::new(DEFAULT_CACHE_LIMIT);
+
+        // Cycle 96 keys (3x the 32-entry kcache) and 96 values of 48..80 bytes (> 4096 B total),
+        // exercising both single-byte and multi-byte Data length prefixes + FIFO eviction.
+        for round in 0..96usize {
+            let key = format!("hdr_key_{round:03}").into_bytes();
+            let val_len = 48 + (round % 33); // spans < 63 and >= 63 byte varint boundary
+            let val = vec![(round & 0xFF) as u8; val_len];
+            let attrs = vec![
+                (PackedKey::Bytes(key.clone()), PackedValue::Bytes(val.clone())),
+                // Immediate reuse of same key (kcache[0]) and value (vcache[0]).
+                (PackedKey::Bytes(key.clone()), PackedValue::Bytes(val.clone())),
+            ];
+            let wire = pack_encode_with_cache(CMD_MESSAGE, &attrs, &mut sc);
+            let pkt = pack_decode_packet(&wire, &mut rc).unwrap();
+            assert_eq!(pkt.attrs.len(), 2);
+            assert_eq!(pkt.attrs[0], (PackedKey::Bytes(key.clone()), PackedValue::Bytes(val.clone())));
+            assert_eq!(pkt.attrs[1], (PackedKey::Bytes(key), PackedValue::Bytes(val)));
+            assert!(rc.kcache.len() <= KCACHE_MAX_ENTRIES);
+            assert!(rc.vcache_bytes() <= DEFAULT_CACHE_LIMIT);
+            assert!(sc.kcache.len() <= KCACHE_MAX_ENTRIES);
+            assert!(sc.vcache_bytes() <= DEFAULT_CACHE_LIMIT);
+        }
+        assert_eq!(rc.kcache.len(), KCACHE_MAX_ENTRIES);
+        assert!(rc.vcache.len() < 96, "vcache must have evicted older entries under 4096 B budget");
+
+        // Reference the oldest surviving key (kcache[31] = hdr_key_064) and oldest surviving
+        // value in SendCache to confirm both caches stayed 100% in lockstep.
+        let oldest_key = b"hdr_key_064".to_vec();
+        let oldest_val = sc.vcache.front().unwrap().0.clone();
+        let check_attrs = vec![(PackedKey::Bytes(oldest_key.clone()), oldest_val.clone())];
+        let wire = pack_encode_with_cache(CMD_MESSAGE, &check_attrs, &mut sc);
+        let pkt = pack_decode_packet(&wire, &mut rc).unwrap();
+        assert_eq!(pkt.attrs[0], (PackedKey::Bytes(oldest_key), oldest_val));
+
+        // RecvCache with vcache budget 0 still tracks the 32-entry kcache.
+        let mut rc_zero = RecvCache::new(0);
+        let mut sc_keys = SendCache::new(DEFAULT_CACHE_LIMIT);
+        let k_attrs = vec![
+            (PackedKey::Bytes(b"zero_vcache_key".to_vec()), PackedValue::Int(1)),
+            (PackedKey::Bytes(b"zero_vcache_key".to_vec()), PackedValue::Int(2)),
+        ];
+        let k_wire = pack_encode_with_cache(CMD_MESSAGE, &k_attrs, &mut sc_keys);
+        let k_pkt = pack_decode_packet(&k_wire, &mut rc_zero).unwrap();
+        assert_eq!(k_pkt.attrs.len(), 2);
+        assert_eq!(k_pkt.attrs[1], (PackedKey::Bytes(b"zero_vcache_key".to_vec()), PackedValue::Int(2)));
     }
 }

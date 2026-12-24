@@ -103,14 +103,14 @@ packet = bytes([command]) + encode_body_len(len(body)) + body
 
 #### Complete `apns-pack-v1` Attribute and Value Bit Grammar
 
-Each attribute inside `body` starts with a 1-byte `tag` that selects key encoding and value caching (connection-scoped FIFO caches `kcache` and `vcache` capped at the negotiated `apns-pack-v1:<send>:<recv>` limits):
+Each attribute inside `body` starts with a 1-byte `tag` that selects key encoding and value caching (`kcache` is a fixed 32-entry FIFO table; `vcache` is a byte-budget FIFO table capped at the negotiated `apns-pack-v1:<send>:<recv>` byte limits, default `4096`, charging `encoded_len + 32` bytes per entry):
 
 | `attr_tag` Bitmask | Meaning |
 | --- | --- |
 | `tag & 0x80 != 0` | Value is an 8-bit tagged varint index into `vcache` (`vcache[len - 1 - idx]`) |
-| `tag & 0x40 != 0` | Insert the decoded literal value into `vcache` (evict oldest FIFO if at `cache_limit`) |
-| `tag & 0x20 != 0` | Key is a back-reference index into `kcache` (`read_tagged_varint(5, tag)`) |
-| `tag & 0x10 != 0` | Key is literal bytes (`len = read_tagged_varint(4, tag) + 1`), inserted into `kcache` |
+| `tag & 0x40 != 0` | Insert the decoded literal value into `vcache` (evict oldest FIFO while total bytes exceed limit) |
+| `tag & 0x20 != 0` | Key is a direct 5-bit back-reference index into the 32-entry `kcache` (`tag & 0x1F`, `0..=31`, no continuation varint) |
+| `tag & 0x10 != 0` | Key is literal bytes (`len = read_tagged_varint(4, tag) + 1`), inserted into the 32-entry `kcache` |
 | `tag & 0x30 == 0` | Key is a single inline 4-bit field ID (`tag & 0x0F`, e.g., `1..15`) |
 
 When `tag & 0x80 == 0`, a literal packed value follows, dispatched by its top 2 bits (`vtag >> 6`):

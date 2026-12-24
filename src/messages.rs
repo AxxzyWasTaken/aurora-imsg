@@ -2681,8 +2681,18 @@ impl Messenger {
             if rem.is_zero() {
                 break;
             }
-            let Some(pkt) = self.courier.read_packet_timeout(rem)? else {
-                break;
+            let pkt = match self.courier.read_packet_timeout(rem) {
+                Ok(Some(pkt)) => pkt,
+                Ok(None) => break,
+                Err(e) => {
+                    // The outbound c=100 message has already been written and flushed to
+                    // Apple's courier. Returning Ok(guid) keeps the delivered message in
+                    // local storage while the poisoned courier forces the caller to reconnect.
+                    log::warn!(
+                        "APNs read failed while awaiting c=255 confirmation after send (guid={guid}): {e}; keeping sent message"
+                    );
+                    break;
+                }
             };
             if let Some((_ack_id, status)) = pkt.as_ack() {
                 if status != 0 {
@@ -3371,6 +3381,11 @@ impl Messenger {
         targets: &[DeviceTarget],
         request_delivery_receipt: bool,
     ) -> Result<()> {
+        if self.courier.is_poisoned() {
+            return Err(IMessageError::Network(
+                "APNs courier stream desynced; reconnect required".into(),
+            ));
+        }
         let own_token = self.courier.token().to_vec();
         let mut by_proto: HashMap<&'static str, Vec<BValue>> = HashMap::new();
 
