@@ -46,7 +46,7 @@ pub const ATTACHMENT_MANATEE_ZONE: &str = "attachmentManateeZone";
 /// CloudKit zone storing message updates (edits, unsends, tapbacks).
 pub const MESSAGE_UPDATE_ZONE: &str = "messageUpdateZone";
 /// Current CloudKit history enrichment version (balloons + attachmentManateeZone + tapbacks).
-pub const CLOUD_ENRICHMENT_VERSION: u32 = 2;
+pub const CLOUD_ENRICHMENT_VERSION: u32 = 3;
 /// Seconds between Unix epoch (1970-01-01) and Apple CoreData/Cocoa epoch (2001-01-01).
 const APPLE_EPOCH_OFFSET_SECS: u64 = 978_307_200;
 /// Maximum balloon payload size persisted per message in `store.json` (128 KiB).

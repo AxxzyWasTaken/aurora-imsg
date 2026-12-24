@@ -734,9 +734,12 @@ pub fn extract_streamtyped_attachment_guids(blob: &[u8]) -> Vec<String> {
         let after = start + rel + MARKER.len();
         let window_end = (after + 160).min(blob.len());
         let window = &blob[after..window_end];
-        // In streamtyped, the attribute value NSString follows shortly after `+` + length byte.
+        // In streamtyped, the attribute value NSString follows either:
+        // - `+<len><utf8>` (inline NSString), or
+        // - `<0x96><len><utf8>` (backreferenced NSString class, e.g. `86 92 84 96 96 29 at_0_<UUID>`).
+        let mut found = false;
         for i in 0..window.len() {
-            if window[i] == b'+' && i + 2 < window.len() {
+            if (window[i] == b'+' || window[i] == 0x96) && i + 2 < window.len() {
                 let len = window[i + 1] as usize;
                 if (16..=80).contains(&len) && i + 2 + len <= window.len() {
                     if let Ok(s) = std::str::from_utf8(&window[i + 2..i + 2 + len]) {
@@ -745,8 +748,26 @@ pub fn extract_streamtyped_attachment_guids(blob: &[u8]) -> Vec<String> {
                             && !out.iter().any(|e: &String| e.eq_ignore_ascii_case(cand))
                         {
                             out.push(cand.to_string());
+                            found = true;
                             break;
                         }
+                    }
+                }
+            }
+        }
+        // Fallback: scan directly for `at_<part>_<UUID>` inside the window.
+        if !found {
+            if let Some(at_pos) = window.windows(3).position(|w| w == b"at_") {
+                let end = window[at_pos..]
+                    .iter()
+                    .position(|b| !(b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_'))
+                    .map_or(window.len(), |n| at_pos + n);
+                if let Ok(s) = std::str::from_utf8(&window[at_pos..end]) {
+                    let cand = s.trim();
+                    if is_plausible_transfer_guid(cand)
+                        && !out.iter().any(|e: &String| e.eq_ignore_ascii_case(cand))
+                    {
+                        out.push(cand.to_string());
                     }
                 }
             }
@@ -933,5 +954,15 @@ mod tests {
         let chat = decode_chat_record("chat1", &[("proto001".into(), chat_proto.to_vec())]).unwrap();
         assert_eq!(chat.guid.as_deref(), Some("CHAT"));
         assert_eq!(chat.display_name.as_deref(), Some("Team"));
+
+        // Streamtyped backreferenced NSString transfer GUID (`86 92 84 96 96 <len> at_0_<UUID>`)
+        let mut st_att = b"__kIMFileTransferGUIDAttributeName".to_vec();
+        st_att.extend_from_slice(&[0x86, 0x92, 0x84, 0x96, 0x96, 0x29]);
+        st_att.extend_from_slice(b"at_0_11111111-2222-3333-4444-555555555555");
+        st_att.extend_from_slice(&[0x86, 0x92]);
+        assert_eq!(
+            extract_streamtyped_attachment_guids(&st_att),
+            vec!["at_0_11111111-2222-3333-4444-555555555555".to_string()]
+        );
     }
 }
