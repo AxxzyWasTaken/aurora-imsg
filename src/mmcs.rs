@@ -46,10 +46,13 @@ const ALLOWED_APPLE_MMCS_DOMAINS: &[&str] = &[
 type HmacSha256 = Hmac<Sha256>;
 
 /// Build a `ureq::Agent` configured for MMCS transfers: Apple TLS root trust,
-/// 60-second timeout, and HTTP redirects strictly disabled (`redirects(0)`).
+/// 30s connect / 60s read-write idle timeouts (so large 100+ MB videos finish
+/// without hitting a hard 60s total cap), and HTTP redirects strictly disabled.
 pub fn mmcs_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(60))
+        .timeout_connect(Duration::from_secs(30))
+        .timeout_read(Duration::from_secs(60))
+        .timeout_write(Duration::from_secs(60))
         .redirects(0)
         .tls_config(crate::tls::apple_tls_config())
         .build()

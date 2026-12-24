@@ -63,6 +63,59 @@ pub const TOPIC_PRIVATE_IDS: &str = "com.apple.private.ids";
 pub const DEFAULT_ID_QUERY_URL: &str =
     "https://query.ess.apple.com/WebObjects/QueryService.woa/wa/query";
 
+/// Short-lived MMCS `c = 151` authorization payload returned by
+/// [`Messenger::request_attachment_download_auth`] so the blocking HTTP transfer
+/// can run on a background worker thread without stalling APNs.
+#[derive(Clone, Debug)]
+pub struct MmcsDownloadAuth {
+    pub auth_token: Option<String>,
+    pub inline_cb: Option<Vec<u8>>,
+    pub requestor_id: Option<String>,
+}
+
+/// Complete an MMCS attachment download and decryption using an authorization
+/// obtained from [`Messenger::request_attachment_download_auth`].
+pub fn finish_attachment_download(
+    att: &AttachmentXml,
+    mmcs_cfg: &MmcsConfig,
+    auth: &MmcsDownloadAuth,
+) -> Result<Vec<u8>> {
+    let agent = crate::mmcs::mmcs_agent();
+    let pt = if let Some(cb) = &auth.inline_cb {
+        let auth_resp = prost::Message::decode(cb.as_slice()).map_err(|e| {
+            IMessageError::Protocol(format!("MMCS c=151 AuthorizeGetResponse decode: {e}"))
+        })?;
+        crate::mmcs::download_attachment_from_response(
+            &agent,
+            mmcs_cfg,
+            &auth_resp,
+            &att.decryption_key,
+        )?
+    } else {
+        let token = auth.auth_token.as_deref().ok_or_else(|| {
+            IMessageError::Network("timed out waiting for c=151 MMCS download token".into())
+        })?;
+        let owner = auth.requestor_id.as_deref().unwrap_or(&att.mmcs_owner);
+        crate::mmcs::download_attachment(
+            &agent,
+            mmcs_cfg,
+            &att.mmcs_url,
+            owner,
+            &att.signature,
+            token,
+            &att.decryption_key,
+        )?
+    };
+    if att.file_size > 0 && pt.len() as u64 != att.file_size {
+        return Err(IMessageError::Crypto(format!(
+            "MMCS decrypted size {} != expected datasize {}",
+            pt.len(),
+            att.file_size
+        )));
+    }
+    Ok(pt)
+}
+
 /// Upper bound on gzip-inflated payloads (16 MiB) to defend against zip bombs.
 const MAX_GZIP_INFLATED: u64 = 16 * 1024 * 1024;
 
@@ -2473,11 +2526,14 @@ impl Messenger {
 
     /// Request a signed MMCS download token (`c = 151`), fetch encrypted bytes
     /// over HTTPS, and decrypt with `AES-256-CTR(att.decryption_key, IV = 0)`.
-    pub fn download_attachment(
+    /// Request an MMCS `c = 151` download authorization over APNs without performing the
+    /// blocking HTTP transfer. Call [`finish_attachment_download`] on a background thread
+    /// to download and decrypt large media without stalling the APNs receive loop.
+    pub fn request_attachment_download_auth(
         &mut self,
         att: &AttachmentXml,
         mmcs_cfg: &MmcsConfig,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<MmcsDownloadAuth> {
         validate_mmcs_url(&att.mmcs_url, mmcs_cfg.allow_insecure_http)?;
         let req_id = random_msg_id();
         let req = write_bplist(&BValue::Dict(vec![
@@ -2559,40 +2615,26 @@ impl Messenger {
             break;
         }
 
-        let agent = crate::mmcs::mmcs_agent();
-        let pt = if let Some(cb) = inline_cb {
-            let auth_resp = prost::Message::decode(cb.as_slice()).map_err(|e| {
-                IMessageError::Protocol(format!("MMCS c=151 AuthorizeGetResponse decode: {e}"))
-            })?;
-            crate::mmcs::download_attachment_from_response(
-                &agent,
-                mmcs_cfg,
-                &auth_resp,
-                &att.decryption_key,
-            )?
-        } else {
-            let token = auth_token.ok_or_else(|| {
-                IMessageError::Network("timed out waiting for c=151 MMCS download token".into())
-            })?;
-            let owner = requestor_id.as_deref().unwrap_or(&att.mmcs_owner);
-            crate::mmcs::download_attachment(
-                &agent,
-                mmcs_cfg,
-                &att.mmcs_url,
-                owner,
-                &att.signature,
-                &token,
-                &att.decryption_key,
-            )?
-        };
-        if att.file_size > 0 && pt.len() as u64 != att.file_size {
-            return Err(IMessageError::Crypto(format!(
-                "MMCS decrypted size {} != expected datasize {}",
-                pt.len(),
-                att.file_size
-            )));
+        if inline_cb.is_none() && auth_token.is_none() {
+            return Err(IMessageError::Network(
+                "timed out waiting for c=151 MMCS download token".into(),
+            ));
         }
-        Ok(pt)
+
+        Ok(MmcsDownloadAuth {
+            auth_token,
+            inline_cb,
+            requestor_id,
+        })
+    }
+
+    pub fn download_attachment(
+        &mut self,
+        att: &AttachmentXml,
+        mmcs_cfg: &MmcsConfig,
+    ) -> Result<Vec<u8>> {
+        let auth = self.request_attachment_download_auth(att, mmcs_cfg)?;
+        finish_attachment_download(att, mmcs_cfg, &auth)
     }
 
     /// Rename a group chat (`c = 190`, `type = "n"`).
