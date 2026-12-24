@@ -10,7 +10,9 @@ use base64::Engine as _;
 use zeroize::ZeroizeOnDrop;
 
 /// Default SecureBackup record label for Protected Cloud Storage / iCloud Keychain.
-pub const DEFAULT_PCS_ESCROW_LABEL: &str = "com.apple.protectedcloudstorage.record";
+/// Default SecureBackup Escrow record label for `GETRECORDS` (matching Apple's
+/// `EscrowAccountInfoRequest`, which returns all iCDP / Octagon device records).
+pub const DEFAULT_PCS_ESCROW_LABEL: &str = "com.apple.securebackup.record";
 /// Protocol version word sent in Escrow Proxy plist requests.
 pub const ESCROW_PROTOCOL_VERSION: i64 = 1;
 
@@ -430,7 +432,8 @@ pub fn parse_get_records_response(dict: &plist::Dictionary) -> Result<Vec<Escrow
     check_escrow_status(dict)?;
     let mut out = Vec::new();
     let Some(records) = dict
-        .get("records")
+        .get("metadataList")
+        .or_else(|| dict.get("records"))
         .or_else(|| dict.get("results"))
         .and_then(|v| v.as_array())
     else {
@@ -441,47 +444,41 @@ pub fn parse_get_records_response(dict: &plist::Dictionary) -> Result<Vec<Escrow
         let Some(rec) = entry.as_dictionary() else {
             continue;
         };
-        let record_id = rec
-            .get("recordId")
-            .or_else(|| rec.get("recordID"))
-            .and_then(|v| v.as_string())
-            .unwrap_or("")
-            .to_string();
-        if record_id.is_empty() {
-            continue;
-        }
         let label = rec
             .get("label")
             .and_then(|v| v.as_string())
             .unwrap_or(DEFAULT_PCS_ESCROW_LABEL)
             .to_string();
-        let metadata = rec
-            .get("metadata")
-            .and_then(|v| v.as_dictionary())
-            .cloned()
-            .unwrap_or_default();
+        let record_id = rec
+            .get("recordId")
+            .or_else(|| rec.get("recordID"))
+            .and_then(|v| v.as_string())
+            .map(str::to_owned)
+            .or_else(|| {
+                label
+                    .strip_prefix("com.apple.icdp.record.")
+                    .map(|s| s.strip_suffix(".double").unwrap_or(s).to_owned())
+            })
+            .unwrap_or_else(|| label.clone());
+        if record_id.is_empty() {
+            continue;
+        }
+        let metadata = decode_record_metadata(rec.get("metadata"));
         let bottle_id = rec
             .get("bottleID")
             .or_else(|| metadata.get("bottleID"))
+            .or_else(|| metadata.get("BottleID"))
             .and_then(|v| v.as_string())
             .map(str::to_owned);
-        let remaining_attempts = rec
-            .get("remainingAttempts")
-            .and_then(|v| v.as_unsigned_integer())
-            .and_then(|n| u32::try_from(n).ok());
-        let silent_attempt_allowed = rec
-            .get("silentAttemptAllowed")
-            .and_then(|v| v.as_boolean())
-            .unwrap_or(false);
+        let remaining_attempts = parse_u32_field(rec.get("remainingAttempts"))
+            .or_else(|| parse_u32_field(rec.get("SecureBackupRemainingAttempts")));
+        let silent_attempt_allowed = parse_bool_field(rec.get("silentAttemptAllowed"));
         let srp_salt = extract_bytes_field(rec, "srpSalt")
             .or_else(|| extract_bytes_field(&metadata, "srpSalt"))
             .or_else(|| extract_bytes_field(&metadata, "salt"));
-        let pbkdf2_rounds = rec
-            .get("pbkdf2Iterations")
-            .or_else(|| metadata.get("pbkdf2Iterations"))
-            .or_else(|| metadata.get("rounds"))
-            .and_then(|v| v.as_unsigned_integer())
-            .and_then(|n| u32::try_from(n).ok());
+        let pbkdf2_rounds = parse_u32_field(rec.get("pbkdf2Iterations"))
+            .or_else(|| parse_u32_field(metadata.get("pbkdf2Iterations")))
+            .or_else(|| parse_u32_field(metadata.get("rounds")));
         let club_cert_der = extract_bytes_field(rec, "escrowCertificate")
             .or_else(|| extract_bytes_field(rec, "cert"));
 
@@ -498,6 +495,45 @@ pub fn parse_get_records_response(dict: &plist::Dictionary) -> Result<Vec<Escrow
         });
     }
     Ok(out)
+}
+
+fn decode_record_metadata(val: Option<&plist::Value>) -> plist::Dictionary {
+    match val {
+        Some(plist::Value::Dictionary(d)) => d.clone(),
+        Some(plist::Value::Data(bytes)) => plist::from_bytes::<plist::Value>(bytes)
+            .ok()
+            .and_then(|v| v.into_dictionary())
+            .unwrap_or_default(),
+        Some(plist::Value::String(s)) => {
+            let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+            base64::engine::general_purpose::STANDARD
+                .decode(compact.as_bytes())
+                .ok()
+                .and_then(|bytes| plist::from_bytes::<plist::Value>(&bytes).ok())
+                .and_then(|v| v.into_dictionary())
+                .unwrap_or_default()
+        }
+        _ => plist::Dictionary::new(),
+    }
+}
+
+fn parse_u32_field(val: Option<&plist::Value>) -> Option<u32> {
+    match val? {
+        plist::Value::Integer(i) => i.as_unsigned().and_then(|n| u32::try_from(n).ok()),
+        plist::Value::String(s) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_bool_field(val: Option<&plist::Value>) -> bool {
+    match val {
+        Some(plist::Value::Boolean(b)) => *b,
+        Some(plist::Value::Integer(i)) => i.as_signed().unwrap_or(0) != 0,
+        Some(plist::Value::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        }
+        _ => false,
+    }
 }
 
 /// Parse a `STARTRECOVERY` plist response.
