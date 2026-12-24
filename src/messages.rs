@@ -48,7 +48,7 @@ use num_traits::{One, Zero};
 use rand::RngCore;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -2195,8 +2195,9 @@ impl IMMessage {
             }
         }
         if let Some(reply_guid) = &self.reply_to_guid {
-            let tg = format!("p:{}/{}", self.reply_to_part.unwrap_or(0), reply_guid);
-            entries.push(("tg".into(), BValue::str(&tg)));
+            if let Some(tg) = format_reply_tg(reply_guid, self.reply_to_part) {
+                entries.push(("tg".into(), BValue::str(&tg)));
+            }
         }
         if let Some(effect) = &self.effect {
             entries.push(("iid".into(), BValue::str(effect)));
@@ -2371,6 +2372,63 @@ impl IMMessage {
     }
 }
 
+/// Normalize an inline-reply target GUID and part index into Apple's canonical
+/// `"p:<part>/<UPPERCASE_UUID>"` wire format for the `tg` field.
+///
+/// Strips accidental `p:<n>/`, `bp:`, or `r:...` prefixes (case-insensitive,
+/// including stacked prefixes) and uppercases the bare GUID.
+pub fn format_reply_tg(reply_guid: &str, reply_part: Option<u64>) -> Option<String> {
+    let mut s = reply_guid.trim();
+    let mut embedded_part: Option<u64> = None;
+    loop {
+        if s.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("bp:")) {
+            s = s[3..].trim();
+            continue;
+        }
+        if s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("p:")) {
+            let rest = &s[2..];
+            if let Some((idx_str, after)) = rest.split_once('/') {
+                if !idx_str.is_empty() && idx_str.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(idx) = idx_str.parse::<u64>() {
+                        if embedded_part.is_none() {
+                            embedded_part = Some(idx);
+                        }
+                        s = after.trim();
+                        continue;
+                    }
+                }
+            }
+        }
+        if s.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("r:")) {
+            let mut rest = s[2..].trim();
+            let mut first_segment = true;
+            // Apple range/reply GUIDs can carry multiple numeric segments (e.g. `r:0:0:39:UUID`).
+            while let Some(pos) = rest.find([':', '/']) {
+                let prefix = &rest[..pos];
+                if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) {
+                    if first_segment && embedded_part.is_none() {
+                        if let Ok(idx) = prefix.parse::<u64>() {
+                            embedded_part = Some(idx);
+                        }
+                    }
+                    first_segment = false;
+                    rest = rest[pos + 1..].trim();
+                } else {
+                    break;
+                }
+            }
+            s = rest;
+            continue;
+        }
+        break;
+    }
+    if s.is_empty() {
+        return None;
+    }
+    let part = reply_part.or(embedded_part).unwrap_or(0);
+    Some(format!("p:{part}/{}", s.to_ascii_uppercase()))
+}
+
 /// Envelope metadata attached to non-message received events.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EventMeta {
@@ -2451,6 +2509,8 @@ pub enum ReceivedEvent {
         for_uuid: Option<String>,
         status: Option<i64>,
         error: Option<String>,
+        sender: Option<String>,
+        sender_token: Option<Vec<u8>>,
     },
     KeyMismatch {
         sender: Option<String>,
@@ -2476,6 +2536,185 @@ pub enum ReceivedEvent {
         command: i64,
         raw: plist::Dictionary,
     },
+}
+
+#[derive(Clone, Debug)]
+struct SentEnvelope {
+    req_i: u64,
+    tokens: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Confirm5032Action {
+    AllOk,
+    Done,
+    DoneNeedsRetry,
+    KeepWaiting,
+    QueueAndKeepWaiting,
+    QueueAndStop,
+    Unrelated,
+}
+
+#[derive(Clone, Debug)]
+struct Confirm5032Tracker {
+    guid: String,
+    sent_envelopes: usize,
+    ok_count: usize,
+    failed_5032_count: usize,
+    other_err_count: usize,
+    needs_retry: bool,
+    envelopes: Vec<SentEnvelope>,
+    seen_req_is: HashSet<u64>,
+    succeeded_req_is: HashSet<u64>,
+    failed_5032_req_is: HashSet<u64>,
+}
+
+impl Confirm5032Tracker {
+    fn new(guid: &str, envelopes: &[SentEnvelope]) -> Self {
+        Self {
+            guid: guid.to_owned(),
+            sent_envelopes: envelopes.len(),
+            ok_count: 0,
+            failed_5032_count: 0,
+            other_err_count: 0,
+            needs_retry: false,
+            envelopes: envelopes.to_vec(),
+            seen_req_is: HashSet::new(),
+            succeeded_req_is: HashSet::new(),
+            failed_5032_req_is: HashSet::new(),
+        }
+    }
+
+    fn observe(
+        &mut self,
+        confirm_uuid: Option<&str>,
+        status: i64,
+        req_i: Option<u64>,
+    ) -> Confirm5032Action {
+        let matches_guid = confirm_uuid.is_some_and(|u| u.eq_ignore_ascii_case(&self.guid));
+        let matches_req_i = req_i.is_some_and(|i| self.envelopes.iter().any(|e| e.req_i == i));
+
+        // If the confirmation carries an explicit `i` that belongs to another send (not ours)
+        // and does not match our GUID, treat it as unrelated.
+        if !matches_guid && req_i.is_some() && !matches_req_i {
+            return Confirm5032Action::Unrelated;
+        }
+        // Deduplicate repeated confirmations carrying the same `i` so a duplicate OK
+        // cannot mask a sibling envelope's 5032.
+        if let Some(i) = req_i {
+            if matches_req_i && !self.seen_req_is.insert(i) {
+                return Confirm5032Action::KeepWaiting;
+            }
+        }
+
+        if matches_guid && status == 0 {
+            self.ok_count += 1;
+            if let Some(i) = req_i {
+                if matches_req_i {
+                    self.succeeded_req_is.insert(i);
+                }
+            }
+            let seen = self.ok_count + self.failed_5032_count + self.other_err_count;
+            if !self.needs_retry && self.ok_count >= self.sent_envelopes {
+                return Confirm5032Action::AllOk;
+            }
+            if seen >= self.sent_envelopes {
+                return if self.needs_retry {
+                    Confirm5032Action::DoneNeedsRetry
+                } else {
+                    Confirm5032Action::Done
+                };
+            }
+            return Confirm5032Action::KeepWaiting;
+        }
+        if status == 5032
+            && (matches_guid || (confirm_uuid.is_none() && (req_i.is_none() || matches_req_i)))
+        {
+            self.needs_retry = true;
+            self.failed_5032_count += 1;
+            if let Some(i) = req_i {
+                if matches_req_i {
+                    self.failed_5032_req_is.insert(i);
+                }
+            }
+            let seen = self.ok_count + self.failed_5032_count + self.other_err_count;
+            if (confirm_uuid.is_none() && req_i.is_none()) || seen >= self.sent_envelopes {
+                return Confirm5032Action::DoneNeedsRetry;
+            }
+            return Confirm5032Action::KeepWaiting;
+        }
+        if matches_guid {
+            self.other_err_count += 1;
+            let seen = self.ok_count + self.failed_5032_count + self.other_err_count;
+            if seen >= self.sent_envelopes {
+                return Confirm5032Action::QueueAndStop;
+            }
+            return Confirm5032Action::QueueAndKeepWaiting;
+        }
+        Confirm5032Action::Unrelated
+    }
+}
+
+fn target_changed_from_prev(
+    old_by_token: &HashMap<&[u8], &DeviceTarget>,
+    candidate: &DeviceTarget,
+) -> bool {
+    match old_by_token.get(candidate.push_token.as_slice()) {
+        None => true,
+        Some(prev) => prev.session_token != candidate.session_token || prev.tetra != candidate.tetra,
+    }
+}
+
+fn select_5032_retry_targets(
+    old_targets: &[DeviceTarget],
+    refreshed: &[DeviceTarget],
+    tracker: &Confirm5032Tracker,
+) -> Vec<DeviceTarget> {
+    let old_by_token: HashMap<&[u8], &DeviceTarget> = old_targets
+        .iter()
+        .map(|t| (t.push_token.as_slice(), t))
+        .collect();
+
+    if !tracker.succeeded_req_is.is_empty() {
+        let mut healthy_tokens: HashSet<&[u8]> = HashSet::new();
+        for env in &tracker.envelopes {
+            if tracker.succeeded_req_is.contains(&env.req_i)
+                && !tracker.failed_5032_req_is.contains(&env.req_i)
+            {
+                for tok in &env.tokens {
+                    healthy_tokens.insert(tok.as_slice());
+                }
+            }
+        }
+        // Always exclude devices whose envelope was confirmed status=0, even if the
+        // failing device disappeared from `refreshed` (leaving an empty retry list).
+        return refreshed
+            .iter()
+            .filter(|t| !healthy_tokens.contains(t.push_token.as_slice()))
+            .cloned()
+            .collect();
+    }
+
+    if tracker.ok_count > 0 {
+        let changed: Vec<DeviceTarget> = refreshed
+            .iter()
+            .filter(|t| target_changed_from_prev(&old_by_token, t))
+            .cloned()
+            .collect();
+        if !changed.is_empty() {
+            return changed;
+        }
+        // If at least one old target disappeared on refresh while all remaining targets
+        // are unchanged and an envelope succeeded, the stale device was removed from IDS.
+        let disappeared = old_targets
+            .iter()
+            .any(|old| !refreshed.iter().any(|r| r.push_token == old.push_token));
+        if disappeared {
+            return Vec::new();
+        }
+    }
+
+    refreshed.to_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -2753,18 +2992,47 @@ impl Messenger {
         msg: &IMMessage,
         targets: &[DeviceTarget],
     ) -> Result<String> {
+        Ok(self.send_message_to_devices_counted(msg, targets)?.0)
+    }
+
+    /// Seal and send an [`IMMessage`] (`c = 100`) to `targets`, returning
+    /// `(guid, sent_envelopes)` where `sent_envelopes` is the number of
+    /// protocol-grouped APNs envelopes (`pair-tetra`, `pair-ec`, `pair`) written.
+    pub fn send_message_to_devices_counted(
+        &mut self,
+        msg: &IMMessage,
+        targets: &[DeviceTarget],
+    ) -> Result<(String, usize)> {
+        let envelopes = self.send_message_to_devices_detailed(msg, targets)?;
+        Ok((msg.id.clone(), envelopes.len()))
+    }
+
+    fn send_message_to_devices_detailed(
+        &mut self,
+        msg: &IMMessage,
+        targets: &[DeviceTarget],
+    ) -> Result<Vec<SentEnvelope>> {
         let inner = msg.to_inner_payload()?;
         let uuid_bytes = parse_uuid_bytes(&msg.id).unwrap_or_else(|_| random_uuid().0);
-        self.send_encrypted_command(100, &uuid_bytes, &inner, targets, true)?;
-        Ok(msg.id.clone())
+        self.send_encrypted_command_on_topic_detailed(
+            TOPIC_MADRID,
+            100,
+            &uuid_bytes,
+            targets,
+            true,
+            &[],
+            |_| Ok(Some(inner.clone())),
+        )
     }
 
     /// Send an [`IMMessage`] and automatically handle Apple `c = 255` `status = 5032`
     /// (stale peer key / session token) by re-querying `id-query` and retrying once.
     ///
-    /// Returns immediately once a matching `c = 255` confirmation with `status == 0`
-    /// arrives, while queuing any unrelated APNs notifications onto
-    /// `self.pending_notifications` so no live messages or receipts are dropped.
+    /// Waits until all sent protocol envelopes have received matching `c = 255`
+    /// confirmations with `status == 0` (so a healthy envelope cannot mask a
+    /// `5032` rejection on a sibling protocol envelope), while queuing unrelated
+    /// APNs notifications onto `self.pending_notifications` so no live messages
+    /// or receipts are dropped.
     pub fn send_with_5032_retry(
         &mut self,
         msg: &IMMessage,
@@ -2777,11 +3045,15 @@ impl Messenger {
             uris.push(self.self_handle.clone());
         }
         let targets = self.query_devices(&uris, signer)?;
-        let guid = self.send_message_to_devices(msg, &targets)?;
+        let sent_envelopes = self.send_message_to_devices_detailed(msg, &targets)?;
+        let guid = msg.id.clone();
+        if sent_envelopes.is_empty() {
+            return Ok(guid);
+        }
 
         let madrid_hash = topic_sha1(TOPIC_MADRID);
         let deadline = Instant::now() + wait;
-        let mut needs_retry = false;
+        let mut tracker = Confirm5032Tracker::new(&guid, &sent_envelopes);
 
         while Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -2832,19 +3104,29 @@ impl Messenger {
                                 .get("s")
                                 .and_then(plist::Value::as_signed_integer)
                                 .unwrap_or(0);
-                            let matches_guid = confirm_uuid
-                                .as_deref()
-                                .is_some_and(|u| u.eq_ignore_ascii_case(&guid));
-                            if matches_guid && status == 0 {
-                                return Ok(guid);
-                            }
-                            if status == 5032 && (matches_guid || confirm_uuid.is_none()) {
-                                needs_retry = true;
-                                break;
-                            }
-                            if matches_guid {
-                                self.pending_notifications.push_back(notif);
-                                break;
+                            let req_i = d
+                                .get("i")
+                                .and_then(plist::Value::as_unsigned_integer)
+                                .or_else(|| {
+                                    d.get("i")
+                                        .and_then(plist::Value::as_signed_integer)
+                                        .and_then(|v| u64::try_from(v).ok())
+                                });
+                            match tracker.observe(confirm_uuid.as_deref(), status, req_i) {
+                                Confirm5032Action::AllOk => return Ok(guid),
+                                Confirm5032Action::Done | Confirm5032Action::DoneNeedsRetry => {
+                                    break;
+                                }
+                                Confirm5032Action::KeepWaiting => continue,
+                                Confirm5032Action::QueueAndKeepWaiting => {
+                                    self.pending_notifications.push_back(notif);
+                                    continue;
+                                }
+                                Confirm5032Action::QueueAndStop => {
+                                    self.pending_notifications.push_back(notif);
+                                    break;
+                                }
+                                Confirm5032Action::Unrelated => {}
                             }
                         }
                     }
@@ -2853,14 +3135,20 @@ impl Messenger {
             self.pending_notifications.push_back(notif);
         }
 
-        if needs_retry {
-            // Drop cached Tetra sessions for these targets so fresh initiations
-            // seal against any rotated peer prekeys.
+        if tracker.needs_retry {
+            let refreshed = self.query_devices(&uris, signer)?;
             for t in &targets {
+                if !refreshed.iter().any(|r| r.push_token == t.push_token) {
+                    self.tetra_sessions.remove(&t.push_token);
+                }
+            }
+            let retry_targets = select_5032_retry_targets(&targets, &refreshed, &tracker);
+            for t in &retry_targets {
                 self.tetra_sessions.remove(&t.push_token);
             }
-            let refreshed = self.query_devices(&uris, signer)?;
-            self.send_message_to_devices(msg, &refreshed)?;
+            if !retry_targets.is_empty() {
+                self.send_message_to_devices(msg, &retry_targets)?;
+            }
         }
         Ok(guid)
     }
@@ -3873,7 +4161,7 @@ impl Messenger {
         inner_payload: &[u8],
         targets: &[DeviceTarget],
         request_delivery_receipt: bool,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         self.send_encrypted_command_on_topic(
             TOPIC_MADRID,
             command,
@@ -3888,6 +4176,8 @@ impl Messenger {
     /// Generalized encrypted APNs command fanout supporting arbitrary topics,
     /// extra outer plist keys (e.g. `is-initiator-key`, `up1`, `cc`, `H`, `siu`, `eX`,
     /// or `sP` override), and per-target payload construction.
+    ///
+    /// Returns the number of protocol-grouped envelopes actually written to the courier.
     #[allow(clippy::too_many_arguments)]
     pub fn send_encrypted_command_on_topic<F>(
         &mut self,
@@ -3897,8 +4187,34 @@ impl Messenger {
         targets: &[DeviceTarget],
         request_delivery_receipt: bool,
         extras: &[(String, BValue)],
+        per_target_payload: F,
+    ) -> Result<usize>
+    where
+        F: FnMut(&DeviceTarget) -> Result<Option<Vec<u8>>>,
+    {
+        let envelopes = self.send_encrypted_command_on_topic_detailed(
+            topic,
+            command,
+            uuid_bytes,
+            targets,
+            request_delivery_receipt,
+            extras,
+            per_target_payload,
+        )?;
+        Ok(envelopes.len())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_encrypted_command_on_topic_detailed<F>(
+        &mut self,
+        topic: &str,
+        command: u64,
+        uuid_bytes: &[u8; 16],
+        targets: &[DeviceTarget],
+        request_delivery_receipt: bool,
+        extras: &[(String, BValue)],
         mut per_target_payload: F,
-    ) -> Result<()>
+    ) -> Result<Vec<SentEnvelope>>
     where
         F: FnMut(&DeviceTarget) -> Result<Option<Vec<u8>>>,
     {
@@ -3909,6 +4225,10 @@ impl Messenger {
         }
         let own_token = self.courier.token().to_vec();
         let mut by_proto: HashMap<&'static str, Vec<BValue>> = HashMap::new();
+        let mut tokens_by_proto: HashMap<&'static str, Vec<Vec<u8>>> = HashMap::new();
+        let mut staged_tetra: HashMap<Vec<u8>, TetraSessionStore<TetraSessionState>> =
+            HashMap::new();
+        let mut staged_ec_counters: HashMap<Vec<u8>, u32> = HashMap::new();
 
         for target in targets {
             if target.push_token == own_token {
@@ -3917,8 +4237,13 @@ impl Messenger {
             let Some(inner_payload) = per_target_payload(target)? else {
                 continue;
             };
-            let Some((proto, sealed)) =
-                self.seal_for_target_on_topic(topic, target, &inner_payload)?
+            let Some((proto, sealed)) = self.seal_for_target_on_topic_staged(
+                topic,
+                target,
+                &inner_payload,
+                &mut staged_tetra,
+                &mut staged_ec_counters,
+            )?
             else {
                 continue;
             };
@@ -3935,9 +4260,14 @@ impl Messenger {
                 item.push(("E".into(), BValue::str(proto)));
             }
             by_proto.entry(proto).or_default().push(BValue::Dict(item));
+            tokens_by_proto
+                .entry(proto)
+                .or_default()
+                .push(target.push_token.clone());
         }
 
         let has_sp_override = extras.iter().any(|(k, _)| k == "sP");
+        let mut sent = Vec::new();
         for proto in ["pair-tetra", "pair-ec", "pair"] {
             let Some(dtl) = by_proto.remove(proto) else {
                 continue;
@@ -3945,12 +4275,13 @@ impl Messenger {
             if dtl.is_empty() {
                 continue;
             }
+            let req_i = random_msg_id() as u64;
             let mut env_entries = vec![
                 ("U".into(), BValue::data(uuid_bytes)),
                 ("c".into(), BValue::UInt(command)),
                 ("dtl".into(), BValue::Array(dtl)),
                 ("fcn".into(), BValue::UInt(1)),
-                ("i".into(), BValue::UInt(random_msg_id() as u64)),
+                ("i".into(), BValue::UInt(req_i)),
                 ("ua".into(), BValue::str(&crate::ids::device_ua())),
                 ("v".into(), BValue::UInt(8)),
             ];
@@ -3970,21 +4301,40 @@ impl Messenger {
             let env = write_bplist(&BValue::Dict(env_entries));
             let msg_id = self.courier.next_msg_id();
             self.courier.send_message(topic, &env, msg_id)?;
+            // Commit staged ratchet / counter state ONLY after the courier write
+            // succeeds for this protocol batch, so a TLS failure + reconnect retry
+            // never advances or skips send_index = 0.
+            if proto == "pair-tetra" {
+                for (tok, store) in std::mem::take(&mut staged_tetra) {
+                    self.tetra_sessions.insert(tok, store);
+                }
+            } else if proto == "pair-ec" {
+                for (tok, ctr) in std::mem::take(&mut staged_ec_counters) {
+                    self.ec_send_counters.insert(tok, ctr);
+                }
+            }
+            sent.push(SentEnvelope {
+                req_i,
+                tokens: tokens_by_proto.remove(proto).unwrap_or_default(),
+            });
         }
-        Ok(())
+        Ok(sent)
     }
 
-    /// Select the highest protocol supported by `target` on `topic` and seal `plaintext`.
+    /// Select the highest protocol supported by `target` on `topic` and seal `plaintext`
+    /// against staged per-target state so caller commits only after network I/O succeeds.
     /// Enforces the no-downgrade invariant and [`MinEncryption`] floor.
     ///
     /// On `com.apple.madrid`, prefers PQ3/Tetra -> NGM-EC -> Legacy Pair.
     /// On non-Madrid services (such as FaceTime GFT), uses NGM-EC (`pair-ec`) or
     /// Legacy Pair (`pair`) per Apple's IDS signaling envelope.
-    fn seal_for_target_on_topic(
-        &mut self,
+    fn seal_for_target_on_topic_staged(
+        &self,
         topic: &str,
         target: &DeviceTarget,
         plaintext: &[u8],
+        staged_tetra: &mut HashMap<Vec<u8>, TetraSessionStore<TetraSessionState>>,
+        staged_ec_counters: &mut HashMap<Vec<u8>, u32>,
     ) -> Result<Option<(&'static str, Vec<u8>)>> {
         // 1. PQ3 / Tetra (highest priority on com.apple.madrid).
         if topic == TOPIC_MADRID {
@@ -4009,31 +4359,32 @@ impl Messenger {
                     &bundle.prekey_sig,
                 )?;
 
-                let store = match self.tetra_sessions.get_mut(&target.push_token) {
-                    Some(existing) => {
-                        if existing.default_session().state.is_sender_initiated()
-                            && existing.default_session().prekey_hash != prekey_hash
-                        {
-                            let fresh = TetraSessionState::from_sender(&ngm, bundle, &ids)?;
-                            existing.promote_new(SessionEntry {
-                                prekey_hash,
-                                state: fresh,
-                            });
+                if !staged_tetra.contains_key(&target.push_token) {
+                    let initial_store = match self.tetra_sessions.get(&target.push_token) {
+                        Some(existing) => {
+                            let mut cloned = existing.clone();
+                            if cloned.default_session().state.is_sender_initiated()
+                                && cloned.default_session().prekey_hash != prekey_hash
+                            {
+                                let fresh = TetraSessionState::from_sender(&ngm, bundle, &ids)?;
+                                cloned.promote_new(SessionEntry {
+                                    prekey_hash,
+                                    state: fresh,
+                                });
+                            }
+                            cloned
                         }
-                        existing
-                    }
-                    None => {
-                        let fresh = TetraSessionState::from_sender(&ngm, bundle, &ids)?;
-                        self.tetra_sessions.insert(
-                            target.push_token.clone(),
+                        None => {
+                            let fresh = TetraSessionState::from_sender(&ngm, bundle, &ids)?;
                             TetraSessionStore::new(SessionEntry {
                                 prekey_hash,
                                 state: fresh,
-                            }),
-                        );
-                        self.tetra_sessions.get_mut(&target.push_token).unwrap()
-                    }
-                };
+                            })
+                        }
+                    };
+                    staged_tetra.insert(target.push_token.clone(), initial_store);
+                }
+                let store = staged_tetra.get_mut(&target.push_token).unwrap();
                 let outgoing = store
                     .default_session_mut()
                     .state
@@ -4048,10 +4399,14 @@ impl Messenger {
                 return Ok(None);
             }
             if let Some(ngm) = &self.ngm {
-                let ctr = self
-                    .ec_send_counters
+                let ctr = staged_ec_counters
                     .entry(target.push_token.clone())
-                    .or_insert(0);
+                    .or_insert_with(|| {
+                        self.ec_send_counters
+                            .get(&target.push_token)
+                            .copied()
+                            .unwrap_or(0)
+                    });
                 *ctr = ctr.wrapping_add(1);
                 let sealed = seal_ec(
                     ngm,
@@ -4348,6 +4703,8 @@ impl Messenger {
                     for_uuid,
                     status,
                     error,
+                    sender,
+                    sender_token,
                 }))
             }
             130 => {
@@ -6487,5 +6844,329 @@ mod tests {
             }
             other => panic!("expected QuickRelayAllocation, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn reply_tg_normalization_strips_prefixes_and_uppercases() {
+        assert_eq!(
+            format_reply_tg("abcdef01-2345-4678-9abc-def012345678", None).as_deref(),
+            Some("p:0/ABCDEF01-2345-4678-9ABC-DEF012345678")
+        );
+        assert_eq!(
+            format_reply_tg("p:0/abcdef01-2345-4678-9abc-def012345678", Some(0)).as_deref(),
+            Some("p:0/ABCDEF01-2345-4678-9ABC-DEF012345678")
+        );
+        assert_eq!(
+            format_reply_tg("p:2/abcdef01-2345-4678-9abc-def012345678", None).as_deref(),
+            Some("p:2/ABCDEF01-2345-4678-9ABC-DEF012345678")
+        );
+        assert_eq!(
+            format_reply_tg("bp:abcdef01-2345-4678-9abc-def012345678", Some(1)).as_deref(),
+            Some("p:1/ABCDEF01-2345-4678-9ABC-DEF012345678")
+        );
+        assert_eq!(
+            format_reply_tg("r:0:abcdef01-2345-4678-9abc-def012345678", None).as_deref(),
+            Some("p:0/ABCDEF01-2345-4678-9ABC-DEF012345678")
+        );
+        assert_eq!(
+            format_reply_tg("r:abcdef01-2345-4678-9abc-def012345678", Some(0)).as_deref(),
+            Some("p:0/ABCDEF01-2345-4678-9ABC-DEF012345678")
+        );
+        assert_eq!(
+            format_reply_tg("r:0:0:39:abcdef01-2345-4678-9abc-def012345678", None).as_deref(),
+            Some("p:0/ABCDEF01-2345-4678-9ABC-DEF012345678")
+        );
+        assert_eq!(
+            format_reply_tg("p:0/bp:r:1/abcdef01", None).as_deref(),
+            Some("p:0/ABCDEF01")
+        );
+        assert_eq!(
+            format_reply_tg("r:2:0:39:abcdef01-2345-4678-9abc-def012345678", None).as_deref(),
+            Some("p:2/ABCDEF01-2345-4678-9ABC-DEF012345678")
+        );
+        assert_eq!(
+            format_reply_tg("ééé", None).as_deref(),
+            Some("p:0/ééé")
+        );
+        assert_eq!(format_reply_tg("   ", None), None);
+
+        // Verify IMMessage::to_inner_payload writes normalized `tg`.
+        let mut msg = IMMessage::new_text(
+            "reply body",
+            vec!["mailto:peer@example.com".into()],
+            "mailto:me@example.com".into(),
+        );
+        msg.reply_to_guid = Some("p:0/aabbccdd-1122-3344-5566-77889900aabb".into());
+        msg.reply_to_part = Some(0);
+        let payload = msg.to_inner_payload().unwrap();
+        let inflated = gzip_decompress(&payload).unwrap();
+        let dict = plist::from_bytes::<plist::Value>(&inflated)
+            .unwrap()
+            .into_dictionary()
+            .unwrap();
+        assert_eq!(
+            dict.get("tg").and_then(plist::Value::as_string),
+            Some("p:0/AABBCCDD-1122-3344-5566-77889900AABB")
+        );
+    }
+
+    #[test]
+    fn confirm_5032_multi_protocol_waits_for_all_envelopes_and_preserves_healthy_targets() {
+        let guid = "11111111-2222-4333-8444-555555555555";
+        let tetra_tok = vec![0xAA; 32];
+        let ec_tok = vec![0xBB; 32];
+        let envelopes = vec![
+            SentEnvelope {
+                req_i: 1001,
+                tokens: vec![tetra_tok.clone()],
+            },
+            SentEnvelope {
+                req_i: 1002,
+                tokens: vec![ec_tok.clone()],
+            },
+        ];
+
+        // Case 1: First envelope (pair-tetra) returns status=0, second (pair-ec) returns 5032.
+        // Tracker must NOT early-exit on the first status=0!
+        let mut tracker = Confirm5032Tracker::new(guid, &envelopes);
+        assert_eq!(
+            tracker.observe(Some(guid), 0, None),
+            Confirm5032Action::KeepWaiting,
+            "first status=0 out of 2 envelopes must keep waiting"
+        );
+        assert!(!tracker.needs_retry);
+        assert_eq!(
+            tracker.observe(Some(guid), 5032, None),
+            Confirm5032Action::DoneNeedsRetry,
+            "second envelope returning 5032 must trigger retry"
+        );
+        assert!(tracker.needs_retry);
+
+        // When refreshed query shows only pair-ec device's session_token rotated,
+        // select_5032_retry_targets must only retry the stale target (preserving healthy pair-tetra!).
+        let peer_id = IdsMessageIdentity::generate().unwrap();
+        let t_tetra = DeviceTarget {
+            participant: "mailto:peer@example.com".into(),
+            push_token: tetra_tok.clone(),
+            session_token: vec![1, 1, 1],
+            identity: peer_id.public_identity(),
+            ngm: None,
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let t_ec_old = DeviceTarget {
+            participant: "mailto:peer@example.com".into(),
+            push_token: ec_tok.clone(),
+            session_token: vec![2, 2, 2],
+            identity: peer_id.public_identity(),
+            ngm: None,
+            tetra: None,
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let mut t_ec_new = t_ec_old.clone();
+        t_ec_new.session_token = vec![9, 9, 9];
+
+        let retry = select_5032_retry_targets(
+            &[t_tetra.clone(), t_ec_old.clone()],
+            &[t_tetra.clone(), t_ec_new.clone()],
+            &tracker,
+        );
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].push_token, ec_tok);
+
+        // Case 2: Both envelopes return status=0 -> immediate AllOk once ok_count == 2.
+        let mut tracker_ok = Confirm5032Tracker::new(guid, &envelopes);
+        assert_eq!(
+            tracker_ok.observe(Some(guid), 0, Some(1001)),
+            Confirm5032Action::KeepWaiting
+        );
+        assert_eq!(
+            tracker_ok.observe(Some(guid), 0, Some(1002)),
+            Confirm5032Action::AllOk
+        );
+        assert!(!tracker_ok.needs_retry);
+
+        // Case 3: req_i echoed on status=0 lets us exclude healthy tetra even if refreshed tokens match.
+        let mut tracker_req_i = Confirm5032Tracker::new(guid, &envelopes);
+        assert_eq!(
+            tracker_req_i.observe(Some(guid), 0, Some(1001)),
+            Confirm5032Action::KeepWaiting
+        );
+        assert_eq!(
+            tracker_req_i.observe(Some(guid), 5032, Some(1002)),
+            Confirm5032Action::DoneNeedsRetry
+        );
+        let retry_by_i = select_5032_retry_targets(
+            &[t_tetra.clone(), t_ec_old.clone()],
+            &[t_tetra.clone(), t_ec_old.clone()],
+            &tracker_req_i,
+        );
+        assert_eq!(retry_by_i.len(), 1);
+        assert_eq!(retry_by_i[0].push_token, ec_tok);
+
+        // Case 4: If stale device disappeared on refresh, confirmed healthy device must NOT be resent or wiped.
+        let retry_disappeared = select_5032_retry_targets(
+            &[t_tetra.clone(), t_ec_old.clone()],
+            &[t_tetra.clone()],
+            &tracker_req_i,
+        );
+        assert!(
+            retry_disappeared.is_empty(),
+            "healthy confirmed device must not be resent when stale sibling disappears"
+        );
+
+        // Case 5: Duplicate status=0 with same req_i must NOT mask sibling's 5032,
+        // and UUID-less 5032 with foreign req_i must be treated as Unrelated.
+        let mut tracker_dedup = Confirm5032Tracker::new(guid, &envelopes);
+        assert_eq!(
+            tracker_dedup.observe(Some(guid), 0, Some(1001)),
+            Confirm5032Action::KeepWaiting
+        );
+        assert_eq!(
+            tracker_dedup.observe(Some(guid), 0, Some(1001)),
+            Confirm5032Action::KeepWaiting,
+            "duplicate OK for req_i=1001 must not satisfy count=2"
+        );
+        assert_eq!(
+            tracker_dedup.observe(None, 5032, Some(9999)),
+            Confirm5032Action::Unrelated,
+            "UUID-less 5032 with foreign req_i must be ignored"
+        );
+        assert_eq!(
+            tracker_dedup.observe(Some(guid), 5032, Some(1002)),
+            Confirm5032Action::DoneNeedsRetry
+        );
+    }
+
+    #[test]
+    fn failed_send_does_not_mutate_tetra_session_state() {
+        let alice = IdsMessageIdentity::generate().unwrap();
+        let bob = IdsMessageIdentity::generate().unwrap();
+        let alice_ngm = NgmIdentity::generate().unwrap();
+        let bob_ngm = NgmIdentity::generate().unwrap();
+        let bob_pub = bob_ngm.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob_ngm, &bob_pub).unwrap();
+        let alice_tok = vec![0xA1; 32];
+        let bob_tok = vec![0xB2; 32];
+
+        // dummy_for_test uses an un-handshaked loopback socket whose peer was dropped,
+        // so courier.send_message fails with an I/O / TLS error.
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(alice_tok),
+            alice,
+            "mailto:alice@example.com".into(),
+        );
+        messenger.set_ngm(alice_ngm);
+
+        let target = DeviceTarget {
+            participant: "mailto:bob@example.com".into(),
+            push_token: bob_tok.clone(),
+            session_token: vec![1, 2, 3],
+            identity: bob.public_identity(),
+            ngm: None,
+            tetra: Some(bob_bundle),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let msg = IMMessage::new_text(
+            "hello",
+            vec!["mailto:bob@example.com".into()],
+            "mailto:alice@example.com".into(),
+        );
+
+        let res = messenger.send_message_to_devices(&msg, &[target]);
+        assert!(res.is_err(), "un-handshaked dummy courier send must fail");
+        assert!(
+            !messenger.tetra_sessions.contains_key(&bob_tok),
+            "failed courier send must NOT commit or advance Tetra session state"
+        );
+    }
+
+    #[test]
+    fn c120_error_event_exposes_sender_and_sender_token_and_evicts_tetra_session() {
+        let alice = IdsMessageIdentity::generate().unwrap();
+        let alice_ngm = NgmIdentity::generate().unwrap();
+        let bob_ngm = NgmIdentity::generate().unwrap();
+        let bob_pub = bob_ngm.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob_ngm, &bob_pub).unwrap();
+        let alice_tok = vec![0xA1; 32];
+        let bob_tok = vec![0xB2; 32];
+
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(alice_tok.clone()),
+            alice,
+            "mailto:alice@example.com".into(),
+        );
+        messenger.set_ngm(alice_ngm.clone());
+
+        // Seed a Tetra session for bob_tok so we can prove c=120 evicts it.
+        let ids = TetraConversationIds {
+            sender_uri: b"mailto:alice@example.com".to_vec(),
+            sender_push_token: alice_tok,
+            sender_id_pub: alice_ngm.device_public_compact().to_vec(),
+            receiver_uri: b"mailto:bob@example.com".to_vec(),
+            receiver_push_token: bob_tok.clone(),
+            receiver_id_pub: bob_pub.to_vec(),
+        };
+        let st = TetraSessionState::from_sender(&alice_ngm, &bob_bundle, &ids).unwrap();
+        let prekey_hash = crate::tetra::registration_hash(
+            &bob_bundle.ecdh_pre,
+            &bob_bundle.kem_pre,
+            &bob_bundle.prekey_sig,
+        )
+        .unwrap();
+        messenger.tetra_sessions.insert(
+            bob_tok.clone(),
+            TetraSessionStore::new(SessionEntry {
+                prekey_hash,
+                state: st,
+            }),
+        );
+
+        let err_guid = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
+        let env = write_bplist(&BValue::Dict(vec![
+            ("c".into(), BValue::UInt(120)),
+            ("fR".into(), BValue::UInt(200)),
+            ("fRM".into(), BValue::str("TetraAKE-0 missingRegisteredKeysHash")),
+            ("fU".into(), BValue::data(&parse_uuid_bytes(err_guid).unwrap())),
+            ("sP".into(), BValue::str("mailto:bob@example.com")),
+            ("t".into(), BValue::data(&bob_tok)),
+        ]));
+        messenger.pending_notifications.push_back(ApnsNotification {
+            topic_hash: topic_sha1(TOPIC_MADRID),
+            payload: env,
+            message_id: vec![0, 0, 0, 1],
+            token: vec![],
+        });
+
+        let events = messenger
+            .poll_messages_with_signer(Duration::ZERO, &HashMap::new(), None)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ReceivedEvent::Error {
+                for_uuid,
+                status,
+                error,
+                sender,
+                sender_token,
+            } => {
+                assert_eq!(for_uuid.as_deref(), Some(err_guid));
+                assert_eq!(*status, Some(200));
+                assert_eq!(
+                    error.as_deref(),
+                    Some("TetraAKE-0 missingRegisteredKeysHash")
+                );
+                assert_eq!(sender.as_deref(), Some("mailto:bob@example.com"));
+                assert_eq!(sender_token.as_deref(), Some(bob_tok.as_slice()));
+            }
+            other => panic!("expected ReceivedEvent::Error, got {other:?}"),
+        }
+        assert!(
+            !messenger.tetra_sessions.contains_key(&bob_tok),
+            "c=120 Tetra error must evict cached Tetra session for sender_token"
+        );
     }
 }

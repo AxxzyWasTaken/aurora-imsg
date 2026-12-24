@@ -3626,10 +3626,12 @@ fn print_received_event(ev: &ReceivedEvent) {
             for_uuid,
             status,
             error,
+            sender,
+            sender_token: _,
         } => {
             eprintln!(
-                "[error] for_uuid={:?} status={:?} error={:?}",
-                for_uuid, status, error
+                "[error] for_uuid={:?} sender={:?} status={:?} error={:?}",
+                for_uuid, sender, status, error
             );
         }
         ReceivedEvent::RegistrationRefreshRequired { command } => {

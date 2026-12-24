@@ -87,7 +87,7 @@ pub struct TetraWireMessage {
 }
 
 /// A peer's published prekey bundle (IDS query result).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TetraPrekeyBundle {
     /// Long-term identity public key (32-byte compact X coordinate).
     pub id_pub: Vec<u8>,
@@ -145,6 +145,7 @@ impl Drop for SymmetricChain {
     }
 }
 
+#[derive(Clone)]
 pub struct SymmetricChain {
     head_key: Vec<u8>,
     head_index: u64,
@@ -1052,11 +1053,13 @@ impl SymmetricChain {
     }
 }
 
+#[derive(Clone)]
 pub struct SessionEntry<S> {
     pub prekey_hash: Vec<u8>,
     pub state: S,
 }
 
+#[derive(Clone)]
 pub struct TetraSessionStore<S> {
     default: SessionEntry<S>,
     others: Vec<SessionEntry<S>>,

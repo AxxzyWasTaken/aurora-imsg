@@ -317,6 +317,7 @@ pub enum TetraRole {
     Receiver,
 }
 
+#[derive(Clone)]
 pub struct TetraSessionState {
     pub role: TetraRole,
     /// Conversation DST for the session's initial direction (`party(initiator) || party(responder)`).
@@ -367,7 +368,8 @@ pub struct TetraSessionState {
     /// Chain-local index of the next outgoing message (resets on ratchet).
     send_index: u64,
     /// Pending first-message initiation material (sender role only),
-    /// consumed by the first seal.
+    /// retained across the entire initial send epoch until the peer
+    /// acknowledges our current generation or we ratchet.
     initiation: Option<TetraInitiation>,
     pub kem_counter: u32,
     pub last_rekey: Option<std::time::SystemTime>,
@@ -379,6 +381,7 @@ pub struct TetraSessionState {
 }
 
 /// One retired receive generation kept for delayed messages.
+#[derive(Clone)]
 struct PrevGeneration {
     peer_ecdh_public: Vec<u8>,
     recv_chain: SymmetricChain,
@@ -636,6 +639,7 @@ impl TetraSessionState {
         self.send_index = 0;
         self.my_ecdh_public = material.public.ecdh_public_key.clone();
         self.cur_kem_encap = material.public.kem_encap.clone();
+        self.initiation = None;
         if generate_kem {
             // Keep the retired key decapsulatable until the peer proves it
             // has seen the new one (an encapsulation that opens with the
@@ -711,7 +715,7 @@ impl TetraSessionState {
         wire.sign(identity, authenticated_data)?;
         self.send_index += 1;
         crate::tetra::increment_kem_counter(&mut self.kem_counter);
-        if self.initiation.take().is_some() {
+        if self.initiation.is_some() && index == 0 {
             let bundle = identity.build_prekey_data()?;
             Ok(TetraOutgoing::Initiation(TetraInitiationMessage {
                 registered_key_bundle: TetraFullDeviceIdentity {
@@ -837,11 +841,15 @@ impl TetraSessionState {
                 if used_current {
                     // The peer based this ratchet on our latest state:
                     // they saw our current generation, so the retained
-                    // pre-ratchet pair and the repeated encapsulation are
-                    // no longer needed.
+                    // pre-ratchet pair, initial prekey metadata, and the
+                    // repeated encapsulation (plus the peer's consumed
+                    // KEM public key) are no longer needed.
                     self.prev_ecdh_secret = None;
                     self.prev_root = None;
-                    self.cur_kem_encap = None;
+                    if self.cur_kem_encap.take().is_some() {
+                        self.peer_kem_public = None;
+                    }
+                    self.initiation = None;
                     if used_kem {
                         self.prev_kem768_dk = None;
                     }
@@ -858,13 +866,17 @@ impl TetraSessionState {
                 self.recv_chain = Some(SymmetricChain::new(material.chain_key.clone()));
                 self.peer_ecdh_public = peer_pub;
                 if let Some(kem_public) = &wire.kem_public_key {
-                    self.peer_kem_public = Some(kem_public.clone());
+                    if kem_public.len() == 1184 {
+                        self.peer_kem_public = Some(kem_public.clone());
+                    }
                 }
                 // Turn-taking: the peer just ratcheted, so our next send
                 // must ratchet too (fresh DH, per-turn forward secrecy).
                 self.send_chain = None;
             } else if let Some(kem_public) = &wire.kem_public_key {
-                self.peer_kem_public = Some(kem_public.clone());
+                if kem_public.len() == 1184 {
+                    self.peer_kem_public = Some(kem_public.clone());
+                }
             }
             self.recv_chain
                 .as_mut()
@@ -1462,5 +1474,197 @@ mod tests {
         let out2 = a.seal_message_with_aad(&alice, b"second", b"aad-bytes").unwrap();
         assert!(b.open_message_with_aad(&out2, b"wrong-aad").is_err());
         assert_eq!(b.open_message_with_aad(&out2, b"aad-bytes").unwrap(), b"second");
+    }
+
+    #[test]
+    fn double_text_initiation_preserves_prekey_hash_and_kem_encap_until_reply() {
+        let alice = NgmIdentity::generate().unwrap();
+        let bob = NgmIdentity::generate().unwrap();
+        let alice_pub = alice.device_public_compact();
+        let bob_pub = bob.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob, &bob_pub).unwrap();
+        let expected_hash =
+            registration_hash(&bob_bundle.ecdh_pre, &bob_bundle.kem_pre, &bob_bundle.prekey_sig)
+                .unwrap();
+        let ids = TetraConversationIds {
+            sender_uri: b"mailto:alice@example.com".to_vec(),
+            sender_push_token: vec![0x11; 32],
+            sender_id_pub: alice_pub.to_vec(),
+            receiver_uri: b"mailto:bob@example.com".to_vec(),
+            receiver_push_token: vec![0x22; 32],
+            receiver_id_pub: bob_pub.to_vec(),
+        };
+
+        let mut alice_state = TetraSessionState::from_sender(&alice, &bob_bundle, &ids).unwrap();
+        let m0 = alice_state
+            .seal_message_with_aad(&alice, b"first", b"com.apple.madrid")
+            .unwrap();
+        let m1 = alice_state
+            .seal_message_with_aad(&alice, b"second", b"com.apple.madrid")
+            .unwrap();
+        let m2 = alice_state
+            .seal_message_with_aad(&alice, b"third", b"com.apple.madrid")
+            .unwrap();
+
+        assert!(matches!(m0, TetraOutgoing::Initiation(_)));
+        assert!(matches!(m1, TetraOutgoing::Message(_)));
+        assert!(matches!(m2, TetraOutgoing::Message(_)));
+
+        for (idx, msg) in [(0u32, &m0), (1u32, &m1), (2u32, &m2)] {
+            let w = msg.wire();
+            assert_eq!(w.message_index, Some(idx));
+            assert_eq!(
+                w.used_registered_keys.as_deref(),
+                Some(expected_hash.as_slice()),
+                "index={idx} must carry used_registered_keys during initiation epoch"
+            );
+            assert_eq!(
+                w.kem_encap.as_ref().map(Vec::len),
+                Some(1568),
+                "index={idx} must carry 1568-byte ML-KEM-1024 kem_encap during initiation epoch"
+            );
+        }
+
+        // Bob opens m0, m1, m2 in sequence.
+        let mut bob_state =
+            TetraSessionState::from_receiver_wire(&bob, m0.wire(), &ids, &alice_pub).unwrap();
+        assert_eq!(
+            bob_state
+                .open_message_with_aad(&m0, b"com.apple.madrid")
+                .unwrap(),
+            b"first"
+        );
+        assert_eq!(
+            bob_state
+                .open_message_with_aad(&m1, b"com.apple.madrid")
+                .unwrap(),
+            b"second"
+        );
+        assert_eq!(
+            bob_state
+                .open_message_with_aad(&m2, b"com.apple.madrid")
+                .unwrap(),
+            b"third"
+        );
+
+        // Even if m0 were lost in transit, Bob can still initialize directly from m1!
+        let mut bob_from_m1 =
+            TetraSessionState::from_receiver_wire(&bob, m1.wire(), &ids, &alice_pub).unwrap();
+        assert_eq!(
+            bob_from_m1
+                .open_message_with_aad(&m1, b"com.apple.madrid")
+                .unwrap(),
+            b"second"
+        );
+
+        // Bob replies -> Alice opens with used_current=true -> initiation & cur_kem_encap clear.
+        let reply = bob_state
+            .seal_message_with_aad(&bob, b"reply", b"com.apple.madrid")
+            .unwrap();
+        assert_eq!(
+            alice_state
+                .open_message_with_aad(&reply, b"com.apple.madrid")
+                .unwrap(),
+            b"reply"
+        );
+        assert!(
+            alice_state.initiation.is_none(),
+            "initiation must clear after peer replies on current generation"
+        );
+        assert!(
+            alice_state.cur_kem_encap.is_none(),
+            "cur_kem_encap must clear after peer replies on current generation"
+        );
+
+        // Alice's next message (post-ratchet index=0) is a plain Message without used_registered_keys.
+        let m3 = alice_state
+            .seal_message_with_aad(&alice, b"after-reply", b"com.apple.madrid")
+            .unwrap();
+        assert!(matches!(m3, TetraOutgoing::Message(_)));
+        assert_eq!(m3.wire().message_index, Some(0));
+        assert!(m3.wire().used_registered_keys.is_none());
+        assert_eq!(
+            bob_state
+                .open_message_with_aad(&m3, b"com.apple.madrid")
+                .unwrap(),
+            b"after-reply"
+        );
+    }
+
+    #[test]
+    fn peer_kem_public_cleared_after_peer_acknowledges_encap() {
+        let alice = NgmIdentity::generate().unwrap();
+        let bob = NgmIdentity::generate().unwrap();
+        let alice_pub = alice.device_public_compact();
+        let bob_pub = bob.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob, &bob_pub).unwrap();
+        let ids = TetraConversationIds {
+            sender_uri: b"mailto:alice@example.com".to_vec(),
+            sender_push_token: vec![0x11; 32],
+            sender_id_pub: alice_pub.to_vec(),
+            receiver_uri: b"mailto:bob@example.com".to_vec(),
+            receiver_push_token: vec![0x22; 32],
+            receiver_id_pub: bob_pub.to_vec(),
+        };
+
+        // Turn 1: Alice initiates.
+        let mut alice_state = TetraSessionState::from_sender(&alice, &bob_bundle, &ids).unwrap();
+        let m1 = alice_state.seal_message(&alice, b"m1").unwrap();
+        let mut bob_state =
+            TetraSessionState::from_receiver_wire(&bob, m1.wire(), &ids, &alice_pub).unwrap();
+        assert_eq!(bob_state.open_message(&m1).unwrap(), b"m1");
+
+        // Turn 2: Bob replies, publishing his KEM-768 public key K1.
+        let m2 = bob_state.seal_message(&bob, b"m2").unwrap();
+        assert!(
+            m2.wire().kem_public_key.is_some(),
+            "Bob's first reply publishes KEM-768 key K1"
+        );
+        assert_eq!(alice_state.open_message(&m2).unwrap(), b"m2");
+        assert!(
+            alice_state.peer_kem_public.is_some(),
+            "Alice installs Bob's K1"
+        );
+
+        // Turn 3: Alice ratchets and encapsulates to Bob's K1.
+        let m3 = alice_state.seal_message(&alice, b"m3").unwrap();
+        assert_eq!(
+            m3.wire().kem_encap.as_ref().map(Vec::len),
+            Some(1088),
+            "Alice encapsulates ML-KEM-768 to Bob's K1"
+        );
+        assert_eq!(bob_state.open_message(&m3).unwrap(), b"m3");
+
+        // Simulate Apple iOS erasing K1_dk once decapsulated, and sending Turn 4 WITHOUT
+        // publishing a new kem_public_key (since KEM rotation threshold isn't met yet).
+        bob_state.my_kem768_dk = None;
+        bob_state.prev_kem768_dk = None;
+        bob_state.my_kem768_public = None;
+        // Manually prevent ratchet_as_sender from generating a fresh KEM key for Bob:
+        // seal a reply where wire.kem_public_key is None (just like iOS between KEM rotations).
+        let mut m4 = bob_state.seal_message(&bob, b"m4").unwrap();
+        if let TetraOutgoing::Message(ref mut wire) = m4 {
+            wire.kem_public_key = None;
+            wire.sign(&bob, &[]).unwrap();
+        }
+        assert!(m4.wire().kem_public_key.is_none());
+
+        // Alice opens Turn 4 (used_current=true): cur_kem_encap was Some -> peer_kem_public MUST clear!
+        assert_eq!(alice_state.open_message(&m4).unwrap(), b"m4");
+        assert!(
+            alice_state.peer_kem_public.is_none(),
+            "stale peer_kem_public K1 must be cleared once peer acknowledges cur_kem_encap"
+        );
+
+        // Turn 5: Alice's next ratchet MUST NOT re-encapsulate to consumed K1!
+        let m5 = alice_state.seal_message(&alice, b"m5").unwrap();
+        assert!(
+            m5.wire().kem_encap.is_none(),
+            "Alice must perform DH-only ratchet when Bob has not advertised a fresh KEM key"
+        );
+        // Even with K1_dk erased on Bob's side, Bob opens m5 cleanly!
+        bob_state.my_kem768_dk = None;
+        bob_state.prev_kem768_dk = None;
+        assert_eq!(bob_state.open_message(&m5).unwrap(), b"m5");
     }
 }
