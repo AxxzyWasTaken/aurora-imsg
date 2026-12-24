@@ -734,7 +734,17 @@ impl LocalStore {
         let stripped = strip_attachment_part_prefix(&key).to_string();
         self.data.cloud_attachments.insert(key.clone(), att.clone());
         if stripped != key && !stripped.is_empty() {
-            self.data.cloud_attachments.entry(stripped).or_insert(att);
+            match self.data.cloud_attachments.get_mut(&stripped) {
+                Some(existing) => {
+                    // Refresh stale stripped alias whenever richer metadata arrives.
+                    if existing.has_cloud_asset != Some(true) || att.has_cloud_asset == Some(true) {
+                        *existing = att;
+                    }
+                }
+                None => {
+                    self.data.cloud_attachments.insert(stripped, att);
+                }
+            }
         }
     }
 
@@ -751,13 +761,45 @@ impl LocalStore {
         None
     }
 
-    /// Re-link every message's placeholder attachments against the `cloud_attachments` index.
-    /// Returns the number of attachments enriched.
+    /// Re-link every message against the `cloud_attachments` index — enriching existing
+    /// placeholder attachments AND attaching `at_<part>_<MSG_GUID>` CloudKit records
+    /// directly onto their owning messages (stripping stray `U+FFFC` glyphs).
+    /// Returns the number of attachments linked or enriched.
     pub fn link_all_cloud_attachments(&mut self) -> usize {
-        let index = &self.data.cloud_attachments;
-        if index.is_empty() {
+        if self.data.cloud_attachments.is_empty() {
             return 0;
         }
+        // Group distinct CloudKit attachment records by owning message GUID
+        // (`at_0_<MSG_GUID>` -> `<MSG_GUID>`), preferring entries with `has_cloud_asset == Some(true)`.
+        let mut by_msg_guid: HashMap<String, Vec<StoredAttachment>> = HashMap::new();
+        for att in self.data.cloud_attachments.values() {
+            let att_key = att.guid.trim().to_uppercase();
+            if att_key.is_empty() {
+                continue;
+            }
+            let owner_guid = strip_attachment_part_prefix(&att_key).to_string();
+            if owner_guid.is_empty() {
+                continue;
+            }
+            let list = by_msg_guid.entry(owner_guid).or_default();
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|e| e.guid.trim().eq_ignore_ascii_case(&att_key))
+            {
+                if existing.has_cloud_asset != Some(true) && att.has_cloud_asset == Some(true) {
+                    *existing = att.clone();
+                } else if existing.has_cloud_asset.is_none() && att.has_cloud_asset.is_some() {
+                    existing.has_cloud_asset = att.has_cloud_asset;
+                }
+            } else {
+                list.push(att.clone());
+            }
+        }
+        for list in by_msg_guid.values_mut() {
+            list.sort_by(|a, b| a.guid.cmp(&b.guid));
+        }
+
+        let index = &self.data.cloud_attachments;
         let mut enriched = 0usize;
         for msg in self.data.messages.values_mut() {
             for att in &mut msg.attachments {
@@ -787,12 +829,47 @@ impl LocalStore {
                         att.mmcs_url = meta.mmcs_url.clone();
                         changed = true;
                     }
-                    if att.has_cloud_asset.is_none() && meta.has_cloud_asset.is_some() {
+                    if (att.has_cloud_asset.is_none() && meta.has_cloud_asset.is_some())
+                        || (att.has_cloud_asset != Some(true) && meta.has_cloud_asset == Some(true))
+                    {
                         att.has_cloud_asset = meta.has_cloud_asset;
                         changed = true;
                     }
                     if changed {
                         enriched += 1;
+                    }
+                }
+            }
+
+            // Attach `at_<part>_<MSG_GUID>` CloudKit records directly onto their owning message.
+            let msg_key = msg.guid.trim().to_uppercase();
+            if let Some(cloud_atts) = by_msg_guid.get(&msg_key) {
+                for meta in cloud_atts {
+                    let meta_key = meta.guid.trim().to_uppercase();
+                    let already_present = msg.attachments.iter().any(|existing| {
+                        let ek = existing.guid.trim().to_uppercase();
+                        ek == meta_key
+                            || (cloud_atts.len() == 1
+                                && strip_attachment_part_prefix(&ek) == msg_key)
+                    });
+                    if !already_present {
+                        msg.attachments.push(meta.clone());
+                        enriched += 1;
+                    }
+                }
+            }
+
+            // Strip stray U+FFFC attachment replacement glyphs once real attachments are linked.
+            if !msg.attachments.is_empty() {
+                if let Some(ref text) = msg.text {
+                    if text.contains('\u{fffc}') {
+                        let cleaned = text.replace('\u{fffc}', "");
+                        let trimmed = cleaned.trim();
+                        msg.text = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_string())
+                        };
                     }
                 }
             }

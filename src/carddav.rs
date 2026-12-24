@@ -219,7 +219,7 @@ impl CardDavClient {
         mme_token: &str,
         ani: &AnisetteData,
     ) -> Result<Vec<u8>> {
-        validate_icloud_contacts_url(photo_url)?;
+        validate_icloud_photo_url(photo_url)?;
         let req = apply_carddav_headers(self.agent.get(photo_url), dsid, mme_token, ani)
             .set("Accept", "image/*, */*");
         let resp = match req.call() {
@@ -453,6 +453,33 @@ pub fn validate_icloud_contacts_url(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// Stricter host guard for auth-bearing CardDAV `PHOTO;VALUE=uri` downloads:
+/// permits only `gateway.icloud.com`, `contacts.icloud.com`, and `*-contacts.icloud.com`.
+fn validate_icloud_photo_url(url: &str) -> Result<()> {
+    validate_icloud_contacts_url(url)?;
+    let rest = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("HTTPS://"))
+        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let allowed = host == "gateway.icloud.com"
+        || host == "contacts.icloud.com"
+        || (host.ends_with("-contacts.icloud.com") && host.len() > "-contacts.icloud.com".len());
+    if !allowed {
+        return Err(IMessageError::Network(format!(
+            "refusing auth-bearing CardDAV photo host '{host}'"
+        )));
+    }
+    Ok(())
+}
+
 fn url_origin(url: &str) -> Result<String> {
     let trimmed = url.trim();
     let rest = trimmed
@@ -558,14 +585,15 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// Unescape XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#13;`,
-/// `&#10;`, decimal/hex numeric character references) and strip CDATA wrappers.
+/// `&#10;`, decimal/hex numeric character references) while preserving literal CDATA bodies.
 pub fn xml_unescape(input: &str) -> String {
     let trimmed = input.trim();
-    let stripped = if let Some(rest) = trimmed.strip_prefix("<![CDATA[") {
-        rest.strip_suffix("]]>").unwrap_or(trimmed)
-    } else {
-        input
-    };
+    if let Some(rest) = trimmed.strip_prefix("<![CDATA[") {
+        if let Some(cdata_body) = rest.strip_suffix("]]>") {
+            return cdata_body.to_string();
+        }
+    }
+    let stripped = input;
     if !stripped.contains('&') {
         return stripped.to_string();
     }
@@ -667,6 +695,13 @@ fn extract_elements<'a>(xml: &'a str, local_name: &str) -> Vec<&'a str> {
             if xml[next_lt..].starts_with("<![CDATA[") {
                 if let Some(end) = xml[next_lt + 9..].find("]]>") {
                     scan = next_lt + 9 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            if xml[next_lt..].starts_with("<!--") {
+                if let Some(end) = xml[next_lt + 4..].find("-->") {
+                    scan = next_lt + 4 + end + 3;
                     continue;
                 }
                 break;
