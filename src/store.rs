@@ -877,6 +877,42 @@ impl LocalStore {
         enriched
     }
 
+    /// Attach a tapback reaction to `target_guid` (deduplicated). If the target
+    /// message is not yet in the store, buffers it in `pending_cloud_tapbacks`
+    /// so it attaches automatically when the target message arrives.
+    /// Returns `true` if the reaction was newly recorded (not already present).
+    pub fn add_reaction(&mut self, target_guid: &str, reaction: StoredReaction) -> bool {
+        let target_key = target_guid.trim().to_uppercase();
+        if target_key.is_empty() {
+            return false;
+        }
+        if let Some(target) = self.data.messages.get_mut(&target_key) {
+            push_reaction_dedup(&mut target.reactions, reaction)
+        } else {
+            let bucket = self
+                .data
+                .pending_cloud_tapbacks
+                .entry(target_key)
+                .or_default();
+            push_reaction_dedup(bucket, reaction)
+        }
+    }
+
+    /// Remove a message by GUID if present, keeping `chat_index` consistent.
+    pub fn remove_message(&mut self, guid: &str) -> bool {
+        let key = guid.trim().to_uppercase();
+        if key.is_empty() {
+            return false;
+        }
+        if let Some(removed_msg) = self.data.messages.remove(&key) {
+            if let Some(list) = self.chat_index.get_mut(&removed_msg.chat_id) {
+                list.retain(|g| g != &key);
+            }
+            return true;
+        }
+        false
+    }
+
     /// Apply a CloudKit tapback (`associated_message_type` 2000..=2006 or 3000..=3006)
     /// directly onto the target message, removing any earlier standalone tapback copy.
     ///
@@ -986,25 +1022,45 @@ impl LocalStore {
         true
     }
 
-    /// Preserve existing reactions/local attachment paths when re-upserting an existing
-    /// message during CloudKit enrichment so downloaded files and tapbacks are never lost.
+    /// Preserve existing reactions/edits/local attachment paths when re-upserting an
+    /// existing message during CloudKit or local archive import so downloaded files,
+    /// edit history, and tapbacks are never lost or duplicated.
     pub fn merge_cloud_message(&mut self, mut msg: StoredMessage) -> bool {
         let guid = msg.guid.to_uppercase();
         if let Some(existing) = self.data.messages.get(&guid) {
-            if msg.reactions.is_empty() && !existing.reactions.is_empty() {
-                msg.reactions = existing.reactions.clone();
+            if !existing.reactions.is_empty() {
+                let mut merged = existing.reactions.clone();
+                for r in msg.reactions {
+                    push_reaction_dedup(&mut merged, r);
+                }
+                msg.reactions = merged;
             }
-            if msg.edits.is_empty() && !existing.edits.is_empty() {
-                msg.edits = existing.edits.clone();
+            if !existing.edits.is_empty() {
+                let mut merged = existing.edits.clone();
+                for e in msg.edits {
+                    if !merged
+                        .iter()
+                        .any(|old| old.text == e.text && old.part_index == e.part_index)
+                    {
+                        merged.push(e);
+                    }
+                }
+                msg.edits = merged;
             }
             for att in &mut msg.attachments {
-                if att.local_path.is_none() {
-                    if let Some(old_att) = existing
-                        .attachments
-                        .iter()
-                        .find(|a| a.guid.eq_ignore_ascii_case(&att.guid))
-                    {
+                if let Some(old_att) = existing
+                    .attachments
+                    .iter()
+                    .find(|a| a.guid.eq_ignore_ascii_case(&att.guid))
+                {
+                    if att.local_path.is_none() {
                         att.local_path = old_att.local_path.clone();
+                    }
+                    if att.mmcs_url.is_none() {
+                        att.mmcs_url = old_att.mmcs_url.clone();
+                    }
+                    if att.mmcs_owner.is_none() {
+                        att.mmcs_owner = old_att.mmcs_owner.clone();
                     }
                 }
             }

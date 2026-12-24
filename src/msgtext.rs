@@ -78,6 +78,16 @@ pub fn msgproto_attributed_parsed(
     Ok(Some(crate::nsarchive::parse_streamtyped_attributed_string(&raw)?))
 }
 
+/// Extract plain UTF-8 message text from an Apple `streamtyped`
+/// `NSAttributedString` blob (`chat.db` / `sms.db` `attributedBody` or
+/// `message_summary_info` edit payloads).
+pub fn parse_streamtyped_text(blob: &[u8]) -> Option<String> {
+    crate::nsarchive::parse_streamtyped_attributed_string(blob)
+        .ok()
+        .map(|a| a.text)
+        .filter(|s| !s.is_empty())
+}
+
 /// The attributed-string blob (field 4) — streamtyped NSAttributedString.
 /// Returned raw for the nsarchive parser.
 pub fn msgproto_attributed(msgproto_field: &[u8]) -> Result<Option<Vec<u8>>> {

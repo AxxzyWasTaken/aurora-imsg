@@ -3596,6 +3596,37 @@ fn cmd_attachment(
     Ok(())
 }
 
+fn cmd_import(
+    dir: &Path,
+    source: &Path,
+    attachments_dir: Option<PathBuf>,
+    backup_password: Option<String>,
+    copy_attachments: bool,
+) -> Result<()> {
+    let mut store = LocalStore::open(dir)?;
+    let opts = imsg::apple_import::AppleImportOptions {
+        attachments_dir,
+        backup_password,
+        copy_attachments,
+        self_handle: resolve_handle(dir).ok(),
+    };
+    let summary = imsg::apple_import::import_apple_messages(source, dir, &mut store, &opts)?;
+    store.save()?;
+    println!("imported from {}:", summary.source_kind);
+    println!("  chats: {}", summary.chats_imported);
+    println!(
+        "  messages: {} new, {} updated",
+        summary.messages_imported, summary.messages_updated
+    );
+    println!(
+        "  tapbacks: {}, edits: {}, unsends: {}",
+        summary.tapbacks_imported, summary.edits_imported, summary.unsends_imported
+    );
+    println!("  attachments copied: {}", summary.attachments_copied);
+    println!("  contacts imported: {}", summary.contacts_imported.len());
+    Ok(())
+}
+
 fn print_help(dir: &Path) {
     eprintln!("imsg {} - pure-Rust iMessage client and CLI", VERSION);
     eprintln!("state dir: {} (override via IMSG_STATE_DIR)", dir.display());
@@ -3646,6 +3677,8 @@ fn print_help(dir: &Path) {
     eprintln!("  recover-pcs [--list] [--preflight] [--record-id ID] [--recovery-key] [--no-sync] [--reauth]");
     eprintln!("                                     List/preflight escrow devices or recover pcs_messages3.bin and sync history");
     eprintln!("  read   [--out FILE]                Sync Messages-in-iCloud chats & messages into store + JSONL");
+    eprintln!("  import <PATH> [--attachments-dir DIR] [--backup-password PASS] [--no-attachments]");
+    eprintln!("                                     Import macOS chat.db or iPhone backup (Manifest.db) into LocalStore");
     eprintln!("  attachment <rec> --out FILE        Download and decrypt a Messages-in-iCloud attachment");
     eprintln!("  poll   [--interval N] [--out FILE] Follow new Messages-in-iCloud records");
     eprintln!("  photos [--deleted]                 List iCloud Photos records (or Recently Deleted)");
@@ -4105,6 +4138,42 @@ fn main() {
         "photos" => {
             let deleted = args.iter().any(|a| a == "--deleted");
             cmd_photos(&dir, deleted).map(|_| 0)
+        }
+        "import" => {
+            let attachments_dir = flag_value(&args, "--attachments-dir").map(PathBuf::from);
+            let backup_password = flag_value(&args, "--backup-password");
+            let copy_attachments = !args.iter().any(|a| a == "--no-attachments");
+            let mut source_path: Option<PathBuf> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--attachments-dir" | "--backup-password" => {
+                        i += 2;
+                    }
+                    "--no-attachments" => {
+                        i += 1;
+                    }
+                    other => {
+                        if source_path.is_none() {
+                            source_path = Some(PathBuf::from(other));
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            match source_path {
+                Some(path) => cmd_import(
+                    &dir,
+                    &path,
+                    attachments_dir,
+                    backup_password,
+                    copy_attachments,
+                )
+                .map(|_| 0),
+                None => Err(IMessageError::Protocol(
+                    "usage: imsg import <PATH> [--attachments-dir DIR] [--backup-password PASS] [--no-attachments]".into(),
+                )),
+            }
         }
         other => {
             eprintln!("unknown command: {other}");

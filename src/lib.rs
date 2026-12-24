@@ -140,6 +140,8 @@ pub mod balloons;
 pub mod carddav;
 #[cfg(not(feature = "adi-wasm"))]
 pub mod nicknames;
+#[cfg(not(feature = "adi-wasm"))]
+pub mod apple_import;
 
 #[cfg(not(feature = "adi-wasm"))]
 pub mod cloudkit_proto {
