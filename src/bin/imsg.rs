@@ -1061,6 +1061,7 @@ fn cmd_setup(dir: &Path) -> Result<()> {
     ) {
         if let Ok(h) = client.get_handles_signed(&auth, &push) {
             confirmed_handles = h.confirmed;
+            confirmed_handles.sort_by_key(|u| !u.starts_with("tel:"));
         }
     }
     let handle = if !confirmed_handles.is_empty() {
@@ -1112,7 +1113,7 @@ fn cmd_setup(dir: &Path) -> Result<()> {
             "Native Aurora SEP BAA signer detected at {}; registering automatically...",
             AuroraBaaClient::default_socket().socket_path().display()
         );
-        cmd_register(dir, &handle, None, None, None, false, false)?;
+        cmd_register(dir, Some(&handle), true, None, None, None, false, false)?;
     } else {
         println!("Apple requires a Secure Enclave BAA signature from any genuine Apple device to register.");
         println!("Supported hardware: Apple Silicon / T2 Mac (Mac mini, MacBook, Mac Studio) or jailbroken iPhone/iPad.");
@@ -1151,7 +1152,8 @@ fn cmd_setup(dir: &Path) -> Result<()> {
             };
             cmd_register(
                 dir,
-                &handle,
+                Some(&handle),
+                true,
                 baa_url.as_deref(),
                 baa_token.as_deref(),
                 baa_cmd.as_deref(),
@@ -1643,9 +1645,11 @@ fn cmd_verify(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_register(
     dir: &Path,
-    handle: &str,
+    explicit_handle: Option<&str>,
+    all_handles: bool,
     baa_url: Option<&str>,
     baa_token: Option<&str>,
     baa_cmd: Option<&str>,
@@ -1730,83 +1734,77 @@ fn cmd_register(
     let vd = base64::engine::Engine::decode(&base64::engine::general_purpose::STANDARD, vd_b64.trim())
         .map_err(|e| IMessageError::Crypto(format!("decode NAC vd: {e}")))?;
 
-    let mut req = build_register_request(
-        &user_id,
-        &[handle.to_string()],
-        &vd,
-        &msg_id.encode_public(),
-        &prekey_data,
-        &kt_loggable,
-        None,
-        None,
-        None,
-    )?;
-    let reg_rsa = RsaPrivateKey::from_pkcs1_der(auth.reg_key.pkcs1_der())?;
-    let push_sig = push.try_push_signature_material(&req.body_bytes)?;
-    let auth_sig =
-        AuthSignatureMaterial::from_rsa_key(&reg_rsa, &auth.auth_cert_der, &req.body_bytes, &push.token);
-    req = req.with_signatures(Some(&push_sig), Some(&auth_sig));
-    if baa_signer.is_some() {
-        req.headers.push(("absinthe-baa".into(), "true".into()));
-    }
+    let (registered_uris, primary_handle, cert_der) = if all_handles {
+        let mut fallbacks: Vec<String> = Vec::new();
+        if let Some(h) = explicit_handle {
+            fallbacks.push(h.to_string());
+        } else if let Ok(h) = resolve_handle(dir) {
+            fallbacks.push(h);
+        }
+        let reg = imsg::ids::register_all_handles(
+            &client,
+            &user_id,
+            &auth,
+            &push,
+            &msg_id,
+            &ngm,
+            &vd,
+            baa_signer.as_deref(),
+            &fallbacks,
+            explicit_handle,
+            None,
+        )?;
+        if explicit_handle.is_none() {
+            let mut cfg = load_config(dir);
+            if cfg.default_handle.as_deref() != Some(reg.default_handle.as_str()) {
+                cfg.default_handle = Some(reg.default_handle.clone());
+                let _ = save_config(dir, &cfg);
+            }
+        }
+        (reg.registered_uris, reg.default_handle, reg.cert_der)
+    } else {
+        let single_handle = explicit_handle
+            .map(str::to_owned)
+            .or_else(|| resolve_handle(dir).ok())
+            .ok_or_else(|| IMessageError::Ids("missing handle for id-register".into()))?;
+        let uris = vec![single_handle.clone()];
+        let mut req = build_register_request(
+            &user_id,
+            &uris,
+            &vd,
+            &msg_id.encode_public(),
+            &prekey_data,
+            &kt_loggable,
+            None,
+            None,
+            None,
+        )?;
+        let reg_rsa = RsaPrivateKey::from_pkcs1_der(auth.reg_key.pkcs1_der())?;
+        let push_sig = push.try_push_signature_material(&req.body_bytes)?;
+        let auth_sig = AuthSignatureMaterial::from_rsa_key(
+            &reg_rsa,
+            &auth.auth_cert_der,
+            &req.body_bytes,
+            &push.token,
+        );
+        req = req.with_signatures(Some(&push_sig), Some(&auth_sig));
+        if baa_signer.is_some() {
+            req.headers.push(("absinthe-baa".into(), "true".into()));
+        }
+        let ids_client = IdsClient::new();
+        let resp = ids_client.register_with_baa(&req, &push.token, baa_signer.as_deref(), true)?;
+        let cert_der = imsg::ids::extract_register_cert_der(&resp)?;
+        (uris, single_handle, cert_der)
+    };
 
-    let ids_client = IdsClient::new();
-    let resp = ids_client.register_with_baa(&req, &push.token, baa_signer.as_deref(), true)?;
-    let dict = resp
-        .as_dictionary()
-        .ok_or_else(|| IMessageError::Ids("id-register response is not a dict".into()))?;
-    let top_status = dict
-        .get("status")
-        .and_then(|v| v.as_signed_integer())
-        .unwrap_or(-1);
-    if top_status != 0 {
-        return Err(IMessageError::Ids(format!(
-            "id-register top status {top_status}"
-        )));
-    }
-    let svc = dict
-        .get("services")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_dictionary())
-        .ok_or_else(|| IMessageError::Ids("id-register missing services[0]".into()))?;
-    let svc_status = svc
-        .get("status")
-        .and_then(|v| v.as_signed_integer())
-        .unwrap_or(-1);
-    if svc_status != 0 {
-        return Err(IMessageError::Ids(format!(
-            "id-register service status {svc_status}"
-        )));
-    }
-    let user = svc
-        .get("users")
-        .and_then(|v| v.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_dictionary())
-        .ok_or_else(|| IMessageError::Ids("id-register missing users[0]".into()))?;
-    let user_status = user
-        .get("status")
-        .and_then(|v| v.as_signed_integer())
-        .unwrap_or(-1);
-    if user_status != 0 {
-        return Err(IMessageError::Ids(format!(
-            "id-register user status {user_status}"
-        )));
-    }
-    let cert_der = user
-        .get("cert")
-        .and_then(|v| v.as_data())
-        .ok_or_else(|| IMessageError::Ids("id-register missing issued cert".into()))?;
-
-    save_bytes_0600(&ids_cert_path, cert_der)?;
+    save_bytes_0600(&ids_cert_path, &cert_der)?;
     save_bytes_0600(&dir.join("ids_key.der"), auth.reg_key.pkcs1_der())?;
 
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let validity = cert_validity_unix(cert_der).ok();
+    let validity = cert_validity_unix(&cert_der).ok();
     let renew_at_s = validity
         .map(|(_nb, na)| na.saturating_sub(7 * 86_400).max(now_s + 3600))
         .unwrap_or(now_s + 30 * 86_400);
@@ -1816,8 +1814,9 @@ fn cmd_register(
     }
 
     println!(
-        "id-register status=0 for {} -> {} (cert={}B, baa={}, ngm_dev={}.., validity={:?})",
-        handle,
+        "id-register status=0 for {} (handles=[{}]) -> {} (cert={}B, baa={}, ngm_dev={}.., validity={:?})",
+        primary_handle,
+        registered_uris.join(", "),
         ids_cert_path.display(),
         cert_der.len(),
         baa_signer.is_some(),
@@ -1827,7 +1826,7 @@ fn cmd_register(
 
     if !skip_verify {
         println!("Verifying live IDS reachability (confirming Apple published this push token)...");
-        match verify_self_published(dir, handle, &push.token) {
+        match verify_self_published(dir, &primary_handle, &push.token) {
             Ok((total, has_ngm, has_tetra)) => {
                 println!(
                     "[verify] OK: Apple published this device among {total} device(s) (ngm={has_ngm}, tetra={has_tetra})"
@@ -2525,6 +2524,7 @@ fn cmd_courier_send_rich(
             }),
             summary: None,
             site_name: None,
+            image_data: None,
             participants: participants.clone(),
             group_id: Some(group_id.clone()),
             group_name: opts.group_name.clone(),
@@ -3347,7 +3347,8 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
                 eprintln!("[ids] scheduled cert renewal due; renewing via RemoteBaaSigner...");
                 match cmd_register(
                     dir,
-                    &handle,
+                    Some(&handle),
+                    true,
                     opts.baa_url.as_deref(),
                     opts.baa_token.as_deref(),
                     opts.baa_cmd.as_deref(),
@@ -3429,7 +3430,8 @@ fn cmd_listen(dir: &Path, opts: &ListenOptions) -> Result<()> {
                     eprintln!("[ids] server requested registration refresh; renewing...");
                     match cmd_register(
                         dir,
-                        &handle,
+                        Some(&handle),
+                        true,
                         opts.baa_url.as_deref(),
                         opts.baa_token.as_deref(),
                         opts.baa_cmd.as_deref(),
@@ -3722,40 +3724,35 @@ fn main() {
                 "usage: imsg import-push <cert.pem|der> <key.pem|der> [--token-hex <file>] [--connect]".into(),
             )),
         },
-        "register" => match flag_value(&args, "--handle")
-            .map(|h| normalize_handle(&h))
-            .or_else(|| resolve_handle(&dir).ok())
-        {
-            Some(handle) => {
-                let cfg = load_config(&dir);
-                let baa_url = flag_value(&args, "--baa-url")
-                    .or_else(|| std::env::var("IMSG_BAA_SIGNER_URL").ok())
-                    .or_else(|| std::env::var("IMSG_BAA_URL").ok())
-                    .or(cfg.baa_url);
-                let baa_token = flag_value(&args, "--baa-token")
-                    .or_else(|| std::env::var("IMSG_BAA_SIGNER_TOKEN").ok())
-                    .or_else(|| std::env::var("IMSG_BAA_TOKEN").ok());
-                let baa_cmd = flag_value(&args, "--baa-cmd")
-                    .or_else(|| std::env::var("IMSG_BAA_SIGNER_CMD").ok())
-                    .or_else(|| std::env::var("IMSG_BAA_CMD").ok())
-                    .or(cfg.baa_cmd);
-                let force = args.iter().any(|a| a == "--force");
-                let skip_verify = args.iter().any(|a| a == "--skip-verify");
-                cmd_register(
-                    &dir,
-                    &handle,
-                    baa_url.as_deref(),
-                    baa_token.as_deref(),
-                    baa_cmd.as_deref(),
-                    force,
-                    skip_verify,
-                )
-                .map(|_| 0)
-            }
-            None => Err(IMessageError::Ids(
-                "usage: imsg register --handle <uri> [--baa-url URL [--baa-token TOK] | --baa-cmd CMD] [--force]".into(),
-            )),
-        },
+        "register" => {
+            let explicit_handle = flag_value(&args, "--handle").map(|h| normalize_handle(&h));
+            let all_handles = explicit_handle.is_none() || args.iter().any(|a| a == "--all-handles");
+            let cfg = load_config(&dir);
+            let baa_url = flag_value(&args, "--baa-url")
+                .or_else(|| std::env::var("IMSG_BAA_SIGNER_URL").ok())
+                .or_else(|| std::env::var("IMSG_BAA_URL").ok())
+                .or(cfg.baa_url);
+            let baa_token = flag_value(&args, "--baa-token")
+                .or_else(|| std::env::var("IMSG_BAA_SIGNER_TOKEN").ok())
+                .or_else(|| std::env::var("IMSG_BAA_TOKEN").ok());
+            let baa_cmd = flag_value(&args, "--baa-cmd")
+                .or_else(|| std::env::var("IMSG_BAA_SIGNER_CMD").ok())
+                .or_else(|| std::env::var("IMSG_BAA_CMD").ok())
+                .or(cfg.baa_cmd);
+            let force = args.iter().any(|a| a == "--force");
+            let skip_verify = args.iter().any(|a| a == "--skip-verify");
+            cmd_register(
+                &dir,
+                explicit_handle.as_deref(),
+                all_handles,
+                baa_url.as_deref(),
+                baa_token.as_deref(),
+                baa_cmd.as_deref(),
+                force,
+                skip_verify,
+            )
+            .map(|_| 0)
+        }
         "zones" => cmd_zones(&dir).map(|_| 0),
         "recover-pcs" => {
             let list_only = args.iter().any(|a| a == "--list");

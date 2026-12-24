@@ -37,8 +37,8 @@ pub use apns::{Courier, CourierLifecycle};
 pub use csr::IdsRegistrationRsaKeyPair;
 #[cfg(not(feature = "adi-wasm"))]
 pub use ids::{
-    BaaCertChain, BaaSigner, CourierServerBag, DeviceIdentity, IdsClient, IdsServerBag,
-    RegistrationRenewal, RemoteBaaSigner,
+    register_all_handles, BaaCertChain, BaaSigner, CourierServerBag, DeviceIdentity, IdsClient,
+    IdsServerBag, MultiHandleRegistration, RegistrationRenewal, RemoteBaaSigner,
 };
 #[cfg(not(feature = "adi-wasm"))]
 pub use messages::{IMMessage, Messenger, MinEncryption, PeerCapabilities, ReceivedEvent};
@@ -136,6 +136,10 @@ pub mod sms_reg;
 pub mod statuskit;
 #[cfg(not(feature = "adi-wasm"))]
 pub mod balloons;
+#[cfg(not(feature = "adi-wasm"))]
+pub mod carddav;
+#[cfg(not(feature = "adi-wasm"))]
+pub mod nicknames;
 
 #[cfg(not(feature = "adi-wasm"))]
 pub mod cloudkit_proto {
@@ -161,4 +165,4 @@ pub use grandslam::{GrandSlamClient, LoginSession};
 #[cfg(not(feature = "adi-wasm"))]
 pub use mme::{MmeClient, CloudKitSession};
 #[cfg(not(feature = "adi-wasm"))]
-pub use cloudkit::CloudKitClient;
+pub use cloudkit::{CloudKitClient, DatabaseScope};

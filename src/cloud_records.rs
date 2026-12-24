@@ -61,6 +61,7 @@ pub enum UnencryptedFieldValue {
     Bytes(Vec<u8>),
     Int64(i64),
     Double(f64),
+    Asset,
     Other,
 }
 
@@ -127,6 +128,10 @@ pub fn decrypt_record_fields(
             .and_then(|i| i.name.clone())
             .unwrap_or_default();
         let Some(value) = &field.value else { continue };
+        if value.asset_value.is_some() || value.package_value.is_some() {
+            unencrypted_fields.push((field_name, UnencryptedFieldValue::Asset));
+            continue;
+        }
         if value.is_encrypted != Some(true) {
             let uv = if let Some(s) = &value.string_value {
                 UnencryptedFieldValue::String(s.clone())
@@ -625,6 +630,10 @@ pub fn project_attachment_record_into_store(
         .guid
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| rec.record_name.clone());
+    let has_asset = rec
+        .unencrypted_fields
+        .iter()
+        .any(|(_, v)| matches!(v, UnencryptedFieldValue::Asset));
     let att = StoredAttachment {
         guid,
         filename: parsed.filename.or(parsed.transfer_name),
@@ -634,6 +643,9 @@ pub fn project_attachment_record_into_store(
         mmcs_owner: None,
         size: parsed.total_bytes,
         local_path: None,
+        mmcs_signature_hex: None,
+        decryption_key_hex: None,
+        has_cloud_asset: Some(has_asset),
     };
     store.upsert_cloud_attachment(att.clone());
     Some(att)
@@ -781,6 +793,7 @@ pub fn project_message_record_into_store(
     let mut balloon_payload: Option<Vec<u8>> = None;
     let mut assoc_type: Option<u32> = None;
     let mut assoc_guid: Option<String> = None;
+    let mut assoc_emoji: Option<String> = None;
     if let Ok(parsed) = crate::msgtext::decode_message_v3_record(&rec.record_name, &all_fields) {
         if text.is_none() {
             text = parsed.text;
@@ -813,6 +826,7 @@ pub fn project_message_record_into_store(
         balloon_payload = parsed.balloon_payload;
         assoc_type = parsed.associated_message_type;
         assoc_guid = parsed.associated_message_guid;
+        assoc_emoji = parsed.associated_message_emoji;
         for aguid in parsed.attachment_guids {
             if !attachments
                 .iter()
@@ -847,6 +861,9 @@ pub fn project_message_record_into_store(
                 }
                 if att.size.is_none() {
                     att.size = indexed.size;
+                }
+                if att.has_cloud_asset.is_none() {
+                    att.has_cloud_asset = indexed.has_cloud_asset;
                 }
                 att.mmcs_url = indexed.mmcs_url.clone();
             }
@@ -917,13 +934,31 @@ pub fn project_message_record_into_store(
     // If this CloudKit record is a Tapback (`associated_message_type` 2000..=2006 / 3000..=3006),
     // fold it onto its target message instead of showing a duplicate "Loved \"...\"" bubble.
     if let (Some(at), Some(ag)) = (assoc_type, assoc_guid.as_deref()) {
-        if let Some((label, removed)) = cloud_tapback_label_and_removed(at) {
+        if let Some((base_label, removed)) = cloud_tapback_label_and_removed(at) {
             let target_guid = crate::msgtext::strip_associated_guid_prefix(ag);
             if !target_guid.is_empty() {
                 let reactor = if sender.is_empty() {
                     resolved_chat.as_str()
                 } else {
                     sender.as_str()
+                };
+                let emoji_fallback = assoc_emoji
+                    .as_deref()
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        text.as_deref()
+                            .and_then(crate::msgtext::extract_tapback_emoji_from_text)
+                    });
+                let label_owned: String;
+                let label = if matches!(at, 2006 | 3006) {
+                    if let Some(emoji) = emoji_fallback.as_deref().filter(|s| !s.is_empty()) {
+                        label_owned = format!("Emoji(\"{emoji}\")");
+                        label_owned.as_str()
+                    } else {
+                        base_label
+                    }
+                } else {
+                    base_label
                 };
                 store.apply_cloud_tapback(
                     &msg_guid,
@@ -1074,6 +1109,110 @@ where
     Ok(indexed)
 }
 
+/// Apply one decrypted `messageUpdateZone` record (historical edit or unsend)
+/// into [`LocalStore`]. Returns `true` if a stored message was updated.
+pub fn project_message_update_record_into_store(
+    rec: &DecryptedRecord,
+    store: &mut LocalStore,
+) -> bool {
+    let all_fields = combined_record_fields(rec);
+    let Ok(parsed) = crate::msgtext::decode_message_update_record(&rec.record_name, &all_fields)
+    else {
+        return false;
+    };
+    let Some(target_guid) = parsed.message_guid.as_deref() else {
+        return false;
+    };
+    if parsed.is_retract {
+        return store.apply_cloud_unsend(target_guid);
+    }
+    if let Some(new_text) = parsed.edited_text.as_deref() {
+        let ts = parsed.timestamp_ns.map(normalize_apple_timestamp_ns);
+        return store.apply_cloud_edit(target_guid, new_text, parsed.part_index, ts);
+    }
+    false
+}
+
+/// Best-effort sync of `messageUpdateZone` to apply historical message edits and
+/// unsends onto [`LocalStore`]. Never fails overall sync if the zone is empty or
+/// unavailable.
+pub fn sync_message_updates_from_icloud(
+    ck: &crate::cloudkit::CloudKitClient,
+    pcs_key_bytes: &[u8],
+    store: &mut LocalStore,
+    anisette: &mut dyn crate::anisette::AnisetteProvider,
+    max_pages: Option<usize>,
+) -> Result<usize> {
+    let (_pubx, svc_priv) = crate::pcs_zone::parse_pcs_private_key(pcs_key_bytes)?;
+    let owner = ck.owner_id();
+    let upd_zone = ck.fetch_zone(anisette, MESSAGE_UPDATE_ZONE, &owner)?;
+    let zone_pi = upd_zone
+        .protection_info
+        .as_ref()
+        .and_then(|p| p.protection_info.clone())
+        .ok_or_else(|| {
+            IMessageError::CloudKit("messageUpdateZone has no protection info".into())
+        })?;
+    let (zone_master, zone_ec_priv) = crate::pcs_zone::unwrap_zone(&zone_pi, &svc_priv)?;
+    let zone_record_key: Option<Vec<u8>> = upd_zone
+        .record_protection_info
+        .as_ref()
+        .and_then(|p| p.protection_info.clone())
+        .and_then(|der| crate::pcs_zone::unwrap_record(&der, &zone_ec_priv).ok());
+
+    let (pages_limit, newest_first, persist_token) = match max_pages {
+        Some(n) => (n, Some(true), false),
+        None => (500, None, true),
+    };
+    let mut token = if persist_token {
+        store.sync_token(MESSAGE_UPDATE_ZONE)
+    } else {
+        None
+    };
+    let mut applied = 0usize;
+    for _ in 0..pages_limit {
+        let page = ck.retrieve_changes_opts(
+            anisette,
+            MESSAGE_UPDATE_ZONE,
+            &owner,
+            token.as_deref(),
+            500,
+            newest_first,
+        )?;
+        let more_coming = match page.status {
+            1 => true,
+            3 => false,
+            _ => !page.changes.is_empty(),
+        };
+        for change in &page.changes {
+            let Some(rec) = &change.record else { continue };
+            let decrypted = decrypt_record_fields(
+                rec,
+                MESSAGE_UPDATE_ZONE,
+                &zone_master,
+                &zone_ec_priv,
+                zone_record_key.as_deref(),
+            );
+            if project_message_update_record_into_store(&decrypted, store) {
+                applied += 1;
+            }
+        }
+        let unchanged = page.continuation_token.as_deref() == token.as_deref();
+        if let Some(t) = page.continuation_token.filter(|t| !t.is_empty()) {
+            if persist_token {
+                store.set_sync_token(MESSAGE_UPDATE_ZONE, &t);
+            }
+            token = Some(t);
+        } else {
+            break;
+        }
+        if !more_coming || unchanged {
+            break;
+        }
+    }
+    Ok(applied)
+}
+
 /// Fast macOS-Messages-style newest-first sync (~4-6 seconds): pulls the newest
 /// `attachmentManateeZone` records and newest `messageManateeZone` pages FIRST so
 /// recent chats, blue outgoing bubbles, inline photos, links, and tapbacks appear
@@ -1179,6 +1318,16 @@ where
     }
 
     store.link_all_cloud_attachments();
+    store.resolve_pending_cloud_tapbacks();
+    if let Err(err) = sync_message_updates_from_icloud(
+        ck,
+        pcs_key_bytes,
+        store,
+        anisette,
+        Some(max_msg_pages.min(4).max(1)),
+    ) {
+        log::debug!("messageUpdateZone fast sync skipped: {err}");
+    }
     store.set_cloud_enrichment_version(CLOUD_ENRICHMENT_VERSION);
 
     let mut touched_chat_ids: Vec<String> = touched_set.into_iter().collect();
@@ -1334,6 +1483,10 @@ where
     }
 
     store.link_all_cloud_attachments();
+    store.resolve_pending_cloud_tapbacks();
+    if let Err(err) = sync_message_updates_from_icloud(ck, pcs_key_bytes, store, anisette, None) {
+        log::debug!("messageUpdateZone sync skipped: {err}");
+    }
     store.set_cloud_enrichment_version(CLOUD_ENRICHMENT_VERSION);
 
     let mut touched_chat_ids: Vec<String> = touched_set.into_iter().collect();
@@ -1759,6 +1912,102 @@ mod tests {
             target_after.reactions[0].sender.as_deref(),
             Some("mailto:me@example.com")
         );
+
+        // 4. Custom emoji tapback (`2006`) formats as Emoji("<char>")
+        let mut emoji_tb_mp = Vec::new();
+        let emoji_txt = "Reacted 🔥 to “hello”";
+        emoji_tb_mp.push(0x1a);
+        emoji_tb_mp.push(emoji_txt.len() as u8);
+        emoji_tb_mp.extend_from_slice(emoji_txt.as_bytes());
+        emoji_tb_mp.extend_from_slice(&[0x78, 0xd6, 0x0f]); // field 15 = 2006
+        emoji_tb_mp.extend_from_slice(&[0x82, 0x01, target_ref.len() as u8]);
+        emoji_tb_mp.extend_from_slice(target_ref);
+        let emoji_tb_rec = DecryptedRecord {
+            record_name: "MSG-TB-EMOJI".into(),
+            record_type: "MessageEncryptedV3".into(),
+            fields: vec![
+                ("msgProto".into(), gz_bytes(&emoji_tb_mp)),
+                ("chatID".into(), mk_ck_str("iMessage;-;+15551234567")),
+                ("sender".into(), mk_ck_str("+15551234567")),
+                ("guid".into(), mk_ck_str("TAPBACK-EMOJI-1")),
+            ],
+            unencrypted_fields: vec![],
+        };
+        assert!(project_message_record_into_store(
+            &emoji_tb_rec,
+            &mut store,
+            &aliases,
+            Some("mailto:me@example.com")
+        )
+        .is_none());
+        let target_emoji = store.get_message("TARGET-GUID-99").unwrap();
+        assert!(target_emoji
+            .reactions
+            .iter()
+            .any(|r| r.reaction_label == "Emoji(\"🔥\")"));
+
+        // 5. Attachment record `has_cloud_asset` distinguishes asset vs metadata-only
+        let att_with_asset = DecryptedRecord {
+            record_name: "ATT-ASSET-1".into(),
+            record_type: "attachment".into(),
+            fields: vec![("cm".into(), {
+                let mut cm = plist::Dictionary::new();
+                cm.insert("g".into(), plist::Value::String("AGUID-ASSET-1".into()));
+                cm.insert("f".into(), plist::Value::String("img.jpg".into()));
+                let mut b = Vec::new();
+                plist::to_writer_binary(&mut b, &plist::Value::Dictionary(cm)).unwrap();
+                b
+            })],
+            unencrypted_fields: vec![("lqa".into(), UnencryptedFieldValue::Asset)],
+        };
+        let proj_yes = project_attachment_record_into_store(&att_with_asset, &mut store).unwrap();
+        assert_eq!(proj_yes.has_cloud_asset, Some(true));
+
+        let att_no_asset = DecryptedRecord {
+            record_name: "ATT-NOASSET-1".into(),
+            record_type: "attachment".into(),
+            fields: vec![("cm".into(), {
+                let mut cm = plist::Dictionary::new();
+                cm.insert("g".into(), plist::Value::String("AGUID-NOASSET-1".into()));
+                let mut b = Vec::new();
+                plist::to_writer_binary(&mut b, &plist::Value::Dictionary(cm)).unwrap();
+                b
+            })],
+            unencrypted_fields: vec![],
+        };
+        let proj_no = project_attachment_record_into_store(&att_no_asset, &mut store).unwrap();
+        assert_eq!(proj_no.has_cloud_asset, Some(false));
+
+        // 6. messageUpdateZone edit + retract projection
+        let st_edit = crate::nsarchive::encode_streamtyped_attributed_string("Edited via CloudKit", &[]);
+        let mut upd_edit = vec![0x0a, 14];
+        upd_edit.extend_from_slice(b"TARGET-GUID-99");
+        upd_edit.extend_from_slice(&[0x10, 0x01, 0x22, st_edit.len() as u8]);
+        upd_edit.extend_from_slice(&st_edit);
+        let upd_rec = DecryptedRecord {
+            record_name: "UPD-1".into(),
+            record_type: "MessageUpdateV1".into(),
+            fields: vec![("proto001".into(), upd_edit)],
+            unencrypted_fields: vec![],
+        };
+        assert!(project_message_update_record_into_store(&upd_rec, &mut store));
+        assert_eq!(
+            store.get_message("TARGET-GUID-99").unwrap().text.as_deref(),
+            Some("Edited via CloudKit")
+        );
+
+        let mut upd_ret = vec![0x0a, 14];
+        upd_ret.extend_from_slice(b"TARGET-GUID-99");
+        upd_ret.extend_from_slice(&[0x10, 0x02]);
+        let ret_rec = DecryptedRecord {
+            record_name: "UPD-2".into(),
+            record_type: "MessageUpdateV1".into(),
+            fields: vec![("proto001".into(), upd_ret)],
+            unencrypted_fields: vec![],
+        };
+        assert!(project_message_update_record_into_store(&ret_rec, &mut store));
+        assert!(store.get_message("TARGET-GUID-99").unwrap().unsent);
+        assert!(store.get_message("TARGET-GUID-99").unwrap().text.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

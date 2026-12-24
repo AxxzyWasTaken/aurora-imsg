@@ -155,6 +155,31 @@ impl Client {
             .fetch_settings_bundle(&ck.dsid, &ck.mme_auth_token, anisette)
     }
 
+    /// Fetch the account's MME settings bundle and cache discovered dataclass URLs
+    /// (`contacts_url`, `escrow_proxy_url`) onto the in-memory [`CloudKitSession`].
+    pub fn fetch_and_cache_account_settings(
+        &mut self,
+        anisette: &mut dyn AnisetteProvider,
+    ) -> Result<crate::mme::AccountSettingsBundle> {
+        let bundle = self.fetch_account_settings(anisette)?;
+        if let Some(ck) = self.ck.as_mut() {
+            if let Some(url) = bundle.contacts_url() {
+                ck.contacts_url = Some(url);
+            }
+            if let Some(url) = bundle.escrow_proxy_url.clone() {
+                ck.escrow_proxy_url = Some(url);
+            }
+        }
+        Ok(bundle)
+    }
+
+    /// Update the cached iCloud Contacts CardDAV base URL on the active session.
+    pub fn set_contacts_url(&mut self, url: Option<String>) {
+        if let Some(ck) = self.ck.as_mut() {
+            ck.contacts_url = url;
+        }
+    }
+
     /// Build an [`crate::ids::IdsClient`] wired with the cached server bag
     /// when available.
     pub fn ids_client(&self) -> crate::ids::IdsClient {
@@ -234,6 +259,16 @@ impl Client {
             "com.apple.security.keychain",
             "com.apple.security.cuttlefish",
         ))
+    }
+
+    /// Build a [`crate::cloudkit::CloudKitClient`] for iMessage Name & Photo Sharing
+    /// (`com.apple.messages.nicknames`, Public database).
+    pub fn cloudkit_nicknames_client(&self) -> Result<crate::cloudkit::CloudKitClient> {
+        let ck = self
+            .ck
+            .as_ref()
+            .ok_or_else(|| IMessageError::Auth("CloudKit requires mme_login first".into()))?;
+        Ok(crate::cloudkit::CloudKitClient::for_nicknames(ck))
     }
 
     /// Open a persistent [`crate::store::LocalStore`] in `dir`, loading any
@@ -352,6 +387,7 @@ impl Client {
                 "ids_profile_id": c.ids_profile_id,
                 "ids_realm_user_id": c.ids_realm_user_id,
                 "escrow_proxy_url": c.escrow_proxy_url,
+                "contacts_url": c.contacts_url,
             })),
         });
         let mut text = serde_json::to_string(&value)
@@ -431,6 +467,9 @@ impl Client {
                     .as_str()
                     .map(str::to_owned),
                 escrow_proxy_url: c["escrow_proxy_url"]
+                    .as_str()
+                    .map(str::to_owned),
+                contacts_url: c["contacts_url"]
                     .as_str()
                     .map(str::to_owned),
             });
@@ -526,6 +565,7 @@ mod tests {
             ids_profile_id: None,
             ids_realm_user_id: Some("realm".into()),
             escrow_proxy_url: None,
+            contacts_url: Some("https://p172-contacts.icloud.com:443".into()),
         });
         client.save_state(&path).unwrap();
         #[cfg(unix)]
@@ -547,6 +587,10 @@ mod tests {
         assert_eq!(ck.cloud_kit_token, "cktoken");
         assert_eq!(ck.ids_auth_token.as_deref(), Some("ids"));
         assert!(ck.ids_profile_id.is_none());
+        assert_eq!(
+            ck.contacts_url.as_deref(),
+            Some("https://p172-contacts.icloud.com:443")
+        );
         std::fs::remove_file(&path).ok();
     }
 

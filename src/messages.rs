@@ -20,7 +20,7 @@
 //!   dispatch, `c = 255` status `5032` retry, MMCS attachment upload/download,
 //!   and strict no-downgrade PQ3/Tetra -> NGM-EC -> Legacy Pair encryption.
 
-use crate::apns::{Courier, CourierLifecycle, RsaPrivateKey};
+use crate::apns::{ApnsNotification, Courier, CourierLifecycle, RsaPrivateKey};
 use crate::error::{IMessageError, Result};
 use crate::message_ops::{
     build_balloon, build_edit, build_group_photo, build_participant_change, build_reaction,
@@ -48,7 +48,7 @@ use num_traits::{One, Zero};
 use rand::RngCore;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -1767,6 +1767,8 @@ pub struct IMMessage {
     pub ati_blob: Option<Vec<u8>>,
     pub schedule_type: Option<u64>,
     pub scheduled_date_bits: Option<u64>,
+    pub nickname_record_id: Option<String>,
+    pub nickname_record_key: Option<Vec<u8>>,
 }
 
 impl IMMessage {
@@ -1852,6 +1854,12 @@ impl IMMessage {
         if let Some(sd) = self.scheduled_date_bits {
             entries.push(("sd".into(), BValue::Date(f64::from_bits(sd))));
         }
+        if let Some(nr) = &self.nickname_record_id {
+            entries.push(("nr".into(), BValue::str(nr)));
+        }
+        if let Some(nk) = &self.nickname_record_key {
+            entries.push(("nk".into(), BValue::data(nk)));
+        }
         let xml_str = self.xml.clone().or_else(|| {
             if self.attachments.is_empty() {
                 None
@@ -1910,6 +1918,39 @@ impl IMMessage {
                     .collect()
             })
             .unwrap_or_default();
+        let nb_dict: Option<plist::Dictionary> = d.get("nb").and_then(|v| {
+            if let Some(dict) = v.as_dictionary() {
+                Some(dict.clone())
+            } else if let Some(raw) = v.as_data() {
+                plist::from_bytes::<plist::Value>(raw)
+                    .ok()
+                    .and_then(plist::Value::into_dictionary)
+            } else {
+                None
+            }
+        });
+        let nickname_record_id = get_s("nr")
+            .or_else(|| get_s("nicknameRecordID"))
+            .or_else(|| {
+                nb_dict.as_ref().and_then(|nb| {
+                    nb.get("nr")
+                        .or_else(|| nb.get("nicknameRecordID"))
+                        .and_then(plist::Value::as_string)
+                        .map(str::to_owned)
+                })
+            })
+            .filter(|s| !s.trim().is_empty());
+        let nickname_record_key = d
+            .get("nk")
+            .or_else(|| d.get("truncatedNicknameRecordKey"))
+            .and_then(extract_nickname_key_bytes)
+            .or_else(|| {
+                nb_dict.as_ref().and_then(|nb| {
+                    nb.get("nk")
+                        .or_else(|| nb.get("truncatedNicknameRecordKey"))
+                        .and_then(extract_nickname_key_bytes)
+                })
+            });
         Ok(Self {
             id: get_s("r").unwrap_or_else(|| fallback_id.to_owned()),
             text: get_s("t").unwrap_or_default(),
@@ -1935,6 +1976,8 @@ impl IMMessage {
             ati_blob,
             schedule_type: d.get("st").and_then(plist::Value::as_unsigned_integer),
             scheduled_date_bits: None,
+            nickname_record_id,
+            nickname_record_key,
         })
     }
 }
@@ -1956,6 +1999,8 @@ pub enum ReceivedEvent {
         sender: String,
         verified: Option<bool>,
         wants_delivered: bool,
+        timestamp_ns: Option<u64>,
+        target_uri: Option<String>,
     },
     Reaction {
         payload: ReactionPayload,
@@ -2050,19 +2095,30 @@ pub struct Messenger {
     ec_send_counters: HashMap<Vec<u8>, u32>,
     ec_recv_windows: HashMap<Vec<u8>, RecvCounterWindow>,
     peer_cache: HashMap<Vec<u8>, DeviceTarget>,
+    pending_notifications: VecDeque<ApnsNotification>,
 }
 
 impl Messenger {
     /// Create a new [`Messenger`] bound to an active [`Courier`], Legacy Pair
     /// [`IdsMessageIdentity`], and caller handle (`mailto:...` or `tel:...`).
+    ///
+    /// Preserves any topics already subscribed on `courier` (such as
+    /// `com.apple.private.alloy.sms`) while ensuring `TOPIC_MADRID` and
+    /// `TOPIC_PRIVATE_IDS` are included.
     pub fn new(
         mut courier: Courier,
         identity: IdsMessageIdentity,
         self_handle: String,
     ) -> Result<Self> {
+        let mut topics: Vec<String> = courier.enabled_topics().to_vec();
+        for required in [TOPIC_MADRID, TOPIC_PRIVATE_IDS] {
+            if !topics.iter().any(|t| t == required) {
+                topics.push(required.to_owned());
+            }
+        }
         courier.set_state(1)?;
         courier.filter_topics(&[])?;
-        courier.filter_topics(&[TOPIC_MADRID.to_owned(), TOPIC_PRIVATE_IDS.to_owned()])?;
+        courier.filter_topics(&topics)?;
         Ok(Self {
             courier,
             identity,
@@ -2074,7 +2130,13 @@ impl Messenger {
             ec_send_counters: HashMap::new(),
             ec_recv_windows: HashMap::new(),
             peer_cache: HashMap::new(),
+            pending_notifications: VecDeque::new(),
         })
+    }
+
+    /// Number of queued APNs notifications awaiting dispatch by [`Self::poll_messages`].
+    pub fn pending_notification_count(&self) -> usize {
+        self.pending_notifications.len()
     }
 
     /// Attach the local NGM / PQ3 device identity (enabling `tetra` and `pair-ec`).
@@ -2181,18 +2243,18 @@ impl Messenger {
                 continue;
             };
             let _ = self.courier.send_ack(&notif.message_id, 0);
-            if notif.topic_hash != madrid_hash {
-                continue;
-            }
-            let Ok(val) = plist::from_bytes::<plist::Value>(&notif.payload) else {
+            let matching_dict = if notif.topic_hash == madrid_hash {
+                plist::from_bytes::<plist::Value>(&notif.payload)
+                    .ok()
+                    .and_then(plist::Value::into_dictionary)
+                    .filter(|d| d.get("U").and_then(plist::Value::as_data) == Some(&req_uuid[..]))
+            } else {
+                None
+            };
+            let Some(dict) = matching_dict else {
+                self.pending_notifications.push_back(notif);
                 continue;
             };
-            let Some(dict) = val.as_dictionary() else {
-                continue;
-            };
-            if dict.get("U").and_then(plist::Value::as_data) != Some(&req_uuid[..]) {
-                continue;
-            }
             let body = dict
                 .get("b")
                 .and_then(plist::Value::as_data)
@@ -2227,6 +2289,10 @@ impl Messenger {
 
     /// Send an [`IMMessage`] and automatically handle Apple `c = 255` `status = 5032`
     /// (stale peer key / session token) by re-querying `id-query` and retrying once.
+    ///
+    /// Returns immediately once a matching `c = 255` confirmation with `status == 0`
+    /// arrives, while queuing any unrelated APNs notifications onto
+    /// `self.pending_notifications` so no live messages or receipts are dropped.
     pub fn send_with_5032_retry(
         &mut self,
         msg: &IMMessage,
@@ -2241,17 +2307,70 @@ impl Messenger {
         let targets = self.query_devices(&uris, signer)?;
         let guid = self.send_message_to_devices(msg, &targets)?;
 
-        let known = HashMap::new();
-        let events = self.poll_messages_with_signer(wait, &known, Some(signer))?;
-        let needs_retry = events.iter().any(|ev| {
-            matches!(
-                ev,
-                ReceivedEvent::SendConfirm {
-                    status: 5032,
-                    ..
+        let madrid_hash = topic_sha1(TOPIC_MADRID);
+        let deadline = Instant::now() + wait;
+        let mut needs_retry = false;
+
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let Some(pkt) = self.courier.read_packet_timeout(rem)? else {
+                break;
+            };
+            if let Some((_ack_id, status)) = pkt.as_ack() {
+                if status != 0 {
+                    return Err(IMessageError::Apns(format!(
+                        "APNs rejected outbound packet with ack status {status}"
+                    )));
                 }
-            )
-        });
+                continue;
+            }
+            let Some(notif) = pkt.as_notification() else {
+                continue;
+            };
+            let _ = self.courier.send_ack(&notif.message_id, 0);
+
+            if notif.topic_hash == madrid_hash {
+                if let Ok(val) = plist::from_bytes::<plist::Value>(&notif.payload) {
+                    if let Some(d) = val.as_dictionary() {
+                        let cmd = d.get("c").and_then(plist::Value::as_signed_integer);
+                        if cmd == Some(255) {
+                            let confirm_uuid = d
+                                .get("U")
+                                .and_then(plist::Value::as_data)
+                                .map(uuid_string)
+                                .or_else(|| {
+                                    d.get("U")
+                                        .and_then(plist::Value::as_string)
+                                        .map(str::to_owned)
+                                });
+                            let status = d
+                                .get("s")
+                                .and_then(plist::Value::as_signed_integer)
+                                .unwrap_or(0);
+                            let matches_guid = confirm_uuid
+                                .as_deref()
+                                .is_some_and(|u| u.eq_ignore_ascii_case(&guid));
+                            if matches_guid && status == 0 {
+                                return Ok(guid);
+                            }
+                            if status == 5032 && (matches_guid || confirm_uuid.is_none()) {
+                                needs_retry = true;
+                                break;
+                            }
+                            if matches_guid {
+                                self.pending_notifications.push_back(notif);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            self.pending_notifications.push_back(notif);
+        }
+
         if needs_retry {
             // Drop cached Tetra sessions for these targets so fresh initiations
             // seal against any rotated peer prekeys.
@@ -2397,28 +2516,28 @@ impl Messenger {
                 continue;
             };
             let _ = self.courier.send_ack(&notif.message_id, 0);
-            if notif.topic_hash != madrid_hash {
-                continue;
-            }
-            let Ok(val) = plist::from_bytes::<plist::Value>(&notif.payload) else {
-                continue;
+            let matching_dict = if notif.topic_hash == madrid_hash {
+                plist::from_bytes::<plist::Value>(&notif.payload)
+                    .ok()
+                    .and_then(plist::Value::into_dictionary)
+                    .filter(|d| {
+                        let cmd = d.get("c").and_then(plist::Value::as_signed_integer);
+                        let rid = d.get("i").and_then(plist::Value::as_signed_integer);
+                        rid == Some(i64::from(req_id)) && matches!(cmd, Some(151) | Some(255))
+                    })
+            } else {
+                None
             };
-            let Some(d) = val.as_dictionary() else {
+            let Some(d) = matching_dict else {
+                self.pending_notifications.push_back(notif);
                 continue;
             };
             let cmd = d.get("c").and_then(plist::Value::as_signed_integer);
-            let rid = d.get("i").and_then(plist::Value::as_signed_integer);
-            if rid != Some(i64::from(req_id)) {
-                continue;
-            }
             if cmd == Some(255) {
                 let status = d.get("s").and_then(plist::Value::as_signed_integer);
                 return Err(IMessageError::Protocol(format!(
                     "MMCS c=151 rejected with c=255 status={status:?}"
                 )));
-            }
-            if cmd != Some(151) {
-                continue;
             }
             if let Some(status) = d.get("s").and_then(plist::Value::as_signed_integer) {
                 if status != 0 {
@@ -2630,6 +2749,22 @@ impl Messenger {
         self.poll_messages_with_signer(timeout, known_peers, None)
     }
 
+    fn dispatch_notification(
+        &mut self,
+        notif: &ApnsNotification,
+        madrid_hash: &[u8],
+        private_ids_hash: &[u8],
+        signer: Option<&IdSigningKey<'_>>,
+    ) -> Result<Option<ReceivedEvent>> {
+        if notif.topic_hash == private_ids_hash {
+            return Ok(parse_private_ids_control(&notif.payload));
+        }
+        if notif.topic_hash != madrid_hash {
+            return Ok(None);
+        }
+        self.handle_madrid_payload(&notif.payload, signer)
+    }
+
     /// Poll incoming APNs notifications for up to `timeout`, resolving unknown
     /// senders on demand via `c = 96` `id-query` when `signer` is provided.
     pub fn poll_messages_with_signer(
@@ -2648,6 +2783,13 @@ impl Messenger {
         let mut events = Vec::new();
 
         loop {
+            while let Some(queued) = self.pending_notifications.pop_front() {
+                if let Some(ev) =
+                    self.dispatch_notification(&queued, &madrid_hash, &private_ids_hash, signer)?
+                {
+                    events.push(ev);
+                }
+            }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 break;
@@ -2669,16 +2811,9 @@ impl Messenger {
             // Immediately acknowledge every 0x0A notification to prevent redelivery/disconnect.
             let _ = self.courier.send_ack(&notif.message_id, 0);
 
-            if notif.topic_hash == private_ids_hash {
-                if let Some(ev) = parse_private_ids_control(&notif.payload) {
-                    events.push(ev);
-                }
-                continue;
-            }
-            if notif.topic_hash != madrid_hash {
-                continue;
-            }
-            if let Some(ev) = self.handle_madrid_payload(&notif.payload, signer)? {
+            if let Some(ev) =
+                self.dispatch_notification(&notif, &madrid_hash, &private_ids_hash, signer)?
+            {
                 events.push(ev);
             }
         }
@@ -2982,6 +3117,10 @@ impl Messenger {
             .get("sP")
             .and_then(plist::Value::as_string)
             .map(str::to_owned);
+        let target_uri = d
+            .get("tP")
+            .and_then(plist::Value::as_string)
+            .map(str::to_owned);
         let sender_token = d.get("t").and_then(plist::Value::as_data).map(<[u8]>::to_vec);
         let ts_ns = d.get("e").and_then(plist::Value::as_unsigned_integer);
 
@@ -3070,6 +3209,7 @@ impl Messenger {
                     enc_mode,
                     enc_payload,
                     sender.as_deref(),
+                    target_uri.as_deref(),
                     sender_token.as_deref(),
                     signer,
                 )?;
@@ -3129,6 +3269,8 @@ impl Messenger {
                             sender: sender_str,
                             verified,
                             wants_delivered,
+                            timestamp_ns: ts_ns,
+                            target_uri,
                         }))
                     }
                     _ => unreachable!(),
@@ -3171,6 +3313,7 @@ impl Messenger {
         enc_mode: &str,
         enc_payload: &[u8],
         sender_uri: Option<&str>,
+        target_uri: Option<&str>,
         sender_token: Option<&[u8]>,
         signer: Option<&IdSigningKey<'_>>,
     ) -> Result<(Vec<u8>, Option<bool>)> {
@@ -3207,11 +3350,14 @@ impl Messenger {
                 }
 
                 // New incoming PQ3 initiation (has kem_encap and used_registered_keys).
+                let receiver_uri = target_uri
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&self.self_handle);
                 let ids = TetraConversationIds {
                     sender_uri: sender_uri.unwrap_or_default().as_bytes().to_vec(),
                     sender_push_token: peer_dev.push_token.clone(),
                     sender_id_pub: peer_id_pub.clone(),
-                    receiver_uri: self.self_handle.as_bytes().to_vec(),
+                    receiver_uri: receiver_uri.as_bytes().to_vec(),
                     receiver_push_token: self.courier.token().to_vec(),
                     receiver_id_pub: ngm.device_public_compact().to_vec(),
                 };
@@ -3248,6 +3394,7 @@ impl Messenger {
                             "tetra",
                             enc_payload,
                             sender_uri,
+                            target_uri,
                             sender_token,
                             signer,
                         );
@@ -3290,6 +3437,39 @@ impl Messenger {
 
 fn topic_sha1(topic: &str) -> Vec<u8> {
     Sha1::digest(topic.as_bytes()).to_vec()
+}
+
+fn extract_nickname_key_bytes(val: &plist::Value) -> Option<Vec<u8>> {
+    if let Some(b) = val.as_data() {
+        if !b.is_empty() {
+            return Some(b.to_vec());
+        }
+    }
+    if let Some(s) = val.as_string() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.len() >= 16
+            && trimmed.len() % 2 == 0
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            if let Ok(decoded) = hex::decode(trimmed) {
+                return Some(decoded);
+            }
+        }
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+        if let Ok(decoded) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed) {
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    None
 }
 
 fn random_msg_id() -> i32 {
@@ -3802,5 +3982,40 @@ mod tests {
         plist::to_writer_binary(&mut bytes, &plist::Value::Dictionary(root)).unwrap();
         let err = parse_id_query_response(&bytes).unwrap_err();
         assert!(err.to_string().contains("6005"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn immessage_extracts_nickname_keys_bytes_base64_hex_and_nb() {
+        let key_bytes = vec![0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00];
+
+        // 1. Direct raw bytes (`nr` + `nk`)
+        let mut d1 = plist::Dictionary::new();
+        d1.insert("t".into(), plist::Value::String("hi".into()));
+        d1.insert("nr".into(), plist::Value::String("NICK-REC-1".into()));
+        d1.insert("nk".into(), plist::Value::Data(key_bytes.clone()));
+        let m1 = IMMessage::from_inner_dict(&d1, "ID1", "mailto:a@example.com").unwrap();
+        assert_eq!(m1.nickname_record_id.as_deref(), Some("NICK-REC-1"));
+        assert_eq!(m1.nickname_record_key.as_deref(), Some(key_bytes.as_slice()));
+
+        // 2. Base64 string (`nicknameRecordID` + `truncatedNicknameRecordKey`)
+        let mut d2 = plist::Dictionary::new();
+        d2.insert("nicknameRecordID".into(), plist::Value::String("NICK-REC-2".into()));
+        d2.insert(
+            "truncatedNicknameRecordKey".into(),
+            plist::Value::String(base64::engine::general_purpose::STANDARD.encode(&key_bytes)),
+        );
+        let m2 = IMMessage::from_inner_dict(&d2, "ID2", "mailto:a@example.com").unwrap();
+        assert_eq!(m2.nickname_record_id.as_deref(), Some("NICK-REC-2"));
+        assert_eq!(m2.nickname_record_key.as_deref(), Some(key_bytes.as_slice()));
+
+        // 3. Nested `nb` dict with hex key
+        let mut nb = plist::Dictionary::new();
+        nb.insert("nr".into(), plist::Value::String("NICK-REC-3".into()));
+        nb.insert("nk".into(), plist::Value::String(hex::encode(&key_bytes)));
+        let mut d3 = plist::Dictionary::new();
+        d3.insert("nb".into(), plist::Value::Dictionary(nb));
+        let m3 = IMMessage::from_inner_dict(&d3, "ID3", "mailto:a@example.com").unwrap();
+        assert_eq!(m3.nickname_record_id.as_deref(), Some("NICK-REC-3"));
+        assert_eq!(m3.nickname_record_key.as_deref(), Some(key_bytes.as_slice()));
     }
 }

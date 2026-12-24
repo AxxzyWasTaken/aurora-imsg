@@ -30,6 +30,9 @@ pub const CK_APP_INIT_URL: &str = "https://setup.icloud.com/setup/ck/v1/ckAppIni
 pub const CONTAINER_MESSAGES: &str = "com.apple.messages.cloud";
 pub const BUNDLE_MESSAGES: &str = "com.apple.imagent";
 
+/// Container identifier for iMessage Name & Photo Sharing (Public database).
+pub const CONTAINER_NICKNAMES: &str = "com.apple.messages.nicknames";
+
 /// Container and bundle identifiers for iCloud Photos.
 pub const CONTAINER_PHOTOS: &str = "com.apple.photos.cloud";
 pub const BUNDLE_PHOTOS: &str = "com.apple.cloudphotod";
@@ -367,12 +370,22 @@ fn build_zone_identifier(zone_name: &str, owner_id: &str) -> ckdp::RecordZoneIde
     }
 }
 
+/// CloudKit database scope (`Private` by default; `Public` for shared public
+/// containers such as `com.apple.messages.nicknames`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DatabaseScope {
+    #[default]
+    Private,
+    Public,
+}
+
 /// Blocking CloudKit protobuf RPC client (`CloudKit.framework`).
 pub struct CloudKitClient {
     agent: ureq::Agent,
     session: CloudKitSession,
     container: String,
     bundle: String,
+    scope: DatabaseScope,
     database_url: String,
     code_url: String,
     user_token: Zeroizing<String>,
@@ -425,6 +438,24 @@ impl CloudKitClient {
         Self::with_container(session, CONTAINER_KEYCHAIN, BUNDLE_SECURITYD)
     }
 
+    /// Create a CloudKit client for iMessage Name & Photo Sharing
+    /// (`com.apple.messages.nicknames`, `DatabaseScope::Public`).
+    pub fn for_nicknames(session: &CloudKitSession) -> Self {
+        Self::with_container(session, CONTAINER_NICKNAMES, BUNDLE_MESSAGES)
+            .with_scope(DatabaseScope::Public)
+    }
+
+    /// Override the CloudKit database scope (`Private` or `Public`).
+    pub fn with_scope(mut self, scope: DatabaseScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// Active CloudKit database scope.
+    pub fn database_scope(&self) -> DatabaseScope {
+        self.scope
+    }
+
     /// Clone this initialized CloudKit client (preserving `owner_id`, `user_token`,
     /// discovered endpoints, and `device_id`) with a different application bundle ID.
     pub fn with_bundle(&self, bundle: &str) -> Self {
@@ -433,6 +464,7 @@ impl CloudKitClient {
             session: self.session.clone(),
             container: self.container.clone(),
             bundle: bundle.to_string(),
+            scope: self.scope,
             database_url: self.database_url.clone(),
             code_url: self.code_url.clone(),
             user_token: self.user_token.clone(),
@@ -457,6 +489,7 @@ impl CloudKitClient {
             session: session.clone(),
             container: container.to_string(),
             bundle: bundle.to_string(),
+            scope: DatabaseScope::Private,
             database_url,
             code_url: DEFAULT_CODE_URL.to_string(),
             user_token: Zeroizing::new(session.cloud_kit_token.clone()),
@@ -701,7 +734,10 @@ impl CloudKitClient {
                 ckdp::request_operation::header::ContainerEnvironment::Production as i32,
             ),
             device_hardware_id: if dev_id.is_empty() { None } else { Some(dev_id) },
-            target_database: Some(ckdp::request_operation::header::Database::PrivateDb as i32),
+            target_database: Some(match self.scope {
+                DatabaseScope::Private => ckdp::request_operation::header::Database::PrivateDb as i32,
+                DatabaseScope::Public => ckdp::request_operation::header::Database::PublicDb as i32,
+            }),
             isolation_level: Some(ckdp::request_operation::header::IsolationLevel::Zone as i32),
             request_uuid: Some(request_uuid.to_string()),
             ..Default::default()
@@ -756,7 +792,13 @@ impl CloudKitClient {
                 "X-CloudKit-Environment",
                 if use_gzip { "Production" } else { "production" },
             )
-            .set("X-CloudKit-DatabaseScope", "Private")
+            .set(
+                "X-CloudKit-DatabaseScope",
+                match self.scope {
+                    DatabaseScope::Private => "Private",
+                    DatabaseScope::Public => "Public",
+                },
+            )
             .set("X-CloudKit-AuthToken", &self.user_token)
             .set("X-CloudKit-UserId", &ck_user_id)
             .set(
@@ -1315,6 +1357,7 @@ mod tests {
             ids_profile_id: None,
             ids_realm_user_id: None,
             escrow_proxy_url: None,
+            contacts_url: None,
         }
     }
 
@@ -1324,6 +1367,7 @@ mod tests {
         let msg = CloudKitClient::new(&sess);
         assert_eq!(msg.container(), CONTAINER_MESSAGES);
         assert_eq!(msg.bundle(), BUNDLE_MESSAGES);
+        assert_eq!(msg.database_scope(), DatabaseScope::Private);
 
         let photos = CloudKitClient::for_photos(&sess);
         assert_eq!(photos.container(), CONTAINER_PHOTOS);
@@ -1332,6 +1376,28 @@ mod tests {
         let kc = CloudKitClient::for_keychain(&sess);
         assert_eq!(kc.container(), CONTAINER_KEYCHAIN);
         assert_eq!(kc.bundle(), BUNDLE_KEYCHAIN);
+
+        let nick = CloudKitClient::for_nicknames(&sess);
+        assert_eq!(nick.container(), CONTAINER_NICKNAMES);
+        assert_eq!(nick.bundle(), BUNDLE_MESSAGES);
+        assert_eq!(nick.database_scope(), DatabaseScope::Public);
+        let ani = AnisetteData {
+            one_time_password: "otp".into(),
+            machine_id: "mid".into(),
+            routing_info: "1".into(),
+            local_user_uuid: "lu".into(),
+            device_id: "dev".into(),
+            serial_number: String::new(),
+            client_time: String::new(),
+            timezone: String::new(),
+            locale: String::new(),
+            client_info: String::new(),
+        };
+        let hdr = nick.build_request_header(&ani, "req-1");
+        assert_eq!(
+            hdr.target_database,
+            Some(ckdp::request_operation::header::Database::PublicDb as i32)
+        );
 
         let custom = CloudKitClient::for_container(&sess, "com.apple.notes", "com.apple.Notes");
         assert_eq!(custom.container(), "com.apple.notes");

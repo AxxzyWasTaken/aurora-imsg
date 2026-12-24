@@ -1104,6 +1104,47 @@ pub fn decrypt_record_asset_containers(
     Ok(out)
 }
 
+/// Preferred CloudKit attachment asset field order when `field_name` is `None`.
+/// Ensures Live Photo records containing both `avid` (`.mov`) and `lqa` (photo)
+/// select `lqa` rather than `avid`.
+const PREFERRED_ASSET_FIELDS: &[&str] = &["lqa", "a", "enc", "asset"];
+
+fn select_record_asset<'a>(
+    record: &'a crate::cloudkit_proto::Record,
+    field_name: Option<&str>,
+) -> Option<(String, &'a crate::cloudkit_proto::Asset)> {
+    let mut candidates: Vec<(String, &'a crate::cloudkit_proto::Asset)> = Vec::new();
+    for field in &record.record_field {
+        let fname = field
+            .identifier
+            .as_ref()
+            .and_then(|id| id.name.as_deref())
+            .unwrap_or("");
+        if let Some(target) = field_name {
+            if fname != target {
+                continue;
+            }
+        }
+        let Some(val) = &field.value else { continue };
+        if let Some(asset) = &val.asset_value {
+            candidates.push((fname.to_string(), asset));
+        } else if let Some(pkg) = &val.package_value {
+            if let Some(asset) = pkg.sections.first().or(pkg.manifest.as_ref()) {
+                candidates.push((fname.to_string(), asset));
+            }
+        }
+    }
+    if field_name.is_some() {
+        return candidates.into_iter().next();
+    }
+    for &preferred in PREFERRED_ASSET_FIELDS {
+        if let Some(found) = candidates.iter().find(|(name, _)| name == preferred) {
+            return Some(found.clone());
+        }
+    }
+    candidates.into_iter().next()
+}
+
 /// Fetch a CloudKit record with downloadable asset metadata, unwrap its
 /// `asset.protection_info` under `record_key`, download its MMCS chunks, and
 /// return `(field_name, decrypted_bytes)`.
@@ -1121,32 +1162,7 @@ pub fn download_record_asset(
     let (record, bundled) =
         ck.fetch_record_with_assets(anisette, zone_name, owner_id, record_name, true)?;
 
-    let mut chosen: Option<(String, &crate::cloudkit_proto::Asset)> = None;
-    for field in &record.record_field {
-        let fname = field
-            .identifier
-            .as_ref()
-            .and_then(|id| id.name.as_deref())
-            .unwrap_or("");
-        if let Some(target) = field_name {
-            if fname != target {
-                continue;
-            }
-        }
-        let Some(val) = &field.value else { continue };
-        if let Some(asset) = &val.asset_value {
-            chosen = Some((fname.to_string(), asset));
-            break;
-        }
-        if let Some(pkg) = &val.package_value {
-            if let Some(asset) = pkg.sections.first().or(pkg.manifest.as_ref()) {
-                chosen = Some((fname.to_string(), asset));
-                break;
-            }
-        }
-    }
-
-    let (actual_field, asset) = chosen.ok_or_else(|| {
+    let (actual_field, asset) = select_record_asset(&record, field_name).ok_or_else(|| {
         IMessageError::CloudKit(format!(
             "record {record_name} in zone {zone_name} has no matching asset field"
         ))
@@ -1528,5 +1544,45 @@ mod tests {
         assert_eq!(&recovered_chunk_key[..], &chunk_key);
         let dec = decrypt_aes128_cfb_zero_iv(&recovered_chunk_key, &ct);
         assert_eq!(dec, pt);
+    }
+
+    #[test]
+    fn select_record_asset_prefers_lqa_over_avid() {
+        use crate::cloudkit_proto as ckdp;
+        let mk_field = |name: &str, data: &[u8]| ckdp::record::Field {
+            identifier: Some(ckdp::record::field::Identifier {
+                name: Some(name.to_string()),
+            }),
+            value: Some(ckdp::record::field::Value {
+                asset_value: Some(ckdp::Asset {
+                    data: Some(data.to_vec()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        let rec = ckdp::Record {
+            record_field: vec![
+                mk_field("avid", b"mov-bytes"),
+                mk_field("a", b"alt-bytes"),
+                mk_field("lqa", b"jpeg-bytes"),
+            ],
+            ..Default::default()
+        };
+        let (fname, asset) = select_record_asset(&rec, None).unwrap();
+        assert_eq!(fname, "lqa");
+        assert_eq!(asset.data.as_deref(), Some(&b"jpeg-bytes"[..]));
+
+        // Explicit field_name still wins when requested
+        let (fname_explicit, _) = select_record_asset(&rec, Some("avid")).unwrap();
+        assert_eq!(fname_explicit, "avid");
+
+        // Falls back to `a` when `lqa` is absent
+        let rec2 = ckdp::Record {
+            record_field: vec![mk_field("avid", b"mov"), mk_field("a", b"photo")],
+            ..Default::default()
+        };
+        let (fname2, _) = select_record_asset(&rec2, None).unwrap();
+        assert_eq!(fname2, "a");
     }
 }

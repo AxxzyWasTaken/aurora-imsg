@@ -32,6 +32,15 @@ pub struct StoredAttachment {
     pub mmcs_owner: Option<String>,
     pub size: Option<u64>,
     pub local_path: Option<String>,
+    /// Hex-encoded MMCS file signature for live APNs attachments (persisted across restarts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmcs_signature_hex: Option<String>,
+    /// Hex-encoded 32-byte AES-256-CTR decryption key for live APNs attachments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decryption_key_hex: Option<String>,
+    /// Whether the backing CloudKit `attachmentManateeZone` record carries an asset/package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_cloud_asset: Option<bool>,
 }
 
 /// Tapback reaction entry attached to a [`StoredMessage`].
@@ -172,6 +181,10 @@ struct StoreData {
     /// Enrichment version for CloudKit message history (bumped when balloons/attachments/tapbacks added).
     #[serde(default)]
     cloud_enrichment_version: u32,
+    /// CloudKit tapbacks that arrived before their target message (e.g. during
+    /// `newestFirst=true` sync), keyed by uppercase target message GUID.
+    #[serde(default)]
+    pending_cloud_tapbacks: HashMap<String, Vec<StoredReaction>>,
 }
 
 impl Default for StoreData {
@@ -189,6 +202,7 @@ impl Default for StoreData {
             thread_group_ids: BTreeMap::new(),
             cloud_attachments: BTreeMap::new(),
             cloud_enrichment_version: 0,
+            pending_cloud_tapbacks: HashMap::new(),
         }
     }
 }
@@ -198,6 +212,9 @@ impl Default for StoreData {
 pub struct LocalStore {
     dir: PathBuf,
     data: StoreData,
+    /// In-memory secondary index mapping `chat_id` -> list of uppercase message GUIDs
+    /// so `messages_for_chat` is O(M_chat) instead of scanning all messages.
+    chat_index: HashMap<String, Vec<String>>,
 }
 
 impl LocalStore {
@@ -236,7 +253,18 @@ impl LocalStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoreData::default(),
             Err(e) => return Err(IMessageError::Storage(format!("store read: {e}"))),
         };
-        Ok(Self { dir, data })
+        let mut chat_index: HashMap<String, Vec<String>> = HashMap::new();
+        for (guid, msg) in &data.messages {
+            chat_index
+                .entry(msg.chat_id.clone())
+                .or_default()
+                .push(guid.clone());
+        }
+        Ok(Self {
+            dir,
+            data,
+            chat_index,
+        })
     }
 
     /// Directory owning this store.
@@ -244,13 +272,14 @@ impl LocalStore {
         &self.dir
     }
 
-    /// Persist all store state atomically (`0600` temp file + fsync + rename).
+    /// Persist all store state atomically (`0600` temp file + fsync + rename)
+    /// using compact JSON encoding for fast writes on large message histories.
     pub fn save(&self) -> Result<()> {
         ensure_dir_0700(&self.dir)?;
-        let mut text = serde_json::to_string_pretty(&self.data)
+        let mut bytes = serde_json::to_vec(&self.data)
             .map_err(|e| IMessageError::Storage(format!("store encode: {e}")))?;
-        let res = write_atomic_0600(&self.dir.join(STORE_FILENAME), text.as_bytes());
-        zeroize::Zeroize::zeroize(&mut text);
+        let res = write_atomic_0600(&self.dir.join(STORE_FILENAME), &bytes);
+        zeroize::Zeroize::zeroize(&mut bytes);
         res
     }
 
@@ -265,7 +294,8 @@ impl LocalStore {
     /// increment `unread_count` (`false` for historical CloudKit imports).
     pub fn upsert_message_with_options(&mut self, msg: StoredMessage, mark_unread: bool) -> bool {
         let guid = msg.guid.to_uppercase();
-        let is_new = !self.data.messages.contains_key(&guid);
+        let prev_chat_id = self.data.messages.get(&guid).map(|m| m.chat_id.clone());
+        let is_new = prev_chat_id.is_none();
         let chat_id = msg.chat_id.clone();
         let ts = msg.timestamp_ns;
         let is_from_me = msg.is_from_me;
@@ -276,7 +306,7 @@ impl LocalStore {
             .conversations
             .entry(chat_id.clone())
             .or_insert_with(|| StoredConversation {
-                id: chat_id,
+                id: chat_id.clone(),
                 ..Default::default()
             });
         if !is_from_me
@@ -299,6 +329,27 @@ impl LocalStore {
         }
         let mut stored = msg;
         stored.guid = guid.clone();
+        if let Some(pending) = self.data.pending_cloud_tapbacks.remove(&guid) {
+            for r in pending {
+                push_reaction_dedup(&mut stored.reactions, r);
+            }
+        }
+        if let Some(old_cid) = prev_chat_id {
+            if old_cid != chat_id {
+                if let Some(list) = self.chat_index.get_mut(&old_cid) {
+                    list.retain(|g| g != &guid);
+                }
+                let entry = self.chat_index.entry(chat_id).or_default();
+                if !entry.iter().any(|g| g == &guid) {
+                    entry.push(guid.clone());
+                }
+            }
+        } else {
+            self.chat_index
+                .entry(chat_id)
+                .or_default()
+                .push(guid.clone());
+        }
         self.data.messages.insert(guid, stored);
         is_new
     }
@@ -312,6 +363,7 @@ impl LocalStore {
                 msg,
                 sender,
                 verified,
+                timestamp_ns,
                 ..
             } => {
                 let chat_id = if !msg.group_id.is_empty() && msg.participants.len() > 2 {
@@ -331,6 +383,17 @@ impl LocalStore {
                         mmcs_owner: Some(a.mmcs_owner.clone()),
                         size: Some(a.file_size),
                         local_path: None,
+                        mmcs_signature_hex: if a.signature.is_empty() {
+                            None
+                        } else {
+                            Some(hex::encode(&a.signature))
+                        },
+                        decryption_key_hex: if a.decryption_key == [0u8; 32] {
+                            None
+                        } else {
+                            Some(hex::encode(a.decryption_key))
+                        },
+                        has_cloud_asset: None,
                     })
                     .collect();
                 let stored = StoredMessage {
@@ -343,7 +406,7 @@ impl LocalStore {
                         Some(msg.text.clone())
                     },
                     subject: msg.subject.clone(),
-                    timestamp_ns: None,
+                    timestamp_ns: *timestamp_ns,
                     is_from_me: false,
                     verified: *verified,
                     reply_to_guid: msg.reply_to_guid.clone(),
@@ -405,7 +468,7 @@ impl LocalStore {
                 let chat_id = payload
                     .sender_guid
                     .clone()
-                    .or_else(|| meta.sender.clone())
+                    .or_else(|| meta.sender.as_deref().map(normalize_participant_uri))
                     .unwrap_or_else(|| "group".into());
                 let conv = self
                     .data
@@ -417,7 +480,7 @@ impl LocalStore {
                     });
                 conv.display_name = Some(payload.new_name.clone());
                 if !payload.participants.is_empty() {
-                    conv.participants = payload.participants.clone();
+                    conv.participants = normalize_participant_uris(&payload.participants);
                 }
                 true
             }
@@ -425,7 +488,7 @@ impl LocalStore {
                 let chat_id = payload
                     .sender_guid
                     .clone()
-                    .or_else(|| meta.sender.clone())
+                    .or_else(|| meta.sender.as_deref().map(normalize_participant_uri))
                     .unwrap_or_else(|| "group".into());
                 let conv = self
                     .data
@@ -435,7 +498,7 @@ impl LocalStore {
                         id: chat_id,
                         ..Default::default()
                     });
-                conv.participants = payload.new_participants.clone();
+                conv.participants = normalize_participant_uris(&payload.new_participants);
                 conv.group_version = Some(payload.group_version);
                 if let Some(name) = &payload.group_name {
                     conv.display_name = Some(name.clone());
@@ -446,7 +509,7 @@ impl LocalStore {
                 let chat_id = payload
                     .group_id
                     .clone()
-                    .or_else(|| meta.sender.clone())
+                    .or_else(|| meta.sender.as_deref().map(normalize_participant_uri))
                     .unwrap_or_else(|| "group".into());
                 let conv = self
                     .data
@@ -561,15 +624,35 @@ impl LocalStore {
     }
 
     /// Return all messages belonging to `chat_id`, ordered by timestamp then GUID.
+    /// Uses the in-memory `chat_index` so lookup is O(M_chat) rather than scanning
+    /// every message in the store.
     pub fn messages_for_chat(&self, chat_id: &str) -> Vec<&StoredMessage> {
-        let mut list: Vec<&StoredMessage> = self
-            .data
-            .messages
-            .values()
-            .filter(|m| m.chat_id == chat_id)
+        let Some(guids) = self.chat_index.get(chat_id) else {
+            return Vec::new();
+        };
+        let mut list: Vec<&StoredMessage> = guids
+            .iter()
+            .filter_map(|g| self.data.messages.get(g))
             .collect();
         list.sort_by(|a, b| a.timestamp_ns.cmp(&b.timestamp_ns).then_with(|| a.guid.cmp(&b.guid)));
         list
+    }
+
+    /// Delete a conversation and all of its stored messages, updating `chat_index`.
+    pub fn delete_conversation(&mut self, chat_id: &str) -> bool {
+        let removed_conv = self.data.conversations.remove(chat_id).is_some();
+        let removed_msgs = if let Some(guids) = self.chat_index.remove(chat_id) {
+            let mut any = false;
+            for g in guids {
+                if self.data.messages.remove(&g).is_some() {
+                    any = true;
+                }
+            }
+            any
+        } else {
+            false
+        };
+        removed_conv || removed_msgs
     }
 
     /// Total stored message count.
@@ -624,6 +707,8 @@ impl LocalStore {
         self.data.sync_tokens_b64.clear();
         self.data.cloud_attachments.clear();
         self.data.cloud_enrichment_version = 0;
+        self.data.pending_cloud_tapbacks.clear();
+        self.chat_index.clear();
     }
 
     /// Current CloudKit enrichment version stored on disk (`>= 2` includes
@@ -702,6 +787,10 @@ impl LocalStore {
                         att.mmcs_url = meta.mmcs_url.clone();
                         changed = true;
                     }
+                    if att.has_cloud_asset.is_none() && meta.has_cloud_asset.is_some() {
+                        att.has_cloud_asset = meta.has_cloud_asset;
+                        changed = true;
+                    }
                     if changed {
                         enriched += 1;
                     }
@@ -713,6 +802,10 @@ impl LocalStore {
 
     /// Apply a CloudKit tapback (`associated_message_type` 2000..=2006 or 3000..=3006)
     /// directly onto the target message, removing any earlier standalone tapback copy.
+    ///
+    /// If the target message has not arrived yet (e.g. during `newestFirst=true` sync),
+    /// the reaction is buffered in `pending_cloud_tapbacks` and attached automatically
+    /// as soon as the target message is inserted.
     pub fn apply_cloud_tapback(
         &mut self,
         tapback_msg_guid: &str,
@@ -724,28 +817,96 @@ impl LocalStore {
     ) {
         let tb_key = tapback_msg_guid.trim().to_uppercase();
         if !tb_key.is_empty() {
-            self.data.messages.remove(&tb_key);
+            if let Some(removed_msg) = self.data.messages.remove(&tb_key) {
+                if let Some(list) = self.chat_index.get_mut(&removed_msg.chat_id) {
+                    list.retain(|g| g != &tb_key);
+                }
+            }
         }
         let target_key = target_guid.trim().to_uppercase();
-        let Some(target) = self.data.messages.get_mut(&target_key) else {
+        if target_key.is_empty() {
             return;
+        }
+        let reaction = StoredReaction {
+            sender: Some(sender.to_string()),
+            reaction_label: reaction_label.to_string(),
+            part_index: 0,
+            removed,
+            timestamp_ns,
         };
-        let already = target.reactions.iter().any(|r| {
-            r.sender
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case(sender))
-                && r.reaction_label == reaction_label
-                && r.removed == removed
-        });
+        if let Some(target) = self.data.messages.get_mut(&target_key) {
+            push_reaction_dedup(&mut target.reactions, reaction);
+        } else {
+            let bucket = self
+                .data
+                .pending_cloud_tapbacks
+                .entry(target_key)
+                .or_default();
+            push_reaction_dedup(bucket, reaction);
+        }
+    }
+
+    /// Attach any buffered `pending_cloud_tapbacks` whose target message now
+    /// exists in the store. Returns the number of reactions attached.
+    pub fn resolve_pending_cloud_tapbacks(&mut self) -> usize {
+        let resolved_keys: Vec<String> = self
+            .data
+            .pending_cloud_tapbacks
+            .keys()
+            .filter(|k| self.data.messages.contains_key(*k))
+            .cloned()
+            .collect();
+        let mut attached = 0usize;
+        for key in resolved_keys {
+            if let Some(reactions) = self.data.pending_cloud_tapbacks.remove(&key) {
+                if let Some(target) = self.data.messages.get_mut(&key) {
+                    for r in reactions {
+                        if push_reaction_dedup(&mut target.reactions, r) {
+                            attached += 1;
+                        }
+                    }
+                }
+            }
+        }
+        attached
+    }
+
+    /// Apply a historical CloudKit `messageUpdateZone` edit onto a stored message.
+    pub fn apply_cloud_edit(
+        &mut self,
+        target_guid: &str,
+        new_text: &str,
+        part_index: u64,
+        timestamp_ns: Option<u64>,
+    ) -> bool {
+        let key = target_guid.trim().to_uppercase();
+        let Some(m) = self.data.messages.get_mut(&key) else {
+            return false;
+        };
+        m.text = Some(new_text.to_string());
+        let already = m
+            .edits
+            .iter()
+            .any(|e| e.text == new_text && e.part_index == part_index);
         if !already {
-            target.reactions.push(StoredReaction {
-                sender: Some(sender.to_string()),
-                reaction_label: reaction_label.to_string(),
-                part_index: 0,
-                removed,
+            m.edits.push(StoredEdit {
+                text: new_text.to_string(),
+                part_index,
                 timestamp_ns,
             });
         }
+        true
+    }
+
+    /// Apply a historical CloudKit `messageUpdateZone` retract/unsend onto a stored message.
+    pub fn apply_cloud_unsend(&mut self, target_guid: &str) -> bool {
+        let key = target_guid.trim().to_uppercase();
+        let Some(m) = self.data.messages.get_mut(&key) else {
+            return false;
+        };
+        m.unsent = true;
+        m.text = None;
+        true
     }
 
     /// Preserve existing reactions/local attachment paths when re-upserting an existing
@@ -893,6 +1054,69 @@ impl LocalStore {
     }
 }
 
+/// Normalize a participant handle into canonical `tel:` / `mailto:` URI form.
+pub fn normalize_participant_uri(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("tel:") {
+        return format!("tel:{}", trimmed[4..].trim());
+    }
+    if lower.starts_with("mailto:") {
+        return format!("mailto:{}", trimmed[7..].trim());
+    }
+    if trimmed.contains('@') {
+        return format!("mailto:{trimmed}");
+    }
+    if trimmed.starts_with('+')
+        || trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b' ' | b'-' | b'(' | b')' | b'.'))
+    {
+        let cleaned: String = trimmed
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '+')
+            .collect();
+        if !cleaned.is_empty() {
+            return format!("tel:{cleaned}");
+        }
+    }
+    trimmed.to_string()
+}
+
+fn normalize_participant_uris(list: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(list.len());
+    for raw in list {
+        let norm = normalize_participant_uri(raw);
+        if !norm.is_empty() && !out.iter().any(|p| p.eq_ignore_ascii_case(&norm)) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+fn push_reaction_dedup(list: &mut Vec<StoredReaction>, reaction: StoredReaction) -> bool {
+    let already = list.iter().any(|r| {
+        let same_sender = match (r.sender.as_deref(), reaction.sender.as_deref()) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, None) => true,
+            _ => false,
+        };
+        same_sender
+            && r.reaction_label == reaction.reaction_label
+            && r.removed == reaction.removed
+            && r.part_index == reaction.part_index
+    });
+    if !already {
+        list.push(reaction);
+        true
+    } else {
+        false
+    }
+}
+
 /// Strip Apple's `at_N_` prefix from an attachment transfer GUID (`at_0_<UUID>` -> `<UUID>`).
 fn strip_attachment_part_prefix(s: &str) -> &str {
     let up = s.trim();
@@ -982,6 +1206,8 @@ mod tests {
             sender: "mailto:alice@example.com".into(),
             verified: Some(true),
             wants_delivered: true,
+            timestamp_ns: Some(450),
+            target_uri: Some("tel:+14155550100".into()),
         };
         assert!(store.apply_event(&ev));
         // Re-applying same GUID deduplicates (message_count stays 1, unread stays 1)
@@ -1093,6 +1319,91 @@ mod tests {
             ]),
             gid1
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_tapbacks_chat_index_and_c190_uri_normalization() {
+        use crate::message_ops::ParticipantChange;
+
+        let dir = std::env::temp_dir().join(format!(
+            "imsg-localstore-wave1-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = LocalStore::open(&dir).unwrap();
+
+        // 1. Out-of-order CloudKit tapback arrives before target message
+        store.apply_cloud_tapback(
+            "TB-1",
+            "MSG-TARGET-1",
+            "tel:+14155550100",
+            "Emoji(\"🔥\")",
+            false,
+            Some(200),
+        );
+        assert!(store.get_message("MSG-TARGET-1").is_none());
+
+        // Now target message arrives -> buffered tapback attaches immediately!
+        store.merge_cloud_message(StoredMessage {
+            guid: "MSG-TARGET-1".into(),
+            chat_id: "tel:+14155550100".into(),
+            sender: "tel:+14155550100".into(),
+            text: Some("hello".into()),
+            timestamp_ns: Some(100),
+            ..Default::default()
+        });
+        let target = store.get_message("MSG-TARGET-1").unwrap();
+        assert_eq!(target.reactions.len(), 1);
+        assert_eq!(target.reactions[0].reaction_label, "Emoji(\"🔥\")");
+
+        // 2. chat_index serves messages_for_chat in O(M_chat) and survives save/open & delete_conversation
+        store.merge_cloud_message(StoredMessage {
+            guid: "MSG-OTHER-1".into(),
+            chat_id: "mailto:other@example.com".into(),
+            sender: "mailto:other@example.com".into(),
+            text: Some("other".into()),
+            timestamp_ns: Some(150),
+            ..Default::default()
+        });
+        assert_eq!(store.messages_for_chat("tel:+14155550100").len(), 1);
+        assert_eq!(store.messages_for_chat("mailto:other@example.com").len(), 1);
+
+        // 3. c=190 group handlers normalize bare phone/email URIs
+        let meta = EventMeta {
+            sender: Some("+14155550100".into()),
+            ..Default::default()
+        };
+        store.apply_event(&ReceivedEvent::Participants {
+            payload: ParticipantChange {
+                source_participants: vec![],
+                new_participants: vec![
+                    "+1 (415) 555-0100".into(),
+                    "bob@example.com".into(),
+                    "MAILTO:bob@example.com".into(),
+                ],
+                group_version: 2,
+                sender_guid: Some("GRP-NORM".into()),
+                group_name: Some("Friends".into()),
+            },
+            meta,
+        });
+        let grp = store.get_conversation("GRP-NORM").unwrap();
+        assert_eq!(
+            grp.participants,
+            vec!["tel:+14155550100", "mailto:bob@example.com"]
+        );
+
+        // Save (compact JSON) and reload -> chat_index rebuilt
+        store.save().unwrap();
+        let raw = std::fs::read_to_string(dir.join(STORE_FILENAME)).unwrap();
+        assert!(!raw.contains("\n  "), "store.json should be compact JSON");
+        let mut reloaded = LocalStore::open(&dir).unwrap();
+        assert_eq!(reloaded.messages_for_chat("tel:+14155550100").len(), 1);
+        assert!(reloaded.delete_conversation("tel:+14155550100"));
+        assert!(reloaded.messages_for_chat("tel:+14155550100").is_empty());
+        assert_eq!(reloaded.message_count(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

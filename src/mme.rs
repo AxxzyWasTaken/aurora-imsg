@@ -49,6 +49,7 @@ pub struct CloudKitSession {
     pub ids_profile_id: Option<String>,
     pub ids_realm_user_id: Option<String>,
     pub escrow_proxy_url: Option<String>,
+    pub contacts_url: Option<String>,
 }
 
 impl std::fmt::Debug for CloudKitSession {
@@ -59,6 +60,7 @@ impl std::fmt::Debug for CloudKitSession {
             .field("ids_profile_id", &self.ids_profile_id)
             .field("ids_realm_user_id", &self.ids_realm_user_id)
             .field("escrow_proxy_url", &self.escrow_proxy_url)
+            .field("contacts_url", &self.contacts_url)
             .field("cloud_kit_token", &"<redacted>")
             .field("mme_auth_token", &"<redacted>")
             .field(
@@ -84,6 +86,21 @@ pub struct AccountSettingsBundle {
     pub policy: AccountPolicy,
     pub dataclasses: HashMap<String, plist::Value>,
     pub raw: plist::Dictionary,
+}
+
+impl AccountSettingsBundle {
+    /// Extract the iCloud CardDAV Contacts base URL from
+    /// `dataclasses["com.apple.Dataclass.Contacts"]["url"]`.
+    pub fn contacts_url(&self) -> Option<String> {
+        self.dataclasses
+            .get("com.apple.Dataclass.Contacts")
+            .and_then(|v| v.as_dictionary())
+            .and_then(|d| d.get("url"))
+            .and_then(|v| v.as_string())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
 }
 
 /// Blocking MobileMe (`setup.icloud.com`) HTTP client.
@@ -519,6 +536,8 @@ pub fn parse_delegate_login_response(
 
     let escrow_proxy_url = extract_escrow_proxy_url(mm_data)
         .or_else(|| extract_escrow_proxy_url(root));
+    let contacts_url = extract_contacts_url(mm_data)
+        .or_else(|| extract_contacts_url(root));
 
     // 2. Private IDS delegate (optional if account is CloudKit-only, parsed when status == 0)
     let (ids_auth_token, ids_profile_id, ids_realm_user_id) = delegates
@@ -556,6 +575,7 @@ pub fn parse_delegate_login_response(
         ids_profile_id,
         ids_realm_user_id,
         escrow_proxy_url,
+        contacts_url,
     })
 }
 
@@ -600,6 +620,26 @@ pub fn parse_account_settings_bundle(root: plist::Dictionary) -> AccountSettings
         dataclasses,
         raw: root,
     }
+}
+
+fn extract_contacts_url(dict: &plist::Dictionary) -> Option<String> {
+    if let Some(sub) = dict
+        .get("com.apple.Dataclass.Contacts")
+        .and_then(|v| v.as_dictionary())
+    {
+        if let Some(url) = sub
+            .get("url")
+            .and_then(|v| v.as_string())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(url.to_string());
+        }
+    }
+    if let Some(mm) = dict.get("com.apple.mobileme").and_then(|v| v.as_dictionary()) {
+        return extract_contacts_url(mm);
+    }
+    None
 }
 
 fn extract_escrow_proxy_url(dict: &plist::Dictionary) -> Option<String> {
@@ -696,6 +736,9 @@ mod tests {
                 <key>com.apple.Dataclass.KeychainSync</key><dict>
                   <key>escrowProxyUrl</key><string>https://p12-escrowproxy.icloud.com</string>
                 </dict>
+                <key>com.apple.Dataclass.Contacts</key><dict>
+                  <key>url</key><string>https://p172-contacts.icloud.com:443</string>
+                </dict>
               </dict>
             </dict>
             <key>com.apple.private.ids</key><dict>
@@ -722,6 +765,10 @@ mod tests {
             sess.escrow_proxy_url.as_deref(),
             Some("https://p12-escrowproxy.icloud.com")
         );
+        assert_eq!(
+            sess.contacts_url.as_deref(),
+            Some("https://p172-contacts.icloud.com:443")
+        );
         assert_eq!(sess.ids_auth_token.as_deref(), Some("ids-tok"));
         assert_eq!(sess.ids_realm_user_id.as_deref(), Some("D:987654321"));
 
@@ -735,6 +782,9 @@ mod tests {
             <key>com.apple.Dataclass.KeychainSync</key><dict>
               <key>escrowProxyUrl</key><string>https://p44-escrowproxy.icloud.com</string>
             </dict>
+            <key>com.apple.Dataclass.Contacts</key><dict>
+              <key>url</key><string>https://p172-contacts.icloud.com:443</string>
+            </dict>
           </dict>
         </dict></plist>"#;
         let sroot = plist::from_bytes::<plist::Value>(settings_xml.as_bytes())
@@ -745,6 +795,10 @@ mod tests {
         assert_eq!(
             bundle.escrow_proxy_url.as_deref(),
             Some("https://p44-escrowproxy.icloud.com")
+        );
+        assert_eq!(
+            bundle.contacts_url().as_deref(),
+            Some("https://p172-contacts.icloud.com:443")
         );
         assert_eq!(bundle.policy.i_cdp_enabled, Some(true));
         assert_eq!(bundle.policy.pcs_deleted, Some(false));

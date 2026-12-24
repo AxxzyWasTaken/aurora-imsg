@@ -2205,6 +2205,182 @@ impl IdsClient {
     }
 }
 
+/// Result of multi-handle IDS `id-register`.
+#[derive(Clone, Debug)]
+pub struct MultiHandleRegistration {
+    pub registered_uris: Vec<String>,
+    pub default_handle: String,
+    pub cert_der: Vec<u8>,
+}
+
+/// Choose the preferred default handle from a list of registration URIs,
+/// preferring a confirmed `tel:` handle when present.
+pub fn select_default_handle(uris: &[String]) -> Option<String> {
+    uris.iter()
+        .find(|u| u.starts_with("tel:"))
+        .or_else(|| uris.first())
+        .cloned()
+}
+
+/// Merge confirmed account handles with optional fallback handles, deduplicating
+/// case-insensitively and placing `tel:` handles before `mailto:` handles.
+pub fn merge_registration_handles(confirmed: &[String], fallback: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let norm = if trimmed.starts_with("tel:") || trimmed.starts_with("mailto:") {
+            trimmed.to_string()
+        } else if trimmed.to_ascii_lowercase().starts_with("tel:") {
+            format!("tel:{}", &trimmed[4..])
+        } else if trimmed.to_ascii_lowercase().starts_with("mailto:") {
+            format!("mailto:{}", &trimmed[7..])
+        } else if trimmed.contains('@') {
+            format!("mailto:{trimmed}")
+        } else {
+            format!("tel:{trimmed}")
+        };
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&norm)) {
+            out.push(norm);
+        }
+    };
+    for h in confirmed {
+        if h.trim().to_ascii_lowercase().starts_with("tel:") {
+            push_unique(h);
+        }
+    }
+    for h in confirmed {
+        push_unique(h);
+    }
+    for h in fallback {
+        push_unique(h);
+    }
+    out
+}
+
+/// Fetch confirmed handles via signed `id-get-handles` and register ALL confirmed
+/// handles (`tel:` + `mailto:`) via `id-register`, preferring a confirmed `tel:`
+/// handle as `default_handle` unless `preferred_default` is specified.
+#[allow(clippy::too_many_arguments)]
+pub fn register_all_handles(
+    client: &crate::client::Client,
+    user_id: &str,
+    auth: &IdsAuthMaterial,
+    push: &crate::apns::PushIdentity,
+    msg_id: &crate::messages::IdsMessageIdentity,
+    ngm: &crate::ngm::NgmIdentity,
+    validation_data: &[u8],
+    baa_signer: Option<&dyn BaaSigner>,
+    fallback_handles: &[String],
+    preferred_default: Option<&str>,
+    device: Option<&DeviceIdentity>,
+) -> Result<MultiHandleRegistration> {
+    let confirmed = client
+        .get_handles_signed(auth, push)
+        .map(|h| h.confirmed)
+        .unwrap_or_default();
+    let all_uris = merge_registration_handles(&confirmed, fallback_handles);
+    if all_uris.is_empty() {
+        return Err(IMessageError::Ids(
+            "id-register has no confirmed or fallback handles to register".into(),
+        ));
+    }
+    let default_handle = preferred_default
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| select_default_handle(&all_uris))
+        .unwrap_or_else(|| all_uris[0].clone());
+
+    let prekey_data = ngm.build_prekey_data()?;
+    let kt_loggable = ngm.kt_loggable_data()?;
+    let mut req = build_register_request(
+        user_id,
+        &all_uris,
+        validation_data,
+        &msg_id.encode_public(),
+        &prekey_data,
+        &kt_loggable,
+        None,
+        device,
+        None,
+    )?;
+    let reg_rsa = crate::apns::RsaPrivateKey::from_pkcs1_der(auth.reg_key.pkcs1_der())?;
+    let push_sig = push.try_push_signature_material(&req.body_bytes)?;
+    let auth_sig = AuthSignatureMaterial::from_rsa_key(
+        &reg_rsa,
+        &auth.auth_cert_der,
+        &req.body_bytes,
+        &push.token,
+    );
+    req = req.with_signatures(Some(&push_sig), Some(&auth_sig));
+    if baa_signer.is_some() {
+        req.headers.push(("absinthe-baa".into(), "true".into()));
+    }
+
+    let resp = client
+        .ids_client()
+        .register_with_baa(&req, &push.token, baa_signer, true)?;
+    let cert_der = extract_register_cert_der(&resp)?;
+    Ok(MultiHandleRegistration {
+        registered_uris: all_uris,
+        default_handle,
+        cert_der,
+    })
+}
+
+/// Extract the issued IDS identity certificate DER bytes from an `id-register` plist.
+pub fn extract_register_cert_der(resp: &plist::Value) -> Result<Vec<u8>> {
+    let dict = resp
+        .as_dictionary()
+        .ok_or_else(|| IMessageError::Ids("id-register response is not a dict".into()))?;
+    let top_status = dict
+        .get("status")
+        .and_then(|v| v.as_signed_integer())
+        .unwrap_or(-1);
+    if top_status != 0 {
+        return Err(IMessageError::Ids(format!(
+            "id-register top status {top_status}"
+        )));
+    }
+    let svc = dict
+        .get("services")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_dictionary())
+        .ok_or_else(|| IMessageError::Ids("id-register missing services[0]".into()))?;
+    let svc_status = svc
+        .get("status")
+        .and_then(|v| v.as_signed_integer())
+        .unwrap_or(-1);
+    if svc_status != 0 {
+        return Err(IMessageError::Ids(format!(
+            "id-register service status {svc_status}"
+        )));
+    }
+    let user = svc
+        .get("users")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_dictionary())
+        .ok_or_else(|| IMessageError::Ids("id-register missing users[0]".into()))?;
+    let user_status = user
+        .get("status")
+        .and_then(|v| v.as_signed_integer())
+        .unwrap_or(-1);
+    if user_status != 0 {
+        return Err(IMessageError::Ids(format!(
+            "id-register user status {user_status}"
+        )));
+    }
+    user.get("cert")
+        .and_then(|v| v.as_data())
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| IMessageError::Ids("id-register missing issued cert".into()))
+}
+
 // ---------------------------------------------------------------------------
 // Response parsers & Apple URL policy validation
 // ---------------------------------------------------------------------------
@@ -2940,5 +3116,28 @@ mod tests {
         assert!(st.sig_bytes > 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_handles_prefers_tel_and_deduplicates() {
+        let confirmed = vec![
+            "mailto:Alice@Example.com".into(),
+            "tel:+14155550100".into(),
+            "mailto:alice@example.com".into(),
+        ];
+        let fallback = vec!["alice@example.com".into(), "+14155550199".into()];
+        let merged = merge_registration_handles(&confirmed, &fallback);
+        assert_eq!(
+            merged,
+            vec![
+                "tel:+14155550100".to_string(),
+                "mailto:Alice@Example.com".to_string(),
+                "tel:+14155550199".to_string(),
+            ]
+        );
+        assert_eq!(
+            select_default_handle(&merged).as_deref(),
+            Some("tel:+14155550100")
+        );
     }
 }

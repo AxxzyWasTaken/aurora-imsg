@@ -1260,6 +1260,9 @@ pub struct BalloonPayload {
     pub balloon_part: Option<Vec<u8>>,
 }
 
+/// Maximum embedded `LPLinkMetadata` preview image / icon size accepted (2 MiB).
+const MAX_URL_PREVIEW_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+
 /// Rich URL preview balloon (`com.apple.messages.URLBalloonProvider` / `LPLinkMetadata`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UrlPreviewPayload {
@@ -1268,6 +1271,7 @@ pub struct UrlPreviewPayload {
     pub title: Option<String>,
     pub summary: Option<String>,
     pub site_name: Option<String>,
+    pub image_data: Option<Vec<u8>>,
     pub participants: Vec<String>,
     pub group_id: Option<String>,
     pub group_name: Option<String>,
@@ -1384,6 +1388,14 @@ pub fn build_url_preview(payload: &UrlPreviewPayload) -> Result<Vec<u8>> {
         let u = b.add_string(site_name);
         fields.push(("siteName".into(), BValue::Uid(u)));
     }
+    if let Some(img) = &payload.image_data {
+        if !img.is_empty() && img.len() <= MAX_URL_PREVIEW_IMAGE_BYTES {
+            let data_uid = b.add_data(img);
+            let img_cls = b.intern_class("LPImage", &["NSObject"]);
+            let img_uid = b.add_object(img_cls, vec![("data".into(), BValue::Uid(data_uid))]);
+            fields.push(("image".into(), BValue::Uid(img_uid)));
+        }
+    }
     let cls = b.intern_class("LPLinkMetadata", &["NSObject"]);
     let root = b.add_object(cls, fields);
     let bp = gzip_compress(&b.finish(root))?;
@@ -1422,16 +1434,53 @@ pub fn parse_url_preview(balloon: &BalloonPayload) -> Result<UrlPreviewPayload> 
     let url = get_s("URL")
         .or_else(|| get_s("originalURL"))
         .unwrap_or_else(|| balloon.text.clone());
+    let image_data = extract_lp_image_bytes(d);
     Ok(UrlPreviewPayload {
         url,
         original_url: get_s("originalURL"),
         title: get_s("title"),
         summary: get_s("summary"),
         site_name: get_s("siteName"),
+        image_data,
         participants: balloon.participants.clone(),
         group_id: balloon.sender_guid.clone(),
         group_name: balloon.group_name.clone(),
     })
+}
+
+fn extract_lp_image_bytes(root: &plist::Dictionary) -> Option<Vec<u8>> {
+    for key in ["image", "alternateImages", "icon", "icons"] {
+        let Some(val) = root.get(key) else { continue };
+        if let Some(bytes) = extract_image_bytes_from_lp_value(val) {
+            if !bytes.is_empty() && bytes.len() <= MAX_URL_PREVIEW_IMAGE_BYTES {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+fn extract_image_bytes_from_lp_value(val: &plist::Value) -> Option<Vec<u8>> {
+    if let Some(b) = val.as_data() {
+        return (!b.is_empty() && b.len() <= MAX_URL_PREVIEW_IMAGE_BYTES).then(|| b.to_vec());
+    }
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let Some(b) = extract_image_bytes_from_lp_value(item) {
+                return Some(b);
+            }
+        }
+    }
+    if let Some(d) = val.as_dictionary() {
+        for k in ["data", "NS.data", "_data", "imageData"] {
+            if let Some(sub) = d.get(k) {
+                if let Some(b) = extract_image_bytes_from_lp_value(sub) {
+                    return Some(b);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn write_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -1606,6 +1655,7 @@ mod tests {
             title: Some("Example Post".into()),
             summary: Some("A short summary".into()),
             site_name: Some("Example".into()),
+            image_data: Some(b"\x89PNG\r\n\x1a\npreview-thumb".to_vec()),
             participants: vec!["mailto:a@example.com".into()],
             group_id: Some("GRP-1".into()),
             group_name: None,
@@ -1613,5 +1663,35 @@ mod tests {
         let wire = build_url_preview(&preview).unwrap();
         let balloon = parse_balloon(&wire).unwrap();
         assert_eq!(parse_url_preview(&balloon).unwrap(), preview);
+
+        // Oversized (>2 MiB) LPImage is dropped cleanly rather than bloating memory
+        let mut b = NsKeyedArchiveBuilder::new();
+        let url_uid = b.add_nsurl("https://example.com/huge");
+        let huge_uid = b.add_data(&vec![0xAAu8; MAX_URL_PREVIEW_IMAGE_BYTES + 1]);
+        let img_cls = b.intern_class("LPImage", &["NSObject"]);
+        let img_uid = b.add_object(img_cls, vec![("data".into(), BValue::Uid(huge_uid))]);
+        let cls = b.intern_class("LPLinkMetadata", &["NSObject"]);
+        let root = b.add_object(
+            cls,
+            vec![
+                ("URL".into(), BValue::Uid(url_uid)),
+                ("icon".into(), BValue::Uid(img_uid)),
+            ],
+        );
+        let huge_balloon = BalloonPayload {
+            app: ExtensionApp {
+                name: "URL".into(),
+                adam_id: None,
+                bundle_id: "com.apple.messages.URLBalloonProvider".into(),
+            },
+            text: "https://example.com/huge".into(),
+            xml: None,
+            participants: vec![],
+            sender_guid: None,
+            group_name: None,
+            balloon_part: Some(b.finish(root)),
+        };
+        let parsed_huge = parse_url_preview(&huge_balloon).unwrap();
+        assert!(parsed_huge.image_data.is_none());
     }
 }

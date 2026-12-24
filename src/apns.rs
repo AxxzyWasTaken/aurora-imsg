@@ -2430,6 +2430,9 @@ pub struct IncomingNotification {
     pub message_id: Vec<u8>,
 }
 
+/// Alias for [`IncomingNotification`].
+pub type ApnsNotification = IncomingNotification;
+
 /// Convert a decoded `apns-pack-v1` [`PackedValue`] into a [`plist::Value`].
 pub fn packed_value_to_plist(val: &PackedValue) -> plist::Value {
     match val {
@@ -2999,6 +3002,7 @@ pub struct Courier {
     send_cache: SendCache,
     recv_cache: RecvCache,
     next_id: u32,
+    enabled_topics: Vec<String>,
 }
 
 impl Courier {
@@ -3090,6 +3094,7 @@ impl Courier {
             send_cache: SendCache::new(0),
             recv_cache: RecvCache::new(recv_lim),
             next_id,
+            enabled_topics: Vec::new(),
         };
 
         // 0x07 Connect -> 0x08 ConnectAck
@@ -3191,6 +3196,11 @@ impl Courier {
         self.send_packet(CMD_SET_STATE, &attrs)
     }
 
+    /// Currently subscribed APNs enabled topics (populated by [`Self::filter_topics`]).
+    pub fn enabled_topics(&self) -> &[String] {
+        &self.enabled_topics
+    }
+
     /// Send `0x09` FilterTopics subscribing to `enabled` topic names.
     pub fn filter_topics(&mut self, enabled: &[String]) -> Result<()> {
         self.filter_topics_full(enabled, &[], &[], &[])
@@ -3236,7 +3246,9 @@ impl Courier {
                 PackedValue::Bytes(topic_hash(t).to_vec()),
             ));
         }
-        self.send_packet(CMD_FILTER_TOPICS, &attrs)
+        self.send_packet(CMD_FILTER_TOPICS, &attrs)?;
+        self.enabled_topics = enabled.to_vec();
+        Ok(())
     }
 
     /// Send an outbound `0x0A` SendMessage packet on `topic` using this session's

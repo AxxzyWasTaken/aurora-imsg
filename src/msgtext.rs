@@ -212,6 +212,7 @@ pub struct ParsedMessageV3 {
     pub balloon_payload: Option<Vec<u8>>,
     pub associated_message_type: Option<u32>,
     pub associated_message_guid: Option<String>,
+    pub associated_message_emoji: Option<String>,
     pub attachment_guids: Vec<String>,
     pub extra_protos: Vec<(String, Vec<(u64, Vec<u8>)>)>,
 }
@@ -250,6 +251,10 @@ pub struct ParsedMessageUpdateRecord {
     pub record_name: String,
     pub message_guid: Option<String>,
     pub update_type: Option<u64>,
+    pub part_index: u64,
+    pub edited_text: Option<String>,
+    pub is_retract: bool,
+    pub timestamp_ns: Option<u64>,
     pub proto_bytes: Option<Vec<u8>>,
 }
 
@@ -347,6 +352,13 @@ pub fn decode_message_v3_record(
                         }
                     }
                 }
+                (n, WireValue::Bytes(b)) if n >= 20 => {
+                    if out.associated_message_emoji.is_none() {
+                        if let Some(emoji) = looks_like_tapback_emoji(b) {
+                            out.associated_message_emoji = Some(emoji);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -372,6 +384,14 @@ pub fn decode_message_v3_record(
                                         }
                                     }
                                 }
+                                if key == "msgProto2"
+                                    && matches!(out.associated_message_type, Some(2006) | Some(3006))
+                                    && out.associated_message_emoji.is_none()
+                                {
+                                    if let Some(emoji) = looks_like_tapback_emoji(b) {
+                                        out.associated_message_emoji = Some(emoji);
+                                    }
+                                }
                                 parsed_sub.push((f.number, b.to_vec()));
                             }
                             WireValue::Varint(v) => {
@@ -390,7 +410,59 @@ pub fn decode_message_v3_record(
             }
         }
     }
+    if matches!(out.associated_message_type, Some(2006) | Some(3006)) {
+        if out.associated_message_emoji.is_none() {
+            for k in ["ame", "associatedMessageEmoji"] {
+                if let Some(raw) = find_field(fields, k) {
+                    if let Some(s) = decode_ck_string(raw) {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            out.associated_message_emoji = Some(t.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if out.associated_message_emoji.is_none() {
+            if let Some(ref text) = out.text {
+                out.associated_message_emoji = extract_tapback_emoji_from_text(text);
+            }
+        }
+    }
     Ok(out)
+}
+
+fn looks_like_tapback_emoji(b: &[u8]) -> Option<String> {
+    if b.is_empty() || b.len() > 32 {
+        return None;
+    }
+    let s = std::str::from_utf8(b).ok()?.trim();
+    if s.is_empty() || s.chars().any(|c| c.is_control() || c.is_ascii_whitespace()) {
+        return None;
+    }
+    // Custom emoji tapbacks contain non-ASCII Unicode scalars (not GUIDs/ASCII tokens).
+    if s.chars().any(|c| !c.is_ascii()) && s.chars().count() <= 8 {
+        return Some(s.to_string());
+    }
+    None
+}
+
+/// Extract the custom emoji from Apple's localized tapback fallback text
+/// (`"Reacted <emoji> to ..."` or `"Removed <emoji> from ..."`).
+pub fn extract_tapback_emoji_from_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    for (prefix, sep) in [("Reacted ", " to "), ("Removed ", " from ")] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if let Some(idx) = rest.find(sep) {
+                let candidate = rest[..idx].trim();
+                if !candidate.is_empty() && candidate.len() <= 32 {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn decode_ck_string(v: &[u8]) -> Option<String> {
@@ -790,7 +862,7 @@ fn is_plausible_transfer_guid(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Decode a decrypted `messageUpdateV1` record.
+/// Decode a decrypted `messageUpdateV1` record (historical edits and unsends).
 pub fn decode_message_update_record(
     record_name: &str,
     fields: &[(String, Vec<u8>)],
@@ -799,6 +871,11 @@ pub fn decode_message_update_record(
         record_name: record_name.to_string(),
         ..Default::default()
     };
+    if let Some(g) = find_field(fields, "guid").or_else(|| find_field(fields, "mguid")) {
+        if let Some(s) = decode_ck_string(g) {
+            out.message_guid = Some(s);
+        }
+    }
     let raw = find_field(fields, "proto001")
         .or_else(|| find_field(fields, "msgUpdate"))
         .or_else(|| find_field(fields, "m"));
@@ -806,14 +883,78 @@ pub fn decode_message_update_record(
         let inner = decode_msgproto(bytes)?;
         for f in parse_wire(&inner)? {
             match (f.number, f.value) {
-                (1, WireValue::Bytes(b)) => out.message_guid = std::str::from_utf8(b).ok().map(str::to_owned),
+                (1, WireValue::Bytes(b)) => {
+                    if let Ok(s) = std::str::from_utf8(b) {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            out.message_guid = Some(t.to_owned());
+                        }
+                    }
+                }
                 (2, WireValue::Varint(v)) => out.update_type = Some(v),
+                (3, WireValue::Varint(v)) => {
+                    if v < 1024 {
+                        out.part_index = v;
+                    } else if out.timestamp_ns.is_none() {
+                        out.timestamp_ns = Some(v);
+                    }
+                }
+                (4, WireValue::Varint(v)) if out.timestamp_ns.is_none() && v > 0 => {
+                    out.timestamp_ns = Some(v);
+                }
+                (3 | 4 | 5 | 6, WireValue::Bytes(b)) if out.edited_text.is_none() && !b.is_empty() => {
+                    if let Some(t) = decode_edited_body_bytes(b, out.message_guid.as_deref()) {
+                        out.edited_text = Some(t);
+                    }
+                }
                 _ => {}
             }
         }
         out.proto_bytes = Some(inner);
     }
+    if out.edited_text.is_none() {
+        for k in ["editedBody", "eb", "text"] {
+            if let Some(raw_eb) = find_field(fields, k) {
+                if let Some(t) = decode_edited_body_bytes(raw_eb, out.message_guid.as_deref()) {
+                    out.edited_text = Some(t);
+                    break;
+                }
+            }
+        }
+    }
+    out.is_retract = out.update_type == Some(2);
     Ok(out)
+}
+
+fn decode_edited_body_bytes(bytes: &[u8], msg_guid: Option<&str>) -> Option<String> {
+    if let Ok(attr) = crate::nsarchive::parse_streamtyped_attributed_string(bytes) {
+        let t = attr.text.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Ok(nested) = parse_wire(bytes) {
+        for f in nested {
+            if let WireValue::Bytes(sub) = f.value {
+                if let Ok(attr) = crate::nsarchive::parse_streamtyped_attributed_string(sub) {
+                    let t = attr.text.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        let t = s.trim();
+        if !t.is_empty()
+            && !t.chars().any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t')
+            && msg_guid.is_none_or(|g| !g.eq_ignore_ascii_case(t))
+        {
+            return Some(t.to_string());
+        }
+    }
+    None
 }
 
 /// Decode a decrypted `recoverableDelete` record.
@@ -964,5 +1105,46 @@ mod tests {
             extract_streamtyped_attachment_guids(&st_att),
             vec!["at_0_11111111-2222-3333-4444-555555555555".to_string()]
         );
+    }
+
+    #[test]
+    fn decodes_custom_emoji_tapback_and_message_update_records() {
+        // Emoji tapback (`associated_message_type = 2006`) parsed from "Reacted 🔥 to ..."
+        let text = "Reacted 🔥 to “hello”";
+        let mut inner = vec![0x0a, 0x04, b'T', b'B', b'-', b'1'];
+        inner.push(0x1a);
+        inner.push(text.len() as u8);
+        inner.extend_from_slice(text.as_bytes());
+        // field 15 (0x78) varint 2006 (0xd6, 0x0f)
+        inner.extend_from_slice(&[0x78, 0xd6, 0x0f]);
+        // field 16 (0x82, 0x01) target guid "p:0/MSG-1"
+        let ag = b"p:0/MSG-1";
+        inner.extend_from_slice(&[0x82, 0x01, ag.len() as u8]);
+        inner.extend_from_slice(ag);
+        let parsed = decode_message_v3_record("tb1", &[("msgProto".into(), inner)]).unwrap();
+        assert_eq!(parsed.associated_message_type, Some(2006));
+        assert_eq!(parsed.associated_message_emoji.as_deref(), Some("🔥"));
+
+        // MessageUpdateV1 edit with streamtyped edited body
+        let st_edit = crate::nsarchive::encode_streamtyped_attributed_string("Edited text!", &[]);
+        let mut upd = vec![0x0a, 0x05, b'M', b'S', b'G', b'-', b'1', 0x10, 0x01, 0x22];
+        let mut len = st_edit.len();
+        while len >= 0x80 {
+            upd.push((len as u8 & 0x7f) | 0x80);
+            len >>= 7;
+        }
+        upd.push(len as u8);
+        upd.extend_from_slice(&st_edit);
+        let u_edit = decode_message_update_record("u1", &[("proto001".into(), upd)]).unwrap();
+        assert_eq!(u_edit.message_guid.as_deref(), Some("MSG-1"));
+        assert_eq!(u_edit.update_type, Some(1));
+        assert!(!u_edit.is_retract);
+        assert_eq!(u_edit.edited_text.as_deref(), Some("Edited text!"));
+
+        // MessageUpdateV1 retract (`update_type = 2`)
+        let ret = vec![0x0a, 0x05, b'M', b'S', b'G', b'-', b'1', 0x10, 0x02];
+        let u_ret = decode_message_update_record("u2", &[("proto001".into(), ret)]).unwrap();
+        assert_eq!(u_ret.message_guid.as_deref(), Some("MSG-1"));
+        assert!(u_ret.is_retract);
     }
 }
