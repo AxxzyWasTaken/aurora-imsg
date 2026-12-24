@@ -59,6 +59,27 @@ pub const TOPIC_MADRID: &str = "com.apple.madrid";
 /// APNs topic for private IDS control notifications (`com.apple.private.ids`).
 pub const TOPIC_PRIVATE_IDS: &str = "com.apple.private.ids";
 
+/// Default Apple iMessage Voice Message filename (`<FILE name="Audio Message.caf">`).
+pub const AUDIO_MESSAGE_FILENAME: &str = "Audio Message.caf";
+
+/// Apple Core Audio Format UTI for native iMessage Voice Messages.
+pub const AUDIO_MESSAGE_UTI: &str = "com.apple.coreaudio-format";
+
+/// Apple Core Audio Format MIME type for native iMessage Voice Messages.
+pub const AUDIO_MESSAGE_MIME: &str = "audio/x-caf";
+
+/// APNs Madrid receipt command for Delivered (`c = 101`).
+pub const RECEIPT_DELIVERED: u8 = 101;
+
+/// APNs Madrid receipt command for Read (`c = 102`).
+pub const RECEIPT_READ: u8 = 102;
+
+/// APNs Madrid receipt command for Played (`c = 103`, Audio Messages).
+pub const RECEIPT_PLAYED: u8 = 103;
+
+/// APNs Madrid receipt command for Saved (`c = 104`, Audio Messages).
+pub const RECEIPT_SAVED: u8 = 104;
+
 /// Default Apple IDS `id-query` endpoint URL.
 pub const DEFAULT_ID_QUERY_URL: &str =
     "https://query.ess.apple.com/WebObjects/QueryService.woa/wa/query";
@@ -2112,11 +2133,46 @@ impl IMMessage {
         msg
     }
 
+    /// Construct a native Apple iMessage Audio Message (`c = 100`, `am = true`,
+    /// `t = "\u{FFFC}"`) carrying a single `<FILE .../>` attachment element.
+    ///
+    /// Fills in native Apple Voice Message defaults (`"Audio Message.caf"`,
+    /// `"com.apple.coreaudio-format"`, `"audio/x-caf"`) when omitted, clears
+    /// image dimensions (`width`/`height`), and clears `is_inline` so iOS/macOS
+    /// Messages renders a native waveform bubble rather than a generic file card.
+    pub fn new_audio_message(
+        mut att: AttachmentXml,
+        participants: Vec<String>,
+        sender: String,
+    ) -> Self {
+        if att.name.trim().is_empty() {
+            att.name = AUDIO_MESSAGE_FILENAME.to_owned();
+        }
+        if att.uti_type.is_none() {
+            att.uti_type = Some(AUDIO_MESSAGE_UTI.to_owned());
+        }
+        if att.mime_type.is_none() {
+            att.mime_type = Some(AUDIO_MESSAGE_MIME.to_owned());
+        }
+        att.width = None;
+        att.height = None;
+        att.is_inline = false;
+        let mut msg = Self::new_attachments(vec![att], None, participants, sender);
+        msg.text = "\u{fffc}".to_owned();
+        msg.is_audio_message = true;
+        msg
+    }
+
     /// Serialize into the inner `c = 100` payload bytes.
     ///
     /// Gzips with zlib level 9 (`mtime = 0`) unless `x` XML markup is present,
     /// matching Apple's requirement that XML messages travel uncompressed.
     pub fn to_inner_payload(&self) -> Result<Vec<u8>> {
+        let wire_text = if self.is_audio_message && self.text.is_empty() {
+            "\u{fffc}"
+        } else {
+            self.text.as_str()
+        };
         let mut entries = vec![
             ("gv".into(), BValue::str("8")),
             (
@@ -2125,7 +2181,7 @@ impl IMMessage {
             ),
             ("pv".into(), BValue::UInt(self.group_version)),
             ("r".into(), BValue::str(&self.id)),
-            ("t".into(), BValue::str(&self.text)),
+            ("t".into(), BValue::str(wire_text)),
             ("v".into(), BValue::str("1")),
         ];
         if !self.group_id.is_empty() {
@@ -2134,8 +2190,10 @@ impl IMMessage {
         if let Some(name) = &self.group_name {
             entries.push(("n".into(), BValue::str(name)));
         }
-        if let Some(subj) = &self.subject {
-            entries.push(("s".into(), BValue::str(subj)));
+        if !self.is_audio_message {
+            if let Some(subj) = &self.subject {
+                entries.push(("s".into(), BValue::str(subj)));
+            }
         }
         if let Some(reply_guid) = &self.reply_to_guid {
             let tg = format!("p:{}/{}", self.reply_to_part.unwrap_or(0), reply_guid);
@@ -2172,9 +2230,15 @@ impl IMMessage {
             if self.attachments.is_empty() {
                 None
             } else {
+                let cleaned_caption = if self.is_audio_message {
+                    None
+                } else {
+                    let stripped = self.text.replace('\u{fffc}', "");
+                    (!stripped.is_empty()).then_some(stripped)
+                };
                 Some(render_attachment_xml(
                     &self.attachments,
-                    (!self.text.is_empty()).then_some(self.text.as_str()),
+                    cleaned_caption.as_deref(),
                 ))
             }
         });
@@ -2782,6 +2846,18 @@ impl Messenger {
         Ok(guid)
     }
 
+    fn build_participants(&self, targets: &[DeviceTarget]) -> Vec<String> {
+        let mut participants: Vec<String> = targets
+            .iter()
+            .map(|t| t.participant.clone())
+            .collect();
+        participants.sort();
+        participants.dedup();
+        participants.retain(|p| p != &self.self_handle);
+        participants.push(self.self_handle.clone());
+        participants
+    }
+
     /// Encrypt and upload a file via MMCS (`c = 150`), then send an uncompressed
     /// `<FILE .../>` iMessage (`c = 100`) to `targets`.
     #[allow(clippy::too_many_arguments)]
@@ -2826,18 +2902,75 @@ impl Messenger {
             genmoji: None,
             sticker: None,
         };
-        let mut participants: Vec<String> = targets
-            .iter()
-            .map(|t| t.participant.clone())
-            .collect();
-        participants.sort();
-        participants.dedup();
-        participants.retain(|p| p != &self.self_handle);
-        participants.push(self.self_handle.clone());
+        let participants = self.build_participants(targets);
 
         let mut msg = IMMessage::new_attachments(
             vec![att.clone()],
             caption,
+            participants,
+            self.self_handle.clone(),
+        );
+        msg.group_id = group_id.to_owned();
+        let guid = self.send_message_to_devices(&msg, targets)?;
+        Ok((guid, att))
+    }
+
+    /// Encrypt and upload a `.caf` Voice Message via MMCS (`c = 150`, `cV = 2`)
+    /// and send it as a native Apple iMessage Audio Message (`c = 100`, `am = true`,
+    /// `t = "\u{FFFC}"`, `<FILE name="Audio Message.caf" uti-type="com.apple.coreaudio-format" mime-type="audio/x-caf" .../>`).
+    pub fn send_audio_message(
+        &mut self,
+        group_id: &str,
+        data: &[u8],
+        targets: &[DeviceTarget],
+        mmcs_cfg: &MmcsConfig,
+    ) -> Result<(String, AttachmentXml)> {
+        self.send_audio_message_with_transcription(group_id, data, None, targets, mmcs_cfg)
+    }
+
+    /// Same as [`Messenger::send_audio_message`], optionally attaching Apple's
+    /// `audio-transcription` `<FILE>` XML attribute.
+    pub fn send_audio_message_with_transcription(
+        &mut self,
+        group_id: &str,
+        data: &[u8],
+        audio_transcription: Option<&str>,
+        targets: &[DeviceTarget],
+        mmcs_cfg: &MmcsConfig,
+    ) -> Result<(String, AttachmentXml)> {
+        if data.is_empty() {
+            return Err(IMessageError::Protocol(
+                "audio message payload is empty".into(),
+            ));
+        }
+        let mut key = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut key);
+        let prepared = crate::mmcs_upload::prepare_attachment(data, key);
+        let agent = crate::mmcs::mmcs_agent();
+        let msg_id = random_msg_id();
+        let uploaded = crate::mmcs_upload::upload_attachment(
+            &mut self.courier,
+            &agent,
+            mmcs_cfg,
+            &prepared,
+            msg_id,
+        )?;
+        let mut att = AttachmentXml::audio_message(
+            uploaded.url,
+            uploaded.object,
+            uploaded.signature,
+            key,
+            uploaded.size as u64,
+        );
+        if let Some(tr) = audio_transcription {
+            let trimmed = tr.trim();
+            if !trimmed.is_empty() {
+                att.audio_transcription = Some(trimmed.to_owned());
+            }
+        }
+        let participants = self.build_participants(targets);
+        let mut msg = IMMessage::new_audio_message(
+            att.clone(),
             participants,
             self.self_handle.clone(),
         );
@@ -3057,39 +3190,29 @@ impl Messenger {
         guid: &str,
         targets: &[DeviceTarget],
     ) -> Result<()> {
-        if !(101..=104).contains(&command) {
-            return Err(IMessageError::Protocol(format!(
-                "invalid receipt command c={command} (expected 101..=104)"
-            )));
-        }
-        let uuid_bytes = parse_uuid_bytes(guid)?;
-        let dtl: Vec<BValue> = targets
-            .iter()
-            .filter(|t| t.push_token != self.courier.token())
-            .map(|t| {
-                BValue::Dict(vec![
-                    ("sT".into(), BValue::data(&t.session_token)),
-                    ("t".into(), BValue::data(&t.push_token)),
-                    ("tP".into(), BValue::str(&t.participant)),
-                ])
-            })
-            .collect();
-        if dtl.is_empty() {
+        let Some(env) = build_receipt_envelope(
+            command,
+            guid,
+            &self.self_handle,
+            self.courier.token(),
+            targets,
+            random_msg_id() as u64,
+        )? else {
             return Ok(());
-        }
-        let env = write_bplist(&BValue::Dict(vec![
-            ("U".into(), BValue::data(&uuid_bytes)),
-            ("c".into(), BValue::UInt(u64::from(command))),
-            ("dtl".into(), BValue::Array(dtl)),
-            ("fcn".into(), BValue::UInt(1)),
-            ("i".into(), BValue::UInt(random_msg_id() as u64)),
-            ("sP".into(), BValue::str(&self.self_handle)),
-            ("ua".into(), BValue::str(&crate::ids::device_ua())),
-            ("v".into(), BValue::UInt(8)),
-        ]));
+        };
         let msg_id = self.courier.next_msg_id();
         self.courier.send_message(TOPIC_MADRID, &env, msg_id)?;
         Ok(())
+    }
+
+    /// Send an unencrypted `c = 103` Played receipt for an incoming Audio Message
+    /// to peer devices and own devices (cross-device self-sync).
+    pub fn send_played_receipt(
+        &mut self,
+        guid: &str,
+        targets: &[DeviceTarget],
+    ) -> Result<()> {
+        self.send_receipt_with_self_sync(RECEIPT_PLAYED, guid, targets)
     }
 
     /// Send a plain-text message edit (`c = 118`, `et = 1`).
@@ -4091,6 +4214,52 @@ fn build_id_query_headers(
     ]
 }
 
+/// Encode an unencrypted APNs Madrid receipt outer envelope (`c = 101..=104`:
+/// Delivered, Read, Played, Saved) targeting every device in `targets` whose push
+/// token differs from `self_token`.
+///
+/// Returns `Ok(None)` when `targets` contains no non-self devices.
+pub fn build_receipt_envelope(
+    command: u8,
+    guid: &str,
+    self_handle: &str,
+    self_token: &[u8],
+    targets: &[DeviceTarget],
+    msg_id: u64,
+) -> Result<Option<Vec<u8>>> {
+    if !(RECEIPT_DELIVERED..=RECEIPT_SAVED).contains(&command) {
+        return Err(IMessageError::Protocol(format!(
+            "invalid receipt command c={command} (expected 101..=104)"
+        )));
+    }
+    let uuid_bytes = parse_uuid_bytes(guid)?;
+    let dtl: Vec<BValue> = targets
+        .iter()
+        .filter(|t| t.push_token.as_slice() != self_token)
+        .map(|t| {
+            BValue::Dict(vec![
+                ("sT".into(), BValue::data(&t.session_token)),
+                ("t".into(), BValue::data(&t.push_token)),
+                ("tP".into(), BValue::str(&t.participant)),
+            ])
+        })
+        .collect();
+    if dtl.is_empty() {
+        return Ok(None);
+    }
+    let env = write_bplist(&BValue::Dict(vec![
+        ("U".into(), BValue::data(&uuid_bytes)),
+        ("c".into(), BValue::UInt(u64::from(command))),
+        ("dtl".into(), BValue::Array(dtl)),
+        ("fcn".into(), BValue::UInt(1)),
+        ("i".into(), BValue::UInt(msg_id)),
+        ("sP".into(), BValue::str(self_handle)),
+        ("ua".into(), BValue::str(&crate::ids::device_ua())),
+        ("v".into(), BValue::UInt(8)),
+    ]));
+    Ok(Some(env))
+}
+
 /// Parse an `id-query` response plist into [`DeviceTarget`] entries, enforcing
 /// the PQ3 no-downgrade invariant.
 pub fn parse_id_query_response(plist_bytes: &[u8]) -> Result<Vec<DeviceTarget>> {
@@ -4959,5 +5128,355 @@ mod tests {
             .handle_madrid_payload(&payload, None)
             .expect("ephemeral c=100 should not return Protocol error");
         assert!(res.is_none(), "expected Ok(None), got {res:?}");
+    }
+
+    #[test]
+    fn audio_message_inner_plist_wire_spec_and_roundtrip() {
+        let mut sig = vec![0x81u8];
+        sig.extend_from_slice(&[0xABu8; 20]);
+        let key = [0x42u8; 32];
+        let mut att = AttachmentXml::audio_message(
+            "https://p42-content.icloud.com/audio-obj".into(),
+            "OWNER-VOICE-1".into(),
+            sig.clone(),
+            key,
+            18_432,
+        );
+        // Verify new_audio_message strips image dimensions and inline-file even if caller set them.
+        att.width = Some(640);
+        att.height = Some(480);
+        att.is_inline = true;
+
+        let participants = vec![
+            "mailto:bob@example.com".into(),
+            "mailto:alice@example.com".into(),
+        ];
+        let mut msg = IMMessage::new_audio_message(
+            att,
+            participants.clone(),
+            "mailto:alice@example.com".into(),
+        );
+        msg.group_id = "GROUP-VOICE-1".into();
+        // Subject must be omitted on the wire for audio messages.
+        msg.subject = Some("should-be-omitted".into());
+
+        let inner = msg.to_inner_payload().unwrap();
+        // Must be uncompressed bplist00 because `x` XML markup is present.
+        assert!(
+            inner.starts_with(b"bplist00"),
+            "audio message inner payload must be uncompressed bplist00"
+        );
+
+        let val: plist::Value = plist::from_bytes(&inner).unwrap();
+        let dict = val.as_dictionary().expect("inner plist is dict");
+
+        assert_eq!(
+            dict.get("am").and_then(plist::Value::as_boolean),
+            Some(true),
+            "am must be boolean true"
+        );
+        assert_eq!(
+            dict.get("t").and_then(plist::Value::as_string),
+            Some("\u{fffc}"),
+            "t must be U+FFFC Object Replacement Character"
+        );
+        assert_eq!(dict.get("v").and_then(plist::Value::as_string), Some("1"));
+        assert_eq!(dict.get("gv").and_then(plist::Value::as_string), Some("8"));
+        assert_eq!(
+            dict.get("gid").and_then(plist::Value::as_string),
+            Some("GROUP-VOICE-1")
+        );
+        assert!(
+            dict.get("s").is_none(),
+            "subject key 's' must be omitted for audio messages"
+        );
+
+        let x = dict
+            .get("x")
+            .and_then(plist::Value::as_string)
+            .expect("x XML payload present");
+        assert!(x.starts_with("<html><body><FILE "), "x={x}");
+        assert!(x.ends_with("/></body></html>"), "x={x}");
+        assert!(x.contains("name=\"Audio Message.caf\""), "x={x}");
+        assert!(x.contains("mime-type=\"audio/x-caf\""), "x={x}");
+        assert!(
+            x.contains("uti-type=\"com.apple.coreaudio-format\""),
+            "x={x}"
+        );
+        assert!(x.contains("datasize=\"18432\""), "x={x}");
+        assert!(x.contains("file-size=\"18432\""), "x={x}");
+        assert!(
+            x.contains("mmcs-url=\"https://p42-content.icloud.com/audio-obj\""),
+            "x={x}"
+        );
+        assert!(x.contains("mmcs-owner=\"OWNER-VOICE-1\""), "x={x}");
+        assert!(
+            x.contains(&format!("mmcs-signature-hex=\"{}\"", hex::encode_upper(&sig))),
+            "x={x}"
+        );
+        let mut key33 = [0u8; 33];
+        key33[1..].copy_from_slice(&key);
+        assert!(
+            x.contains(&format!("decryption-key=\"{}\"", hex::encode_upper(key33))),
+            "x={x}"
+        );
+        assert!(!x.contains("width="), "width must be omitted: {x}");
+        assert!(!x.contains("height="), "height must be omitted: {x}");
+        assert!(!x.contains("inline-file="), "inline-file must be omitted: {x}");
+        assert!(!x.contains('\u{fffc}'), "U+FFFC must not appear inside x XML: {x}");
+
+        // Round-trip via IMMessage::from_inner_dict.
+        let decoded = IMMessage::from_inner_dict(dict, &msg.id, "mailto:alice@example.com").unwrap();
+        assert!(decoded.is_audio_message);
+        assert_eq!(decoded.id, msg.id);
+        assert_eq!(decoded.text, "", "U+FFFC placeholder must be stripped on decode");
+        assert_eq!(decoded.group_id, "GROUP-VOICE-1");
+        assert_eq!(decoded.participants, participants);
+        assert_eq!(decoded.attachments.len(), 1);
+        let d_att = &decoded.attachments[0];
+        assert_eq!(d_att.name, AUDIO_MESSAGE_FILENAME);
+        assert_eq!(d_att.mime_type.as_deref(), Some(AUDIO_MESSAGE_MIME));
+        assert_eq!(d_att.uti_type.as_deref(), Some(AUDIO_MESSAGE_UTI));
+        assert_eq!(d_att.file_size, 18_432);
+        assert_eq!(d_att.mmcs_url, "https://p42-content.icloud.com/audio-obj");
+        assert_eq!(d_att.mmcs_owner, "OWNER-VOICE-1");
+        assert_eq!(d_att.signature, sig);
+        assert_eq!(d_att.decryption_key, key);
+        assert_eq!(d_att.width, None);
+        assert_eq!(d_att.height, None);
+        assert!(!d_att.is_inline);
+
+        // Also verify fallback rendering when `xml` is None and `text` is empty on an audio message.
+        let mut fallback_msg = decoded.clone();
+        fallback_msg.xml = None;
+        fallback_msg.text.clear();
+        let fallback_inner = fallback_msg.to_inner_payload().unwrap();
+        assert!(fallback_inner.starts_with(b"bplist00"));
+        let fb_val: plist::Value = plist::from_bytes(&fallback_inner).unwrap();
+        let fb_dict = fb_val.as_dictionary().unwrap();
+        assert_eq!(fb_dict.get("am").and_then(plist::Value::as_boolean), Some(true));
+        assert_eq!(fb_dict.get("t").and_then(plist::Value::as_string), Some("\u{fffc}"));
+        let fb_x = fb_dict.get("x").and_then(plist::Value::as_string).unwrap();
+        assert!(fb_x.ends_with("/></body></html>"), "fb_x={fb_x}");
+        assert!(!fb_x.contains('\u{fffc}'));
+
+        // Full APNs encrypted c=100 envelope round-trip through Messenger::handle_madrid_payload.
+        let alice = IdsMessageIdentity::generate().unwrap();
+        let bob = IdsMessageIdentity::generate().unwrap();
+        let alice_tok = vec![0xA1; 32];
+        let bob_tok = vec![0xB2; 32];
+        let mut messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(bob_tok),
+            bob,
+            "mailto:bob@example.com".into(),
+        );
+        let sealed = pair_encrypt(&alice, &messenger.identity.public_identity(), &inner).unwrap();
+        let outer = write_bplist(&BValue::Dict(vec![
+            ("D".into(), BValue::Bool(true)),
+            ("E".into(), BValue::str("pair")),
+            ("P".into(), BValue::data(&sealed)),
+            ("U".into(), BValue::data(&parse_uuid_bytes(&msg.id).unwrap())),
+            ("c".into(), BValue::UInt(100)),
+            ("e".into(), BValue::UInt(1_700_000_000_123)),
+            ("sP".into(), BValue::str("mailto:alice@example.com")),
+            ("t".into(), BValue::data(&alice_tok)),
+        ]));
+        let mut known = HashMap::new();
+        known.insert(
+            alice_tok.clone(),
+            DeviceTarget {
+                participant: "mailto:alice@example.com".into(),
+                push_token: alice_tok,
+                session_token: vec![1, 2, 3],
+                identity: alice.public_identity(),
+                ngm: None,
+                tetra: None,
+                capabilities: PeerCapabilities::default(),
+                linked_uris: vec![],
+            },
+        );
+        messenger.pending_notifications.push_back(ApnsNotification {
+            topic_hash: topic_sha1(TOPIC_MADRID),
+            payload: outer,
+            message_id: 1u32.to_be_bytes().to_vec(),
+            token: vec![],
+        });
+        let events = messenger
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ReceivedEvent::Message { msg: rx, sender, .. } => {
+                assert_eq!(sender, "mailto:alice@example.com");
+                assert!(rx.is_audio_message);
+                assert_eq!(rx.attachments.len(), 1);
+                assert_eq!(rx.attachments[0].name, AUDIO_MESSAGE_FILENAME);
+                assert_eq!(rx.attachments[0].mime_type.as_deref(), Some(AUDIO_MESSAGE_MIME));
+                assert_eq!(rx.attachments[0].uti_type.as_deref(), Some(AUDIO_MESSAGE_UTI));
+            }
+            other => panic!("expected ReceivedEvent::Message for audio note, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn played_receipt_c103_envelope_encode_and_decode_roundtrip() {
+        let alice = IdsMessageIdentity::generate().unwrap();
+        let bob = IdsMessageIdentity::generate().unwrap();
+        let alice_tok = vec![0xAA; 32];
+        let bob_tok = vec![0xBB; 32];
+        let bob_ipad_tok = vec![0xCC; 32];
+        let (_, guid) = random_uuid();
+        let uuid_bytes = parse_uuid_bytes(&guid).unwrap();
+
+        let targets = vec![
+            DeviceTarget {
+                participant: "mailto:alice@example.com".into(),
+                push_token: alice_tok.clone(),
+                session_token: vec![0x01, 0x02],
+                identity: alice.public_identity(),
+                ngm: None,
+                tetra: None,
+                capabilities: PeerCapabilities::default(),
+                linked_uris: vec![],
+            },
+            // Own current device (must be filtered out of dtl)
+            DeviceTarget {
+                participant: "mailto:bob@example.com".into(),
+                push_token: bob_tok.clone(),
+                session_token: vec![0x03, 0x04],
+                identity: bob.public_identity(),
+                ngm: None,
+                tetra: None,
+                capabilities: PeerCapabilities::default(),
+                linked_uris: vec![],
+            },
+            // Own secondary device (must remain in dtl for cross-device self-sync)
+            DeviceTarget {
+                participant: "mailto:bob@example.com".into(),
+                push_token: bob_ipad_tok.clone(),
+                session_token: vec![0x05, 0x06],
+                identity: bob.public_identity(),
+                ngm: None,
+                tetra: None,
+                capabilities: PeerCapabilities::default(),
+                linked_uris: vec![],
+            },
+        ];
+
+        // Out-of-range commands must error.
+        assert!(build_receipt_envelope(100, &guid, "mailto:bob@example.com", &bob_tok, &targets, 1).is_err());
+        assert!(build_receipt_envelope(105, &guid, "mailto:bob@example.com", &bob_tok, &targets, 1).is_err());
+
+        // Self-only target list returns Ok(None).
+        let self_only = &targets[1..2];
+        assert!(
+            build_receipt_envelope(
+                RECEIPT_PLAYED,
+                &guid,
+                "mailto:bob@example.com",
+                &bob_tok,
+                self_only,
+                77,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let env = build_receipt_envelope(
+            RECEIPT_PLAYED,
+            &guid,
+            "mailto:bob@example.com",
+            &bob_tok,
+            &targets,
+            4242,
+        )
+        .unwrap()
+        .expect("c=103 envelope built");
+        assert!(env.starts_with(b"bplist00"));
+
+        let val: plist::Value = plist::from_bytes(&env).unwrap();
+        let d = val.as_dictionary().expect("receipt outer dict");
+        assert_eq!(d.get("c").and_then(plist::Value::as_unsigned_integer), Some(103));
+        assert_eq!(d.get("U").and_then(plist::Value::as_data), Some(uuid_bytes.as_slice()));
+        assert_eq!(
+            d.get("sP").and_then(plist::Value::as_string),
+            Some("mailto:bob@example.com")
+        );
+        assert_eq!(d.get("fcn").and_then(plist::Value::as_unsigned_integer), Some(1));
+        assert_eq!(d.get("i").and_then(plist::Value::as_unsigned_integer), Some(4242));
+        assert_eq!(d.get("v").and_then(plist::Value::as_unsigned_integer), Some(8));
+        assert!(d.get("ua").and_then(plist::Value::as_string).is_some());
+
+        let dtl = d.get("dtl").and_then(plist::Value::as_array).expect("dtl array");
+        assert_eq!(dtl.len(), 2, "own current push_token must be excluded from dtl");
+        assert_eq!(
+            dtl[0].as_dictionary().unwrap().get("tP").and_then(plist::Value::as_string),
+            Some("mailto:alice@example.com")
+        );
+        assert_eq!(
+            dtl[0].as_dictionary().unwrap().get("t").and_then(plist::Value::as_data),
+            Some(alice_tok.as_slice())
+        );
+        assert_eq!(
+            dtl[1].as_dictionary().unwrap().get("tP").and_then(plist::Value::as_string),
+            Some("mailto:bob@example.com")
+        );
+        assert_eq!(
+            dtl[1].as_dictionary().unwrap().get("t").and_then(plist::Value::as_data),
+            Some(bob_ipad_tok.as_slice())
+        );
+
+        // Decode the exact c=103 wire envelope on the receiving peer's Messenger.
+        let mut alice_messenger = Messenger::new_for_test(
+            Courier::dummy_for_test(alice_tok),
+            alice,
+            "mailto:alice@example.com".into(),
+        );
+        let decoded = alice_messenger
+            .handle_madrid_payload(&env, None)
+            .unwrap()
+            .expect("c=103 decoded to ReceivedEvent::Played");
+        match decoded {
+            ReceivedEvent::Played {
+                uuid,
+                sender,
+                timestamp_ns,
+            } => {
+                assert_eq!(uuid.as_deref(), Some(guid.as_str()));
+                assert_eq!(sender.as_deref(), Some("mailto:bob@example.com"));
+                assert_eq!(timestamp_ns, None);
+            }
+            other => panic!("expected ReceivedEvent::Played, got {other:?}"),
+        }
+
+        // Also verify poll_messages_with_signer drains a timestamped incoming c=103 Played receipt.
+        let incoming_played = write_bplist(&BValue::Dict(vec![
+            ("U".into(), BValue::data(&uuid_bytes)),
+            ("c".into(), BValue::UInt(u64::from(RECEIPT_PLAYED))),
+            ("e".into(), BValue::UInt(1_700_000_009_000)),
+            ("sP".into(), BValue::str("mailto:bob@example.com")),
+        ]));
+        alice_messenger.pending_notifications.push_back(ApnsNotification {
+            topic_hash: topic_sha1(TOPIC_MADRID),
+            payload: incoming_played,
+            message_id: 99u32.to_be_bytes().to_vec(),
+            token: vec![],
+        });
+        let events = alice_messenger
+            .poll_messages_with_signer(Duration::ZERO, &HashMap::new(), None)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ReceivedEvent::Played {
+                uuid,
+                sender,
+                timestamp_ns,
+            } => {
+                assert_eq!(uuid.as_deref(), Some(guid.as_str()));
+                assert_eq!(sender.as_deref(), Some("mailto:bob@example.com"));
+                assert_eq!(*timestamp_ns, Some(1_700_000_009_000));
+            }
+            other => panic!("expected ReceivedEvent::Played from poll, got {other:?}"),
+        }
     }
 }

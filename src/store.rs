@@ -43,6 +43,37 @@ pub struct StoredAttachment {
     pub has_cloud_asset: Option<bool>,
 }
 
+impl StoredAttachment {
+    /// Convert a wire [`crate::message_ops::AttachmentXml`] descriptor into a
+    /// persisted [`StoredAttachment`], optionally attaching a cached `local_path`.
+    pub fn from_attachment_xml(
+        a: &crate::message_ops::AttachmentXml,
+        local_path: Option<String>,
+    ) -> Self {
+        Self {
+            guid: a.name.clone(),
+            filename: (!a.name.is_empty()).then(|| a.name.clone()),
+            mime_type: a.mime_type.clone(),
+            uti: a.uti_type.clone(),
+            mmcs_url: (!a.mmcs_url.is_empty()).then(|| a.mmcs_url.clone()),
+            mmcs_owner: (!a.mmcs_owner.is_empty()).then(|| a.mmcs_owner.clone()),
+            size: Some(a.file_size),
+            local_path,
+            mmcs_signature_hex: if a.signature.is_empty() {
+                None
+            } else {
+                Some(hex::encode(&a.signature))
+            },
+            decryption_key_hex: if a.decryption_key == [0u8; 32] {
+                None
+            } else {
+                Some(hex::encode(a.decryption_key))
+            },
+            has_cloud_asset: None,
+        }
+    }
+}
+
 /// Tapback reaction entry attached to a [`StoredMessage`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredReaction {
@@ -374,27 +405,7 @@ impl LocalStore {
                 let attachments = msg
                     .attachments
                     .iter()
-                    .map(|a| StoredAttachment {
-                        guid: a.name.clone(),
-                        filename: Some(a.name.clone()),
-                        mime_type: a.mime_type.clone(),
-                        uti: a.uti_type.clone(),
-                        mmcs_url: (!a.mmcs_url.is_empty()).then(|| a.mmcs_url.clone()),
-                        mmcs_owner: (!a.mmcs_owner.is_empty()).then(|| a.mmcs_owner.clone()),
-                        size: Some(a.file_size),
-                        local_path: None,
-                        mmcs_signature_hex: if a.signature.is_empty() {
-                            None
-                        } else {
-                            Some(hex::encode(&a.signature))
-                        },
-                        decryption_key_hex: if a.decryption_key == [0u8; 32] {
-                            None
-                        } else {
-                            Some(hex::encode(a.decryption_key))
-                        },
-                        has_cloud_asset: None,
-                    })
+                    .map(|a| StoredAttachment::from_attachment_xml(a, None))
                     .collect();
                 let stored = StoredMessage {
                     guid: msg.id.to_uppercase(),
@@ -569,27 +580,7 @@ impl LocalStore {
                 let parsed_atts = payload.attachments();
                 let attachments = parsed_atts
                     .iter()
-                    .map(|a| StoredAttachment {
-                        guid: a.name.clone(),
-                        filename: Some(a.name.clone()),
-                        mime_type: a.mime_type.clone(),
-                        uti: a.uti_type.clone(),
-                        mmcs_url: (!a.mmcs_url.is_empty()).then(|| a.mmcs_url.clone()),
-                        mmcs_owner: (!a.mmcs_owner.is_empty()).then(|| a.mmcs_owner.clone()),
-                        size: Some(a.file_size),
-                        local_path: None,
-                        mmcs_signature_hex: if a.signature.is_empty() {
-                            None
-                        } else {
-                            Some(hex::encode(&a.signature))
-                        },
-                        decryption_key_hex: if a.decryption_key == [0u8; 32] {
-                            None
-                        } else {
-                            Some(hex::encode(a.decryption_key))
-                        },
-                        has_cloud_asset: None,
-                    })
+                    .map(|a| StoredAttachment::from_attachment_xml(a, None))
                     .collect::<Vec<_>>();
                 let text = if !attachments.is_empty() && payload.text.contains('\u{fffc}') {
                     let cleaned = payload.text.replace('\u{fffc}', "");
@@ -626,13 +617,8 @@ impl LocalStore {
             }
             ReceivedEvent::Played { uuid, sender, .. } => {
                 if let Some(u) = uuid {
-                    if let Some(m) = self.data.messages.get_mut(&u.to_uppercase()) {
-                        let who = sender.clone().unwrap_or_else(|| "peer".into());
-                        if !m.played_by.contains(&who) {
-                            m.played_by.push(who);
-                        }
-                        return true;
-                    }
+                    let who = sender.as_deref().unwrap_or("peer");
+                    return self.mark_played(u, who);
                 }
                 false
             }
@@ -743,6 +729,56 @@ impl LocalStore {
         if let Some(c) = self.data.conversations.get_mut(chat_id) {
             c.unread_count = 0;
         }
+    }
+
+    /// Record an outgoing Audio Message (`am = true`) in the local store with its
+    /// uploaded [`crate::message_ops::AttachmentXml`] metadata and optional local
+    /// `.caf` file path.
+    ///
+    /// Returns `true` if the message GUID was newly inserted.
+    pub fn record_outgoing_audio_message(
+        &mut self,
+        guid: &str,
+        chat_id: &str,
+        sender: &str,
+        att: &crate::message_ops::AttachmentXml,
+        local_path: Option<&str>,
+        timestamp_ns: Option<u64>,
+    ) -> bool {
+        let stored_att =
+            StoredAttachment::from_attachment_xml(att, local_path.map(str::to_owned));
+        let stored = StoredMessage {
+            guid: guid.to_uppercase(),
+            chat_id: chat_id.to_owned(),
+            sender: sender.to_owned(),
+            text: None,
+            timestamp_ns,
+            is_from_me: true,
+            is_audio_message: true,
+            attachments: vec![stored_att],
+            ..Default::default()
+        };
+        self.upsert_message_with_options(stored, false)
+    }
+
+    /// Record that `guid` was played by `played_by` (either a remote peer via an
+    /// incoming `c = 103` receipt or the local user when sending `c = 103`).
+    ///
+    /// Returns `true` if the message exists and `played_by` was newly added.
+    pub fn mark_played(&mut self, guid: &str, played_by: &str) -> bool {
+        let Some(m) = self.data.messages.get_mut(&guid.to_uppercase()) else {
+            return false;
+        };
+        let who = if played_by.trim().is_empty() {
+            "peer"
+        } else {
+            played_by
+        };
+        if m.played_by.iter().any(|existing| existing == who) {
+            return false;
+        }
+        m.played_by.push(who.to_owned());
+        true
     }
 
     /// Save a CloudKit zone continuation token.
@@ -1092,6 +1128,22 @@ impl LocalStore {
     pub fn merge_cloud_message(&mut self, mut msg: StoredMessage) -> bool {
         let guid = msg.guid.to_uppercase();
         if let Some(existing) = self.data.messages.get(&guid) {
+            msg.is_audio_message |= existing.is_audio_message;
+            for who in &existing.delivered_by {
+                if !msg.delivered_by.contains(who) {
+                    msg.delivered_by.push(who.clone());
+                }
+            }
+            for who in &existing.read_by {
+                if !msg.read_by.contains(who) {
+                    msg.read_by.push(who.clone());
+                }
+            }
+            for who in &existing.played_by {
+                if !msg.played_by.contains(who) {
+                    msg.played_by.push(who.clone());
+                }
+            }
             if !existing.reactions.is_empty() {
                 let mut merged = existing.reactions.clone();
                 for r in msg.reactions {
@@ -1915,6 +1967,115 @@ mod tests {
             Some("cloudkit:attachmentManateeZone:Q2-NEW")
         );
         assert_eq!(q2_after.local_path.as_deref(), Some("/cache/q2.heic"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outgoing_audio_message_and_played_status_persist_and_survive_cloud_merge() {
+        let dir = std::env::temp_dir().join(format!(
+            "imsg-localstore-voice-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = LocalStore::open(&dir).unwrap();
+
+        let att = crate::message_ops::AttachmentXml::audio_message(
+            "https://p42-content.icloud.com/voice-1".into(),
+            "OWNER-VOICE".into(),
+            vec![0x81; 21],
+            [0x55; 32],
+            12_345,
+        );
+        let guid = "11111111-2222-4333-8444-555555555555";
+        assert!(store.record_outgoing_audio_message(
+            guid,
+            "mailto:bob@example.com",
+            "mailto:alice@example.com",
+            &att,
+            Some("/var/cache/voice/Audio Message.caf"),
+            Some(1_700_000_000_000_000_000),
+        ));
+
+        let saved = store.get_message(guid).expect("outgoing voice stored");
+        assert!(saved.is_from_me);
+        assert!(saved.is_audio_message);
+        assert_eq!(saved.text, None);
+        assert_eq!(saved.attachments.len(), 1);
+        assert_eq!(
+            saved.attachments[0].filename.as_deref(),
+            Some(crate::messages::AUDIO_MESSAGE_FILENAME)
+        );
+        assert_eq!(
+            saved.attachments[0].mime_type.as_deref(),
+            Some(crate::messages::AUDIO_MESSAGE_MIME)
+        );
+        assert_eq!(
+            saved.attachments[0].uti.as_deref(),
+            Some(crate::messages::AUDIO_MESSAGE_UTI)
+        );
+        assert_eq!(
+            saved.attachments[0].local_path.as_deref(),
+            Some("/var/cache/voice/Audio Message.caf")
+        );
+        assert_eq!(saved.attachments[0].size, Some(12_345));
+        assert_eq!(
+            saved.attachments[0].mmcs_signature_hex.as_deref(),
+            Some(hex::encode([0x81u8; 21]).as_str())
+        );
+        assert_eq!(
+            saved.attachments[0].decryption_key_hex.as_deref(),
+            Some(hex::encode([0x55u8; 32]).as_str())
+        );
+
+        // Incoming c=103 Played receipt updates played_by once and deduplicates repeats.
+        let played_ev = ReceivedEvent::Played {
+            uuid: Some(guid.to_lowercase()),
+            sender: Some("mailto:bob@example.com".into()),
+            timestamp_ns: Some(1_700_000_005_000_000_000),
+        };
+        assert!(store.apply_event(&played_ev));
+        assert!(!store.apply_event(&played_ev), "duplicate Played receipt must not re-mutate");
+        assert_eq!(
+            store.get_message(guid).unwrap().played_by,
+            vec!["mailto:bob@example.com".to_string()]
+        );
+
+        // Direct mark_played records another participant or local playback cleanly.
+        assert!(store.mark_played(guid, "mailto:carol@example.com"));
+        assert!(!store.mark_played(guid, "mailto:carol@example.com"));
+        assert!(!store.mark_played("NON-EXISTENT-GUID", "mailto:bob@example.com"));
+
+        // Save, reload, and verify CloudKit merge preserves is_audio_message, local_path, and played_by.
+        store.save().unwrap();
+        let mut reloaded = LocalStore::open(&dir).unwrap();
+        reloaded.merge_cloud_message(StoredMessage {
+            guid: guid.to_string(),
+            chat_id: "mailto:bob@example.com".into(),
+            sender: "mailto:alice@example.com".into(),
+            is_from_me: true,
+            is_audio_message: false,
+            attachments: vec![StoredAttachment {
+                guid: crate::messages::AUDIO_MESSAGE_FILENAME.into(),
+                filename: Some(crate::messages::AUDIO_MESSAGE_FILENAME.into()),
+                size: Some(12_345),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let merged = reloaded.get_message(guid).unwrap();
+        assert!(merged.is_audio_message, "cloud merge must preserve is_audio_message");
+        assert_eq!(
+            merged.played_by,
+            vec![
+                "mailto:bob@example.com".to_string(),
+                "mailto:carol@example.com".to_string()
+            ]
+        );
+        assert_eq!(
+            merged.attachments[0].local_path.as_deref(),
+            Some("/var/cache/voice/Audio Message.caf")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -3009,6 +3009,126 @@ fn cmd_courier_send_file(
     Ok(())
 }
 
+fn cmd_courier_send_voice(
+    dir: &Path,
+    uri: &str,
+    file_path: &str,
+    group_id_opt: Option<&str>,
+    wait_secs: u64,
+    verify_download: bool,
+) -> Result<()> {
+    let handle = resolve_handle(dir)?;
+    let path = Path::new(file_path);
+    let data = std::fs::read(path)
+        .map_err(|e| IMessageError::Storage(format!("read {file_path}: {e}")))?;
+
+    let (headers, _) = device_identity(dir)?;
+    let mmcs_cfg = imsg::mmcs_upload::MmcsConfig {
+        mme_client_info: headers.server_friendly_description.clone(),
+        user_agent: format!("IMTransferAgent/1000 {}", imsg::ids::device_ua()),
+        mini_ua: imsg::ids::device_ua(),
+        allow_insecure_http: false,
+    };
+
+    let mut store = LocalStore::open(dir)?;
+    let mut bundle = open_courier_bundle(dir, &handle)?;
+    let _ = store.restore_messenger(&mut bundle.messenger);
+    let signer = IdSigningKey::Rsa {
+        key: &bundle.ids_key,
+        cert_der: &bundle.ids_cert,
+    };
+    let recipients: Vec<String> = uri
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_handle)
+        .collect();
+    if recipients.is_empty() {
+        return Err(IMessageError::Protocol(
+            "send-voice requires at least one recipient handle".into(),
+        ));
+    }
+    let participants = canonical_participants(&recipients, &handle);
+    let group_id = match group_id_opt {
+        Some(explicit) => {
+            store.set_group_id(&participants, explicit);
+            explicit.to_string()
+        }
+        None => store.get_or_create_group_id(&participants),
+    };
+    let mut uris = recipients.clone();
+    if !uris.contains(&handle) {
+        uris.push(handle.clone());
+    }
+    let targets = bundle.messenger.query_devices(&uris, &signer)?;
+    let (guid, att) = bundle
+        .messenger
+        .send_audio_message(&group_id, &data, &targets, &mmcs_cfg)?;
+
+    let chat_id = if recipients.len() > 1 {
+        group_id.as_str()
+    } else {
+        recipients[0].as_str()
+    };
+    let local_path_str = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_nanos()).ok());
+    store.record_outgoing_audio_message(
+        &guid,
+        chat_id,
+        &handle,
+        &att,
+        Some(&local_path_str),
+        now_ns,
+    );
+    // Persist the advanced PQ3/Tetra ratchet send_index immediately so a
+    // downstream --verify-download or --wait error cannot roll it back.
+    let _ = store.snapshot_messenger(&bundle.messenger);
+    let _ = store.save();
+    println!(
+        "sent voice message guid={guid} group_id={group_id} file={} ({} bytes) mmcs_url={} owner={}",
+        att.name,
+        data.len(),
+        att.mmcs_url,
+        att.mmcs_owner,
+    );
+    if verify_download {
+        let downloaded = bundle.messenger.download_attachment(&att, &mmcs_cfg)?;
+        use sha2::Digest as _;
+        let orig_sha = hex::encode(sha2::Sha256::digest(&data));
+        let dl_sha = hex::encode(sha2::Sha256::digest(&downloaded));
+        if downloaded != data {
+            return Err(IMessageError::Crypto(format!(
+                "MMCS download round-trip mismatch: orig={}B ({orig_sha}) vs downloaded={}B ({dl_sha})",
+                data.len(),
+                downloaded.len()
+            )));
+        }
+        println!(
+            "[mmcs-verify] c=151 + MMCS download round-trip OK: {} bytes, sha256={dl_sha}",
+            downloaded.len()
+        );
+    }
+    if wait_secs > 0 {
+        let known = HashMap::new();
+        let events = bundle
+            .messenger
+            .poll_messages_with_signer(Duration::from_secs(wait_secs), &known, Some(&signer))?;
+        for ev in &events {
+            store.apply_event(ev);
+            print_received_event(ev);
+        }
+    }
+    store.snapshot_messenger(&bundle.messenger)?;
+    store.save()?;
+    Ok(())
+}
+
 fn cmd_group_rename(
     dir: &Path,
     recipients: &[String],
@@ -3252,10 +3372,15 @@ fn cmd_courier_receipt(
     };
     let targets = bundle
         .messenger
-        .query_devices(&[uri.to_string(), handle], &signer)?;
-    bundle
-        .messenger
-        .send_receipt_with_self_sync(command, guid, &targets)?;
+        .query_devices(&[uri.to_string(), handle.clone()], &signer)?;
+    if command == imsg::messages::RECEIPT_PLAYED {
+        bundle.messenger.send_played_receipt(guid, &targets)?;
+        store.mark_played(guid, &handle);
+    } else {
+        bundle
+            .messenger
+            .send_receipt_with_self_sync(command, guid, &targets)?;
+    }
     println!("sent receipt kind={kind} (c={command}) guid={guid}");
     if wait_secs > 0 {
         let known = HashMap::new();
@@ -3942,6 +4067,8 @@ fn print_help(dir: &Path) {
     eprintln!("  send   <h1[,h2]> [opts] <text>     Send iMessage (--reply-to GUID --subject S --effect E --text-effect E --bold --italic --url-preview URL --group-id ID --retry-5032 --wait N)");
     eprintln!("  send-file <h1[,h2]> <path> [--caption TEXT] [--group-id ID] [--verify-download] [--wait N]");
     eprintln!("                                     Upload attachment via MMCS (c=150) and send over PQ3");
+    eprintln!("  send-voice <h1[,h2]> <file.caf> [--group-id ID] [--verify-download] [--wait N]");
+    eprintln!("                                     Upload voice note via MMCS (c=150) and send as Audio Message (am=true)");
     eprintln!("  group-rename <h1,h2> [--group-id ID] [--wait N] <name>");
     eprintln!("                                     Rename a group chat (c=190)");
     eprintln!("  group-participants <old_csv> <new_csv> [--group-id ID] [--version N] [--name N] [--wait N]");
@@ -4241,6 +4368,27 @@ fn main() {
             }
             _ => Err(IMessageError::Protocol(
                 "usage: imsg send-file <uri[,uri2]> <path> [--caption TEXT] [--group-id ID] [--verify-download] [--wait N]".into(),
+            )),
+        },
+        "send-voice" => match (args.get(2), args.get(3)) {
+            (Some(uri), Some(path)) => {
+                let gid = flag_value(&args, "--group-id");
+                let wait_secs = flag_value(&args, "--wait")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let verify_dl = args.iter().any(|a| a == "--verify-download");
+                cmd_courier_send_voice(
+                    &dir,
+                    uri,
+                    path,
+                    gid.as_deref(),
+                    wait_secs,
+                    verify_dl,
+                )
+                .map(|_| 0)
+            }
+            _ => Err(IMessageError::Protocol(
+                "usage: imsg send-voice <uri[,uri2]> <file.caf> [--group-id ID] [--verify-download] [--wait N]".into(),
             )),
         },
         "group-rename" => match args.get(2) {

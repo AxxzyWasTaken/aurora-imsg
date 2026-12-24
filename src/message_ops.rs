@@ -1048,6 +1048,37 @@ pub struct AttachmentXml {
     pub sticker: Option<String>,
 }
 
+impl AttachmentXml {
+    /// Construct a native Apple iMessage Audio Message `<FILE .../>` descriptor
+    /// (`name = "Audio Message.caf"`, `uti-type = "com.apple.coreaudio-format"`,
+    /// `mime-type = "audio/x-caf"`, no image dimensions, `is_inline = false`).
+    pub fn audio_message(
+        mmcs_url: String,
+        mmcs_owner: String,
+        signature: Vec<u8>,
+        decryption_key: [u8; 32],
+        file_size: u64,
+    ) -> Self {
+        Self {
+            name: crate::messages::AUDIO_MESSAGE_FILENAME.to_owned(),
+            mmcs_url,
+            mmcs_owner,
+            signature,
+            decryption_key,
+            file_size,
+            uti_type: Some(crate::messages::AUDIO_MESSAGE_UTI.to_owned()),
+            mime_type: Some(crate::messages::AUDIO_MESSAGE_MIME.to_owned()),
+            width: None,
+            height: None,
+            is_inline: false,
+            audio_transcription: None,
+            iris: None,
+            genmoji: None,
+            sticker: None,
+        }
+    }
+}
+
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
