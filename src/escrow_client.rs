@@ -4,8 +4,10 @@
 //! `SRP_INIT`, `RECOVER`, `ENROLL`) verified against iOS 18.2
 //! `CloudServices.framework` (`EscrowGenericRequest`, `EscrowSRPRequest`,
 //! `EscrowSRPResponse`, `EscrowRecoveryRequest`, `EscrowRecoveryResponse`)
-//! using `X-MobileMe-AuthToken base64(dsid:token)` authentication, Anisette
-//! device headers, and a TLS agent with HTTP redirects disabled (`redirects(0)`).
+//! using `X-MobileMe-AuthToken base64(dsid:mme_auth_token)` (for `GETRECORDS`)
+//! and `Basic base64(apple_id_email:gsa_pet)` (required for `SRP_INIT` and
+//! `RECOVER` on iCDP / Octagon records), Anisette device headers, and a TLS
+//! agent with HTTP redirects disabled (`redirects(0)`).
 
 use crate::error::{IMessageError, Result};
 use crate::keyvault::{
@@ -15,7 +17,7 @@ use crate::keyvault::{
 };
 use base64::Engine as _;
 use rand::RngCore;
-use zeroize::ZeroizeOnDrop;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Default SecureBackup Escrow record label for `GETRECORDS` (matching Apple's
 /// `EscrowAccountInfoRequest`, which returns all iCDP / Octagon device records).
@@ -29,7 +31,63 @@ pub const LEGACY_STINGRAY_ESCROW_LABEL: &str = "com.apple.protectedcloudstorage.
 /// Prefix for modern iCDP / Octagon device escrow record labels.
 pub const ICDP_RECORD_LABEL_PREFIX: &str = "com.apple.icdp.record.";
 
-const ESCROW_USER_AGENT: &str = "EscrowSecurityAlert/1.0 CFNetwork/1408.0.4 Darwin/22.5.0";
+/// User-Agent sent by Apple's SecureBackup daemon (`sbd`) to Escrow Proxy.
+pub const ESCROW_USER_AGENT: &str = "com.apple.sbd/638.100.48 com.apple.iCloudHelper/282";
+/// Trailing AuthKit client tag used by `sbd` in `X-MMe-Client-Info` for `BasicPet` requests.
+pub const ESCROW_SBD_CLIENT_INFO_TAG: &str = "<com.apple.AuthKit/1 (com.apple.sbd/638.100.48)>";
+
+/// Authentication scheme used for Apple Escrow Proxy HTTP calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscrowAuthMode {
+    /// `Authorization: X-MobileMe-AuthToken base64(dsid:mme_auth_token)` (used for `GETRECORDS`).
+    MobileMeAuthToken,
+    /// `Authorization: Basic base64(apple_id_email:gsa_pet)` (required by Apple for `SRP_INIT`
+    /// and `RECOVER` on iCDP / Octagon records).
+    BasicPet,
+}
+
+/// Format an `X-MMe-Client-Info` value for Apple's `sbd` daemon by replacing any trailing
+/// `<com.apple.AuthKit/1 (...)>` component with `<com.apple.AuthKit/1 (com.apple.sbd/638.100.48)>`.
+pub fn format_sbd_client_info(client_info: &str) -> String {
+    let trimmed = client_info.trim();
+    if trimmed.is_empty() {
+        let (hw, ver, build) = crate::ids::device_hw_ver_build();
+        return format!("<{hw}> <Mac OS X;{ver};{build}> {ESCROW_SBD_CLIENT_INFO_TAG}");
+    }
+    if let Some(idx) = trimmed.rfind("<com.apple.AuthKit/") {
+        return format!("{}{}", &trimmed[..idx], ESCROW_SBD_CLIENT_INFO_TAG);
+    }
+    format!("{trimmed} {ESCROW_SBD_CLIENT_INFO_TAG}")
+}
+
+/// Actionable error message returned when `SRP_INIT` requires a fresh GSA PET token
+/// (0 escrow passcode attempts consumed).
+pub const ESCROW_PET_AUTH_REQUIRED_MSG: &str = "Escrow unlock requires a fresh Apple ID sign-in token (PET expires after ~10 min). Enter your Apple ID password or run `imsg login` first.";
+
+/// Return `true` when an Escrow Proxy error indicates HTTP 401 / Apple errorCode `-3001`
+/// authentication failure (for example an expired GSA PET token on `SRP_INIT`, which consumes
+/// 0 escrow passcode attempts).
+pub fn is_escrow_auth_failure(err: &IMessageError) -> bool {
+    match err {
+        IMessageError::Escrow(msg) | IMessageError::Network(msg) => {
+            msg.contains("HTTP 401")
+                || msg.contains("errorCode=-3001")
+                || msg.contains("Authentication failed")
+        }
+        IMessageError::Auth(_) => true,
+        _ => false,
+    }
+}
+
+/// Return `true` when `err` indicates that iCloud Keychain Escrow unlock requires a fresh
+/// GSA PET token before `SRP_INIT` (0 passcode attempts consumed).
+pub fn is_pet_reauth_required(err: &IMessageError) -> bool {
+    matches!(
+        err,
+        IMessageError::Auth(msg)
+            if msg.contains("fresh Apple ID sign-in token") || msg.contains("PET expires")
+    )
+}
 
 /// Anisette and client identification headers attached to Escrow Proxy calls.
 #[derive(Clone, Debug, Default)]
@@ -177,8 +235,10 @@ pub struct EscrowProxyClient {
     #[zeroize(skip)]
     base_url: String,
     #[zeroize(skip)]
-    dsid: String,
-    pet_token: String,
+    principal: String,
+    token: String,
+    #[zeroize(skip)]
+    auth_mode: EscrowAuthMode,
     #[zeroize(skip)]
     agent: ureq::Agent,
 }
@@ -187,25 +247,62 @@ impl std::fmt::Debug for EscrowProxyClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EscrowProxyClient")
             .field("base_url", &self.base_url)
-            .field("dsid", &self.dsid)
-            .field("pet_token", &"<redacted>")
+            .field("principal", &self.principal)
+            .field("auth_mode", &self.auth_mode)
+            .field("token", &"<redacted>")
             .finish()
     }
 }
 
 impl EscrowProxyClient {
     /// Create a new Escrow Proxy client targeting an Apple-hosted
-    /// `escrowProxyUrl` (for example `https://pXX-escrowproxy.icloud.com`).
+    /// `escrowProxyUrl` (for example `https://pXX-escrowproxy.icloud.com`) using
+    /// `Authorization: X-MobileMe-AuthToken base64(dsid:mme_auth_token)`.
     ///
     /// Enforces HTTPS on an Apple domain (`*.icloud.com` or `*.apple.com`) and
     /// disables HTTP redirects (`redirects(0)`) to prevent credential leakage.
-    pub fn new(escrow_proxy_url: &str, dsid: &str, pet_token: &str) -> Result<Self> {
+    pub fn new(escrow_proxy_url: &str, dsid: &str, mme_auth_token: &str) -> Result<Self> {
         let trimmed = escrow_proxy_url.trim().trim_end_matches('/');
         validate_apple_escrow_url(trimmed)?;
         Ok(Self {
             base_url: trimmed.to_string(),
-            dsid: dsid.to_string(),
-            pet_token: pet_token.to_string(),
+            principal: dsid.to_string(),
+            token: mme_auth_token.to_string(),
+            auth_mode: EscrowAuthMode::MobileMeAuthToken,
+            agent: crate::tls::apple_no_redirect_agent(),
+        })
+    }
+
+    /// Create a new Escrow Proxy client authenticating with
+    /// `Authorization: Basic base64(apple_id_email:pet_token)` as required by Apple's
+    /// `/escrowproxy/api/srp_init` and `/escrowproxy/api/recover` endpoints on iCDP
+    /// records.
+    ///
+    /// Enforces HTTPS on an Apple domain (`*.icloud.com` or `*.apple.com`) and
+    /// disables HTTP redirects (`redirects(0)`).
+    pub fn new_with_pet(
+        escrow_proxy_url: &str,
+        apple_id_email: &str,
+        pet_token: &str,
+    ) -> Result<Self> {
+        let trimmed = escrow_proxy_url.trim().trim_end_matches('/');
+        validate_apple_escrow_url(trimmed)?;
+        let email = apple_id_email.trim();
+        let email = email.strip_prefix("mailto:").unwrap_or(email);
+        if email.is_empty() {
+            return Err(IMessageError::Auth(
+                "Escrow unlock requires an Apple ID email address".into(),
+            ));
+        }
+        let pet = pet_token.trim();
+        if pet.is_empty() {
+            return Err(IMessageError::Auth(ESCROW_PET_AUTH_REQUIRED_MSG.into()));
+        }
+        Ok(Self {
+            base_url: trimmed.to_string(),
+            principal: email.to_string(),
+            token: pet.to_string(),
+            auth_mode: EscrowAuthMode::BasicPet,
             agent: crate::tls::apple_no_redirect_agent(),
         })
     }
@@ -215,9 +312,54 @@ impl EscrowProxyClient {
         &self.base_url
     }
 
-    /// Return the account DSID bound to this client.
+    /// Return the account DSID (or Apple ID email for `BasicPet`) bound to this client.
     pub fn dsid(&self) -> &str {
-        &self.dsid
+        &self.principal
+    }
+
+    /// Return the principal (`dsid` for `MobileMeAuthToken`, `apple_id_email` for `BasicPet`).
+    pub fn principal(&self) -> &str {
+        &self.principal
+    }
+
+    /// Return the configured [`EscrowAuthMode`].
+    pub fn auth_mode(&self) -> EscrowAuthMode {
+        self.auth_mode
+    }
+
+    /// Build the full ordered HTTP header list for an Escrow Proxy request.
+    pub fn build_request_headers(&self, headers: &EscrowRequestHeaders) -> Vec<(&'static str, String)> {
+        let mut auth_raw = format!("{}:{}", self.principal, self.token);
+        let mut encoded = base64::engine::general_purpose::STANDARD.encode(auth_raw.as_bytes());
+        auth_raw.zeroize();
+        let auth_header = match self.auth_mode {
+            EscrowAuthMode::MobileMeAuthToken => format!("X-MobileMe-AuthToken {encoded}"),
+            EscrowAuthMode::BasicPet => format!("Basic {encoded}"),
+        };
+        encoded.zeroize();
+
+        let mut out = Vec::with_capacity(16);
+        out.push(("Authorization", auth_header));
+        out.push(("Content-Type", "application/x-apple-plist".to_string()));
+        out.push(("Accept", "application/x-apple-plist".to_string()));
+        out.push(("User-Agent", ESCROW_USER_AGENT.to_string()));
+        out.push(("x-apple-i-device-type", "1".to_string()));
+
+        let mut saw_client_info = false;
+        for (name, value) in headers.to_http_headers() {
+            if name == "X-MMe-Client-Info" {
+                saw_client_info = true;
+                if self.auth_mode == EscrowAuthMode::BasicPet {
+                    out.push((name, format_sbd_client_info(&value)));
+                    continue;
+                }
+            }
+            out.push((name, value));
+        }
+        if !saw_client_info && self.auth_mode == EscrowAuthMode::BasicPet {
+            out.push(("X-MMe-Client-Info", format_sbd_client_info("")));
+        }
+        out
     }
 
     /// Fetch available escrow records via `POST /escrowproxy/api/get_records` (`GETRECORDS`).
@@ -290,21 +432,15 @@ impl EscrowProxyClient {
         plist::to_writer_xml(&mut xml_body, &plist::Value::Dictionary(body.clone()))
             .map_err(|e| IMessageError::Plist(format!("encode escrow request plist: {e}")))?;
 
-        let auth_raw = format!("{}:{}", self.dsid, self.pet_token);
-        let auth_header = format!(
-            "X-MobileMe-AuthToken {}",
-            base64::engine::general_purpose::STANDARD.encode(auth_raw.as_bytes())
-        );
-
-        let mut req = self
-            .agent
-            .post(&url)
-            .set("Authorization", &auth_header)
-            .set("Content-Type", "application/x-apple-plist")
-            .set("Accept", "application/x-apple-plist")
-            .set("User-Agent", ESCROW_USER_AGENT);
-        for (name, value) in headers.to_http_headers() {
-            req = req.set(name, &value);
+        let mut req_headers = self.build_request_headers(headers);
+        let mut req = self.agent.post(&url);
+        for (name, value) in &req_headers {
+            req = req.set(name, value);
+        }
+        for (name, value) in &mut req_headers {
+            if *name == "Authorization" {
+                value.zeroize();
+            }
         }
 
         let response = match req.send_bytes(&xml_body) {
@@ -965,5 +1101,79 @@ mod tests {
             plist::Value::String("invalid SRP proof".into()),
         );
         assert!(parse_recover_response(&err_resp, Some(1)).is_err());
+    }
+
+    #[test]
+    fn auth_headers_match_mobileme_and_basic_pet_sbd_wire_format() {
+        let headers = EscrowRequestHeaders {
+            machine_id: "MID==".into(),
+            one_time_password: "OTP==".into(),
+            routing_info: "17106176".into(),
+            local_user_uuid: "LUUID".into(),
+            device_id: "DEV-UUID".into(),
+            client_info: "<Mac16,5> <Mac OS X;15.0;24A335> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+                .into(),
+            client_time: "2026-12-24T00:00:00Z".into(),
+            timezone: "UTC".into(),
+            locale: "en_US".into(),
+            serial_number: None,
+        };
+
+        // 1. MobileMeAuthToken mode -> X-MobileMe-AuthToken base64(dsid:mme_token)
+        let mme_client =
+            EscrowProxyClient::new("https://p42-escrowproxy.icloud.com", "123456789", "mme-tok")
+                .unwrap();
+        assert_eq!(mme_client.auth_mode(), EscrowAuthMode::MobileMeAuthToken);
+        let mme_hdrs = mme_client.build_request_headers(&headers);
+        let find = |list: &[(&str, String)], key: &str| -> Option<String> {
+            list.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
+        };
+        let expected_mme = format!(
+            "X-MobileMe-AuthToken {}",
+            base64::engine::general_purpose::STANDARD.encode("123456789:mme-tok")
+        );
+        assert_eq!(find(&mme_hdrs, "Authorization"), Some(expected_mme));
+        assert_eq!(find(&mme_hdrs, "User-Agent"), Some(ESCROW_USER_AGENT.to_string()));
+        assert_eq!(find(&mme_hdrs, "x-apple-i-device-type"), Some("1".to_string()));
+        assert_eq!(
+            find(&mme_hdrs, "X-MMe-Client-Info"),
+            Some("<Mac16,5> <Mac OS X;15.0;24A335> <com.apple.AuthKit/1 (com.apple.akd/1.0)>".into())
+        );
+
+        // 2. BasicPet mode -> Basic base64(email:pet), sbd User-Agent & sbd X-MMe-Client-Info
+        let pet_client = EscrowProxyClient::new_with_pet(
+            "https://p42-escrowproxy.icloud.com",
+            "mailto:user@icloud.com",
+            "PET-SECRET-123",
+        )
+        .unwrap();
+        assert_eq!(pet_client.auth_mode(), EscrowAuthMode::BasicPet);
+        assert_eq!(pet_client.principal(), "user@icloud.com");
+        let pet_hdrs = pet_client.build_request_headers(&headers);
+        let expected_basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("user@icloud.com:PET-SECRET-123")
+        );
+        assert_eq!(find(&pet_hdrs, "Authorization"), Some(expected_basic));
+        assert_eq!(find(&pet_hdrs, "User-Agent"), Some(ESCROW_USER_AGENT.to_string()));
+        assert_eq!(find(&pet_hdrs, "x-apple-i-device-type"), Some("1".to_string()));
+        assert_eq!(
+            find(&pet_hdrs, "X-MMe-Client-Info"),
+            Some("<Mac16,5> <Mac OS X;15.0;24A335> <com.apple.AuthKit/1 (com.apple.sbd/638.100.48)>".into())
+        );
+
+        // 3. Reject empty email / empty PET cleanly
+        assert!(EscrowProxyClient::new_with_pet("https://p42-escrowproxy.icloud.com", "", "pet").is_err());
+        assert!(EscrowProxyClient::new_with_pet("https://p42-escrowproxy.icloud.com", "user@icloud.com", "   ").is_err());
+
+        // 4. Error classifier detects HTTP 401 / -3001 auth failure, not wrong-passcode -1001
+        let auth_err = IMessageError::Escrow(
+            "escrow POST /escrowproxy/api/srp_init HTTP 401 (status=1, errorCode=-3001): Authentication failed".into(),
+        );
+        let wrong_pw = IMessageError::Escrow(
+            "escrow POST /escrowproxy/api/recover HTTP 400 (status=1, errorCode=-1001, remainingAttempts=9): invalid SRP proof".into(),
+        );
+        assert!(is_escrow_auth_failure(&auth_err));
+        assert!(!is_escrow_auth_failure(&wrong_pw));
     }
 }

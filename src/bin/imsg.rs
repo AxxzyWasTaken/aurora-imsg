@@ -1179,7 +1179,7 @@ fn cmd_setup(dir: &Path) -> Result<()> {
             || answer.eq_ignore_ascii_case("y")
             || answer.eq_ignore_ascii_case("yes")
         {
-            if let Err(e) = cmd_recover_pcs(dir, false, None, false, false) {
+            if let Err(e) = cmd_recover_pcs(dir, false, None, false, false, false) {
                 eprintln!("[iCloud] Recovery did not complete ({e}); run `imsg recover-pcs` later.");
             }
         }
@@ -1976,12 +1976,71 @@ fn format_escrow_device_line(idx: usize, dev: &imsg::keychain_recovery::EscrowDe
     )
 }
 
+fn refresh_pet_interactive(dir: &Path, email: &str) -> Result<(Client, Box<dyn AnisetteProvider>)> {
+    let mut password = match std::env::var("APPLE_ID_PASSWORD") {
+        Ok(p) if !p.is_empty() => p,
+        _ => prompt_password("Apple ID password (input hidden, not saved): ")?,
+    };
+    if password.is_empty() {
+        zeroize::Zeroize::zeroize(&mut password);
+        return Err(IMessageError::Auth("Apple ID password cannot be empty".into()));
+    }
+
+    let login_res = login_with_reprovision_retry(dir, email, &password);
+    let (mut client, outcome, headers, mut ani) = match login_res {
+        Ok(v) => v,
+        Err(e) => {
+            zeroize::Zeroize::zeroize(&mut password);
+            return Err(e);
+        }
+    };
+
+    let mut cfg = load_config(dir);
+    cfg.apple_id_email = Some(email.to_string());
+    let _ = save_config(dir, &cfg);
+
+    if outcome == AuthOutcome::NeedsTwoFactor {
+        if let Err(e) = client.trigger_2fa(&mut *ani) {
+            zeroize::Zeroize::zeroize(&mut password);
+            return Err(e);
+        }
+        println!("Apple sent a 6-digit verification code to your trusted device.");
+        let code = match prompt_line("Enter 6-digit 2FA code: ") {
+            Ok(c) => c,
+            Err(e) => {
+                zeroize::Zeroize::zeroize(&mut password);
+                return Err(e);
+            }
+        };
+        if let Err(e) = client.submit_2fa(&code, &mut *ani) {
+            zeroize::Zeroize::zeroize(&mut password);
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        let outcome2 = client.login(email, &password, &mut *ani);
+        zeroize::Zeroize::zeroize(&mut password);
+        let outcome2 = outcome2?;
+        if outcome2 == AuthOutcome::NeedsTwoFactor {
+            return Err(IMessageError::Auth(
+                "2FA still required after code submission".into(),
+            ));
+        }
+    } else {
+        zeroize::Zeroize::zeroize(&mut password);
+    }
+
+    client.mme_login(email, &headers.unique_device_id, &mut *ani)?;
+    client.save_state(&client_state_path(dir))?;
+    Ok((client, ani))
+}
+
 fn cmd_recover_pcs(
     dir: &Path,
     list_only: bool,
     record_id: Option<&str>,
     use_recovery_key: bool,
     no_sync: bool,
+    reauth: bool,
 ) -> Result<()> {
     let (mut client, mut ani, _mme_token) = ensure_mme_client(dir)?;
     let devices = imsg::keychain_recovery::list_escrow_devices(&mut client, &mut *ani)?;
@@ -1999,6 +2058,20 @@ fn cmd_recover_pcs(
     if list_only {
         return Ok(());
     }
+
+    let email = match resolve_email(dir) {
+        Ok(e) => e,
+        Err(_) => {
+            let e = prompt_line("Apple ID email: ")?;
+            if e.trim().is_empty() {
+                return Err(IMessageError::Auth("Apple ID email cannot be empty".into()));
+            }
+            let mut cfg = load_config(dir);
+            cfg.apple_id_email = Some(e.clone());
+            let _ = save_config(dir, &cfg);
+            e
+        }
+    };
 
     let chosen_record_id = match record_id {
         Some(id) => Some(id.to_string()),
@@ -2018,6 +2091,18 @@ fn cmd_recover_pcs(
             }
         }
     };
+
+    if reauth
+        || client
+            .login_session()
+            .is_none_or(|l| l.pet_token.trim().is_empty())
+    {
+        println!();
+        println!("Apple requires a fresh sign-in token (PET) to authorize Keychain Escrow unlock (0 passcode attempts used).");
+        let refreshed = refresh_pet_interactive(dir, &email)?;
+        client = refreshed.0;
+        ani = refreshed.1;
+    }
 
     println!();
     println!("Note: Apple limits escrow unlock attempts (~10). This command tries ONCE and never retries automatically.");
@@ -2039,12 +2124,31 @@ fn cmd_recover_pcs(
     zeroize::Zeroize::zeroize(&mut raw_secret);
 
     println!("Unlocking iCloud Keychain Escrow and extracting Messages3 PCS key...");
-    let mut pcs_bytes = imsg::keychain_recovery::recover_messages3_pcs_key(
+    let mut pcs_bytes = match imsg::keychain_recovery::recover_messages3_pcs_key_with_pet(
         &mut client,
         &mut *ani,
-        chosen_record_id,
-        secret,
-    )?;
+        Some(&email),
+        chosen_record_id.clone(),
+        secret.clone(),
+    ) {
+        Ok(bytes) => bytes,
+        Err(e) if imsg::keychain_recovery::is_pet_reauth_required(&e) => {
+            // SRP_INIT failed with HTTP 401 / -3001 (expired PET) — 0 passcode attempts were consumed.
+            println!(
+                "Saved Apple ID sign-in token (PET) expired (0 passcode attempts used). Re-authenticate to mint a fresh token:"
+            );
+            let (mut fresh_client, mut fresh_ani) = refresh_pet_interactive(dir, &email)?;
+            println!("Continuing iCloud Keychain Escrow unlock with fresh sign-in token...");
+            imsg::keychain_recovery::recover_messages3_pcs_key_with_pet(
+                &mut fresh_client,
+                &mut *fresh_ani,
+                Some(&email),
+                chosen_record_id,
+                secret,
+            )?
+        }
+        Err(e) => return Err(e),
+    };
 
     let out_key_path = std::env::var("KC_MSG_KEY")
         .map(PathBuf::from)
@@ -3470,7 +3574,7 @@ fn print_help(dir: &Path) {
     eprintln!("  chats                              List locally stored conversations");
     eprintln!("  history <chat_id>                  Show stored messages for a conversation");
     eprintln!("  zones                              List live CloudKit zones and account policy");
-    eprintln!("  recover-pcs [--list] [--record-id ID] [--recovery-key] [--no-sync]");
+    eprintln!("  recover-pcs [--list] [--record-id ID] [--recovery-key] [--no-sync] [--reauth]");
     eprintln!("                                     List escrow devices or recover pcs_messages3.bin and sync history");
     eprintln!("  read   [--out FILE]                Sync Messages-in-iCloud chats & messages into store + JSONL");
     eprintln!("  attachment <rec> --out FILE        Download and decrypt a Messages-in-iCloud attachment");
@@ -3591,12 +3695,14 @@ fn main() {
             let record_id = flag_value(&args, "--record-id");
             let use_recovery_key = args.iter().any(|a| a == "--recovery-key");
             let no_sync = args.iter().any(|a| a == "--no-sync");
+            let reauth = args.iter().any(|a| a == "--reauth");
             cmd_recover_pcs(
                 &dir,
                 list_only,
                 record_id.as_deref(),
                 use_recovery_key,
                 no_sync,
+                reauth,
             )
             .map(|_| 0)
         }

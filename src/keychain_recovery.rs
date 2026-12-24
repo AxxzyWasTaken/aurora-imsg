@@ -22,9 +22,12 @@ use crate::escrow_client::{
     EscrowProxyClient, EscrowRecordSummary, EscrowRequestHeaders, DEFAULT_PCS_ESCROW_LABEL,
     ICDP_RECORD_LABEL_PREFIX, LEGACY_STINGRAY_ESCROW_LABEL,
 };
+pub use crate::escrow_client::{is_pet_reauth_required, ESCROW_PET_AUTH_REQUIRED_MSG};
 use crate::keychain::{SivKey, AES256_SIV_KEY_LEN};
 use crate::p384;
-use crate::recover::{recover_escrow_bottle, EscrowRecoveryConfig, RecoverySecret};
+use crate::recover::{
+    recover_escrow_bottle_with_records, EscrowRecoveryConfig, RecoverySecret,
+};
 use aes_gcm::aead::generic_array::typenum::U16;
 use aes_gcm::aead::{Aead, Nonce, Payload};
 use aes_gcm::aes::Aes256;
@@ -1006,14 +1009,15 @@ fn resolve_escrow_connection(
 }
 
 /// Build an [`EscrowProxyClient`] and fetch `GETRECORDS` safely (read-only,
-/// ZERO recovery attempts consumed). Falls back from `mmeAuthToken` to `PET`
-/// only for this read-only metadata query if the first token is rejected with
-/// HTTP 401/403.
+/// ZERO recovery attempts consumed). Falls back from `mmeAuthToken` to `BasicPet`
+/// (or `X-MobileMe-AuthToken` with `PET`) only for this read-only metadata query
+/// if the primary token is rejected with HTTP 401/403.
 fn open_escrow_and_get_records(
     escrow_url: &str,
     dsid: &str,
     mme_auth_token: &str,
     pet_token: Option<&str>,
+    apple_id_email: Option<&str>,
     headers: &EscrowRequestHeaders,
 ) -> Result<(EscrowProxyClient, Vec<EscrowRecordSummary>)> {
     let primary = EscrowProxyClient::new(escrow_url, dsid, mme_auth_token)?;
@@ -1025,16 +1029,83 @@ fn open_escrow_and_get_records(
                 msg.contains("401") || msg.contains("403")
             };
             if auth_rejected {
-                if let Some(pet) = pet_token.filter(|p| !p.is_empty() && *p != mme_auth_token) {
-                    let secondary = EscrowProxyClient::new(escrow_url, dsid, pet)?;
-                    if let Ok(records) = secondary.get_records(headers, DEFAULT_PCS_ESCROW_LABEL) {
-                        return Ok((secondary, records));
+                if let Some(pet) = pet_token.filter(|p| !p.trim().is_empty()) {
+                    if let Some(email) = apple_id_email.filter(|e| !e.trim().is_empty()) {
+                        if let Ok(basic_client) =
+                            EscrowProxyClient::new_with_pet(escrow_url, email, pet)
+                        {
+                            if let Ok(records) =
+                                basic_client.get_records(headers, DEFAULT_PCS_ESCROW_LABEL)
+                            {
+                                return Ok((basic_client, records));
+                            }
+                        }
+                    }
+                    if pet != mme_auth_token {
+                        let secondary = EscrowProxyClient::new(escrow_url, dsid, pet)?;
+                        if let Ok(records) =
+                            secondary.get_records(headers, DEFAULT_PCS_ESCROW_LABEL)
+                        {
+                            return Ok((secondary, records));
+                        }
                     }
                 }
             }
             Err(primary_err)
         }
     }
+}
+
+/// Resolve the Apple ID email address needed for Escrow `BasicPet` authentication.
+fn resolve_escrow_email(passed: Option<&str>) -> Option<String> {
+    let clean = |raw: &str| -> Option<String> {
+        let t = raw.trim();
+        let stripped = t.strip_prefix("mailto:").unwrap_or(t).trim();
+        (!stripped.is_empty()).then(|| stripped.to_string())
+    };
+    if let Some(email) = passed.and_then(clean) {
+        return Some(email);
+    }
+    if let Ok(env_email) = std::env::var("APPLE_ID_EMAIL") {
+        if let Some(email) = clean(&env_email) {
+            return Some(email);
+        }
+    }
+    let mut candidate_dirs: Vec<std::path::PathBuf> = Vec::new();
+    for var in ["IMSG_STATE_DIR", "LIVE_STATE_DIR"] {
+        if let Ok(val) = std::env::var(var) {
+            if !val.trim().is_empty() {
+                candidate_dirs.push(std::path::PathBuf::from(val.trim()));
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let legacy = std::path::PathBuf::from(&home).join(".imsg-state");
+        if legacy.exists() {
+            candidate_dirs.push(legacy);
+        }
+    }
+    if let Ok(default_dir) = crate::store::LocalStore::default_state_dir() {
+        candidate_dirs.push(default_dir);
+    }
+    for dir in candidate_dirs {
+        let cfg_path = dir.join("config.json");
+        if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(email) = val.get("apple_id_email").and_then(|v| v.as_str()).and_then(clean)
+                {
+                    return Some(email);
+                }
+                if let Some(handle) = val.get("default_handle").and_then(|v| v.as_str()).and_then(clean)
+                {
+                    if handle.contains('@') {
+                        return Some(handle);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Safely enumerate iCloud Keychain Escrow device records via read-only
@@ -1049,11 +1120,13 @@ pub fn list_escrow_devices(
         resolve_escrow_connection(client, anisette)?;
     let ani_data = anisette.get_data()?;
     let headers = EscrowRequestHeaders::from_anisette(&ani_data);
+    let email = resolve_escrow_email(None);
     let (_escrow_client, records) = open_escrow_and_get_records(
         &escrow_url,
         &dsid,
         &mme_auth_token,
         pet_token.as_deref(),
+        email.as_deref(),
         &headers,
     )?;
     Ok(summarize_and_order_escrow_devices(&records))
@@ -1303,6 +1376,10 @@ fn find_external_ot_bottle(
 /// End-to-end one-shot iCloud Keychain Escrow recovery for the `Messages3` PCS
 /// service private key (`pcs_messages3.bin`).
 ///
+/// Uses `X-MobileMe-AuthToken` for read-only `GETRECORDS`, and authenticates
+/// `SRP_INIT` + `RECOVER` with `Basic base64(apple_id_email:pet_token)` as
+/// required by Apple's SecureBackup Escrow Proxy for iCDP / Octagon records.
+///
 /// # Safety
 /// - **NEVER retries automatically** on wrong passcode or recovery key (Apple
 ///   SecureBackup enforces a ~10-attempt lockout counter).
@@ -1316,6 +1393,24 @@ pub fn recover_messages3_pcs_key(
     record_id: Option<String>,
     secret: RecoverySecret,
 ) -> Result<Vec<u8>> {
+    recover_messages3_pcs_key_with_pet(client, anisette, None, record_id, secret)
+}
+
+/// End-to-end one-shot iCloud Keychain Escrow recovery for the `Messages3` PCS
+/// service private key (`pcs_messages3.bin`) with an explicit optional Apple ID
+/// email address for `Basic base64(email:pet)` authentication on `SRP_INIT` and
+/// `RECOVER`.
+///
+/// If the GSA `pet_token` is missing/empty or `SRP_INIT` returns HTTP 401 /
+/// `errorCode=-3001` (expired PET, 0 escrow passcode attempts consumed), returns
+/// an [`IMessageError::Auth`] matching [`is_pet_reauth_required`].
+pub fn recover_messages3_pcs_key_with_pet(
+    client: &mut Client,
+    anisette: &mut dyn AnisetteProvider,
+    apple_id_email: Option<&str>,
+    record_id: Option<String>,
+    secret: RecoverySecret,
+) -> Result<Vec<u8>> {
     let mut check_bytes = secret.normalized_bytes();
     let is_empty = check_bytes.is_empty();
     check_bytes.zeroize();
@@ -1325,8 +1420,18 @@ pub fn recover_messages3_pcs_key(
         ));
     }
 
+    let email = resolve_escrow_email(apple_id_email).ok_or_else(|| {
+        IMessageError::Auth(
+            "Escrow unlock requires your Apple ID email (set apple_id_email in config.json or run `imsg login` first)."
+                .into(),
+        )
+    })?;
+
     let (escrow_url, dsid, mme_auth_token, pet_token) =
         resolve_escrow_connection(client, anisette)?;
+    let mut pet = pet_token
+        .filter(|p| !p.trim().is_empty())
+        .ok_or_else(|| IMessageError::Auth(ESCROW_PET_AUTH_REQUIRED_MSG.into()))?;
     let adsid = client
         .login_session()
         .map(|l| l.adsid.clone())
@@ -1334,22 +1439,26 @@ pub fn recover_messages3_pcs_key(
     let ani_data = anisette.get_data()?;
     let headers = EscrowRequestHeaders::from_anisette(&ani_data);
 
-    // 1. Validate escrow proxy auth via safe read-only GETRECORDS first so we
-    //    know which token works without wasting an SRP attempt.
-    let (escrow_client, _preview_records) = open_escrow_and_get_records(
+    // 1. Fetch escrow records via safe read-only GETRECORDS first (0 attempts used).
+    let (_records_client, preview_records) = open_escrow_and_get_records(
         &escrow_url,
         &dsid,
         &mme_auth_token,
-        pet_token.as_deref(),
+        Some(&pet),
+        Some(&email),
         &headers,
     )?;
 
-    // 2. Single-shot Escrow SRP-2048 recovery (NEVER retried on failure!).
+    // 2. Authenticate SRP_INIT + RECOVER with Basic base64(apple_id_email:pet_token)
+    //    and sbd User-Agent / X-MMe-Client-Info (NEVER retried on RECOVER failure!).
+    let pet_client = EscrowProxyClient::new_with_pet(&escrow_url, &email, &pet)?;
+    pet.zeroize();
+
     let mut cfg = EscrowRecoveryConfig::new(dsid, secret);
     cfg.adsid = adsid.clone();
     cfg.record_id = record_id;
     cfg.min_remaining_attempts = 1;
-    let escrow_res = recover_escrow_bottle(&escrow_client, &headers, &cfg)?;
+    let escrow_res = recover_escrow_bottle_with_records(&pet_client, &headers, &cfg, &preview_records)?;
 
     // 3. Connect to CloudKit Keychain container (`com.apple.security.keychain`)
     //    and fetch CKKS zones (`ProtectedCloudStorage`, `Manatee`, `Engram`, `Backups`).

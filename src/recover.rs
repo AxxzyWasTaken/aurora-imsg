@@ -16,8 +16,9 @@ use crate::escrow::{
     SecureBackupBottle, ESCROW_RECORD_KEY_INFO,
 };
 use crate::escrow_client::{
-    build_recover_blob, generate_transaction_uuid, EscrowProxyClient, EscrowRecordSummary,
-    EscrowRequestHeaders, RecoverResponse, DEFAULT_PCS_ESCROW_LABEL, ICDP_RECORD_LABEL_PREFIX,
+    build_recover_blob, generate_transaction_uuid, is_escrow_auth_failure, EscrowProxyClient,
+    EscrowRecordSummary, EscrowRequestHeaders, RecoverResponse, DEFAULT_PCS_ESCROW_LABEL,
+    ESCROW_PET_AUTH_REQUIRED_MSG, ICDP_RECORD_LABEL_PREFIX,
 };
 use crate::keyvault::{
     unpack_keyvault_message, INNER_RECORD_HEADER_LEN, INNER_RECORD_SECTIONS, INNER_VAULT_TAG,
@@ -194,8 +195,29 @@ pub fn recover_escrow_bottle(
     config: &EscrowRecoveryConfig,
 ) -> Result<EscrowRecoveryResult> {
     let records = client.get_records(headers, &config.label)?;
+    recover_escrow_bottle_with_records(client, headers, config, &records)
+}
+
+/// Execute the single-shot online Escrow SRP-2048 recovery flow (`SRP_INIT` +
+/// `RECOVER`) using pre-fetched `GETRECORDS` summaries.
+///
+/// This allows callers to fetch `GETRECORDS` using `X-MobileMe-AuthToken` while
+/// authenticating `SRP_INIT` and `RECOVER` with a `BasicPet` [`EscrowProxyClient`].
+///
+/// # Safety
+/// - Strictly **single-shot**: performs at most one `SRP_INIT` and one
+///   `RECOVER` POST, with **zero automatic retries**.
+/// - Maps HTTP 401 / `-3001` auth failures on `SRP_INIT` (0 passcode attempts
+///   consumed) to an actionable [`IMessageError::Auth`] error; `RECOVER` errors
+///   are NEVER remapped to auth/reauth errors.
+pub fn recover_escrow_bottle_with_records(
+    client: &EscrowProxyClient,
+    headers: &EscrowRequestHeaders,
+    config: &EscrowRecoveryConfig,
+    records: &[EscrowRecordSummary],
+) -> Result<EscrowRecoveryResult> {
     let chosen = select_escrow_record(
-        &records,
+        records,
         config.record_id.as_deref(),
         config.min_remaining_attempts,
     )?;
@@ -217,11 +239,14 @@ pub fn recover_escrow_bottle(
     let txn_uuid = generate_transaction_uuid();
     let mut srp = EscrowSrp2048Client::new()?;
 
-    // 1. SRP_INIT (POST /escrowproxy/api/srp_init)
+    // 1. SRP_INIT (POST /escrowproxy/api/srp_init) — consumes 0 escrow attempts on HTTP 401.
     let init = match client.srp_init(headers, recovery_label, srp.public_a(), &txn_uuid) {
         Ok(resp) => resp,
         Err(err) => {
             secret_bytes.zeroize();
+            if is_escrow_auth_failure(&err) {
+                return Err(IMessageError::Auth(ESCROW_PET_AUTH_REQUIRED_MSG.into()));
+            }
             return Err(err);
         }
     };

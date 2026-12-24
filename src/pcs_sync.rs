@@ -9,7 +9,8 @@
 //! returns the P-256 public x coordinate and private scalar.
 
 pub use crate::keychain_recovery::{
-    list_escrow_devices, recover_messages3_pcs_key, EscrowDeviceInfo,
+    is_pet_reauth_required, list_escrow_devices, recover_messages3_pcs_key,
+    recover_messages3_pcs_key_with_pet, EscrowDeviceInfo,
 };
 
 use crate::cloudkit_proto::{
