@@ -318,15 +318,194 @@ pub fn parse_pcs_private_key(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     if raw.is_empty() {
         return Err(IMessageError::Crypto("empty PCS private key".into()));
     }
-    // Check raw fixed-size encodings first when not a DER SEQUENCE.
-    if raw[0] != 0x30 {
-        return parse_raw_pcs_key_bytes(raw);
+    if raw.starts_with(b"bplist00") {
+        let all = parse_all_pcs_private_keys(raw);
+        if let Some(first) = all.into_iter().next() {
+            return Ok(first);
+        }
+        return Err(IMessageError::Crypto(
+            "no P-256 private key material found in PCS bplist".into(),
+        ));
     }
-    // Try DER parse first; fall back to raw if bytes coincidentally started with 0x30.
-    if let Ok(pair) = parse_der_pcs_key(raw, 0) {
-        return Ok(pair);
+    // Try DER parse first for constructed ASN.1 TLVs (0x30 SEQUENCE, 0x62 PCSIdentity, etc.),
+    // falling back to raw fixed-size encodings if bytes coincidentally had bit 0x20 set.
+    if (raw[0] & 0x20) != 0 {
+        if let Ok(pair) = parse_der_pcs_key(raw, 0) {
+            return Ok(pair);
+        }
     }
     parse_raw_pcs_key_bytes(raw)
+}
+
+/// Extract ALL valid P-256 `(pub_x (32 B), priv_scalar (32 B))` private keys
+/// embedded in a PCS Keychain `v_Data` blob (handles raw 96/97/64/32B, SEC1
+/// `ECPrivateKey`, PKCS#8, Apple `0x62` `PCSIdentity` containing both signing
+/// and encryption keys, and `bplist00` wrappers).
+pub fn parse_all_pcs_private_keys(raw: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut push_unique = |pair: (Vec<u8>, Vec<u8>)| {
+        if pair.1.len() == 32
+            && !pair.1.iter().all(|&b| b == 0)
+            && !out.iter().any(|(_, d)| d == &pair.1)
+        {
+            out.push(pair);
+        }
+    };
+
+    if raw.is_empty() {
+        return out;
+    }
+    if raw.starts_with(b"bplist00") {
+        if let Ok(val) = plist::from_bytes::<plist::Value>(raw) {
+            collect_plist_pcs_keys(&val, 0, &mut push_unique);
+        }
+        if let Ok(expanded) = crate::nsarchive::expand_root(raw) {
+            collect_plist_pcs_keys(&expanded, 0, &mut push_unique);
+        }
+        return out;
+    }
+    if (raw[0] & 0x20) != 0 {
+        collect_der_pcs_keys(raw, 0, &mut push_unique);
+    }
+    if let Ok(pair) = parse_raw_pcs_key_bytes(raw) {
+        push_unique(pair);
+    }
+    out
+}
+
+fn collect_plist_pcs_keys<F: FnMut((Vec<u8>, Vec<u8>))>(
+    val: &plist::Value,
+    depth: usize,
+    push: &mut F,
+) {
+    if depth > 12 {
+        return;
+    }
+    match val {
+        plist::Value::Data(bytes) => {
+            if bytes.len() >= 32 {
+                for pair in parse_all_pcs_private_keys(bytes) {
+                    push(pair);
+                }
+            }
+        }
+        plist::Value::Array(arr) => {
+            for v in arr {
+                collect_plist_pcs_keys(v, depth + 1, push);
+            }
+        }
+        plist::Value::Dictionary(dict) => {
+            for v in dict.values() {
+                collect_plist_pcs_keys(v, depth + 1, push);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_der_pcs_keys<F: FnMut((Vec<u8>, Vec<u8>))>(
+    der: &[u8],
+    depth: usize,
+    push: &mut F,
+) {
+    if depth > 16 {
+        return;
+    }
+    let Ok((top, trailing)) = parse_der_tlv(der) else {
+        return;
+    };
+    if !trailing.is_empty() || (top.tag & 0x20) == 0 {
+        return;
+    }
+    let Ok(children) = parse_der_children(top.value) else {
+        return;
+    };
+
+    // SEC1 ECPrivateKey: SEQUENCE { INTEGER 1, OCTET STRING (31..=32 B), ... }
+    if top.tag == 0x30
+        && children.len() >= 2
+        && children[0].tag == 0x02
+        && der_parse_u64(children[0].value) == Some(1)
+        && children[1].tag == 0x04
+        && (children[1].value.len() == 32 || children[1].value.len() == 31)
+    {
+        let mut priv_d = vec![0u8; 32];
+        let v = children[1].value;
+        priv_d[32 - v.len()..].copy_from_slice(v);
+        let pub_x = p256::public_x_from_scalar(&priv_d);
+        if pub_x.len() == 32 {
+            push((pub_x, priv_d));
+        }
+    }
+
+    // Direct OCTET STRINGs carrying 96/97/64-byte raw P-256 keys (verify scalar -> pub_x).
+    for child in &children {
+        if child.tag == 0x04 {
+            match child.value.len() {
+                96 => {
+                    if let Ok((x, d)) = parse_raw_pcs_key_bytes(child.value) {
+                        if p256::public_x_from_scalar(&d) == x {
+                            push((x, d));
+                        }
+                    }
+                }
+                97 if child.value[0] == 0x04 => {
+                    let x = &child.value[1..33];
+                    let d = &child.value[65..97];
+                    if p256::public_x_from_scalar(d) == x {
+                        push((x.to_vec(), d.to_vec()));
+                    }
+                }
+                64 => {
+                    let x = &child.value[0..32];
+                    let d = &child.value[32..64];
+                    if p256::public_x_from_scalar(d) == x {
+                        push((x.to_vec(), d.to_vec()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Recurse into every nested constructed TLV and every OCTET STRING wrapping a constructed TLV or bplist.
+    for child in &children {
+        if (child.tag & 0x20) != 0 {
+            let nested = der_tlv(child.tag, child.value);
+            collect_der_pcs_keys(&nested, depth + 1, push);
+        } else if child.tag == 0x04 {
+            if child.value.starts_with(b"bplist00") {
+                for pair in parse_all_pcs_private_keys(child.value) {
+                    push(pair);
+                }
+            } else if child.value.first().is_some_and(|&b| (b & 0x20) != 0) {
+                collect_der_pcs_keys(child.value, depth + 1, push);
+            }
+        }
+    }
+
+    // Fallback: pair of 32-byte OCTET STRINGs where one derives the other, or standalone verified 32-byte scalar.
+    let octets32: Vec<&[u8]> = children
+        .iter()
+        .filter(|c| c.tag == 0x04 && c.value.len() == 32)
+        .map(|c| c.value)
+        .collect();
+    if octets32.len() >= 2 {
+        for i in 0..octets32.len() {
+            let derived_x = p256::public_x_from_scalar(octets32[i]);
+            if derived_x.len() == 32
+                && octets32
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| j != i && *other == derived_x.as_slice())
+            {
+                push((derived_x, octets32[i].to_vec()));
+            }
+        }
+    }
+    if let Ok(pair) = parse_der_pcs_key(der, depth) {
+        push(pair);
+    }
 }
 
 fn parse_raw_pcs_key_bytes(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {

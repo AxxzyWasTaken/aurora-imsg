@@ -8,8 +8,8 @@
 
 use crate::anisette::AnisetteProvider;
 use crate::ckks::{
-    decrypt_zone_records_with_tlk_uuid, extract_pcs_service_keys, PcsServiceKey, ZONE_MANATEE,
-    ZONE_PROTECTED_CLOUD_STORAGE,
+    decrypt_zone_records_with_tlk_pool, decrypt_zone_records_with_tlk_uuid,
+    extract_pcs_service_keys, PcsServiceKey, ZONE_MANATEE, ZONE_PROTECTED_CLOUD_STORAGE,
 };
 use crate::client::Client;
 use crate::cloudkit::{CloudKitClient, ViableBottle, BUNDLE_SECURITYD};
@@ -316,17 +316,22 @@ pub fn decode_ies_nskeyed_archive(raw: &[u8]) -> Result<IesCiphertext> {
             .get("$objects")
             .and_then(|v| v.as_array())
             .ok_or_else(|| IMessageError::Plist("IES NSKeyedArchive missing $objects".into()))?;
-        let root_uid = dict
+        let top_dict = dict
             .get("$top")
             .and_then(|v| v.as_dictionary())
-            .and_then(|t| t.get("root"))
+            .ok_or_else(|| IMessageError::Plist("IES NSKeyedArchive missing $top".into()))?;
+        let root = if let Some(root_uid) = top_dict
+            .get("root")
             .and_then(|v| v.as_uid())
             .map(|u| u.get() as usize)
-            .ok_or_else(|| IMessageError::Plist("IES NSKeyedArchive missing $top.root".into()))?;
-        let root = objects
-            .get(root_uid)
-            .and_then(|v| v.as_dictionary())
-            .ok_or_else(|| IMessageError::Plist("IES NSKeyedArchive root object invalid".into()))?;
+        {
+            objects
+                .get(root_uid)
+                .and_then(|v| v.as_dictionary())
+                .ok_or_else(|| IMessageError::Plist("IES NSKeyedArchive root object invalid".into()))?
+        } else {
+            top_dict
+        };
 
         let resolve_bytes = |keys: &[&str]| -> Option<Vec<u8>> {
             for &k in keys {
@@ -1567,6 +1572,7 @@ pub struct RecoveryPreflightReport {
     pub matched_device_count: usize,
     pub discovered_zones: Vec<String>,
     pub zone_stats: Vec<ZonePreflightStats>,
+    pub tlk_diagnostics: Vec<String>,
 }
 
 fn summarize_zone_records(zone_name: &str, recs: &[Record]) -> ZonePreflightStats {
@@ -1763,6 +1769,125 @@ pub fn preflight_escrow_recovery(
         .map(|(z, recs)| summarize_zone_records(z, recs))
         .collect();
 
+    let mut tlk_diagnostics = Vec::new();
+    if let Some(first_bottle) = bottles.iter().find(|b| !b.ot_bottle_bytes.is_empty()) {
+        if let Ok(ot) = OtBottle::decode(first_bottle.ot_bottle_bytes.as_slice()) {
+            let ot_peer = ot.peer_id.as_deref().unwrap_or("");
+            let peer_enc_len = ot.peer_encryption_key.as_ref().map_or(0, Vec::len);
+            let esc_enc_len = ot.escrowed_encryption_key.as_ref().map_or(0, Vec::len);
+            let peer_enc_pt = ot
+                .peer_encryption_key
+                .as_deref()
+                .and_then(crate::escrow::extract_p384_uncompressed_point);
+            let esc_enc_pt = ot
+                .escrowed_encryption_key
+                .as_deref()
+                .and_then(crate::escrow::extract_p384_uncompressed_point);
+            tlk_diagnostics.push(format!(
+                "OTBottle peer={} peerEncKey={}B(pt={}) escEncKey={}B(pt={})",
+                ot_peer,
+                peer_enc_len,
+                peer_enc_pt.is_some(),
+                esc_enc_len,
+                esc_enc_pt.is_some(),
+            ));
+
+            let mut diag_shares: Vec<(String, TlkShare)> = Vec::new();
+            match kc.fetch_recoverable_tlk_shares(anisette, ot_peer) {
+                Ok((cf_shares, cf_sks)) => {
+                    tlk_diagnostics.push(format!(
+                        "fetchRecoverableTLKShares(peer={}): {} share(s), {} synckey(s)",
+                        ot_peer,
+                        cf_shares.len(),
+                        cf_sks.len()
+                    ));
+                    for (svc, rec) in &cf_shares {
+                        if let Some(sh) = parse_tlk_share_record(rec, svc) {
+                            diag_shares.push((format!("cf:{svc}"), sh));
+                        } else {
+                            let fnames: Vec<_> = rec
+                                .record_field
+                                .iter()
+                                .filter_map(|f| f.identifier.as_ref()?.name.as_deref())
+                                .collect();
+                            tlk_diagnostics.push(format!(
+                                "  cf:{svc} parse_tlk_share_record=None fields={fnames:?}"
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    tlk_diagnostics.push(format!("fetchRecoverableTLKShares err: {e}"));
+                }
+            }
+            for (z, recs) in &fetched_zones {
+                for rec in recs {
+                    if let Some(sh) = parse_tlk_share_record(rec, z) {
+                        diag_shares.push((format!("zone:{z}"), sh));
+                    }
+                }
+            }
+
+            let mut matched_recv = 0usize;
+            for (src, sh) in &diag_shares {
+                let recv_match = sh.receiver.as_deref() == Some(ot_peer);
+                if recv_match {
+                    matched_recv += 1;
+                }
+                if recv_match && matched_recv <= 4 {
+                    let wrapped_b64 = sh.wrapped_key.as_deref().unwrap_or("");
+                    let raw_res = base64::engine::general_purpose::STANDARD.decode(wrapped_b64.trim());
+                    let raw_info = match &raw_res {
+                        Ok(raw) => {
+                            let magic: Vec<u8> = raw.iter().take(8).copied().collect();
+                            let ies_info = match decode_ies_nskeyed_archive(raw) {
+                                Ok(ies) => format!(
+                                    "ies=OK(eph={}B[0]={:#04x},ct={}B,tag={}B)",
+                                    ies.ephemeral_public_key.len(),
+                                    ies.ephemeral_public_key.first().copied().unwrap_or(0),
+                                    ies.ciphertext.len(),
+                                    ies.auth_tag.len()
+                                ),
+                                Err(e) => {
+                                    let keys_str = crate::nsarchive::expand_root(raw)
+                                        .ok()
+                                        .and_then(|v| v.as_dictionary().map(|d| d.keys().cloned().collect::<Vec<_>>()))
+                                        .map(|ks| format!(" root_keys={ks:?}"))
+                                        .unwrap_or_default();
+                                    format!("ies=ERR({e}){keys_str}")
+                                }
+                            };
+                            format!("raw={}B magic={:02x?} {ies_info}", raw.len(), magic)
+                        }
+                        Err(e) => format!("b64_err={e}"),
+                    };
+                    let pub_cmp = sh
+                        .receiver_public_encryption_key
+                        .as_deref()
+                        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok())
+                        .map(|pk_raw| {
+                            let pt = crate::escrow::extract_p384_uncompressed_point(&pk_raw);
+                            format!(
+                                "recvPub={}B matchPeer={} matchEsc={}",
+                                pk_raw.len(),
+                                pt.is_some() && pt == peer_enc_pt,
+                                pt.is_some() && pt == esc_enc_pt
+                            )
+                        })
+                        .unwrap_or_else(|| "recvPub=none".into());
+                    tlk_diagnostics.push(format!(
+                        "  [{src}] recv=MATCH {pub_cmp} {raw_info}"
+                    ));
+                }
+            }
+            tlk_diagnostics.push(format!(
+                "TLKShare summary: total={}, recv_matching_peer={}",
+                diag_shares.len(),
+                matched_recv
+            ));
+        }
+    }
+
     Ok(RecoveryPreflightReport {
         devices,
         viable_bottle_count,
@@ -1770,6 +1895,7 @@ pub fn preflight_escrow_recovery(
         matched_device_count,
         discovered_zones,
         zone_stats,
+        tlk_diagnostics,
     })
 }
 
@@ -2021,6 +2147,7 @@ pub fn recover_messages3_pcs_key_with_pet(
     // 6. Unwrap TLKShares targeting the recovered peer (fast pass on exact peer_id first).
     let mut tlks_by_zone: BTreeMap<String, Vec<(Option<String>, SivKey)>> = BTreeMap::new();
     let mut all_tlks: Vec<(Option<String>, SivKey)> = Vec::new();
+    let mut first_unwrap_err: Option<String> = None;
     let record_tlk = |tlks_by_zone: &mut BTreeMap<String, Vec<(Option<String>, SivKey)>>,
                       all_tlks: &mut Vec<(Option<String>, SivKey)>,
                       share: &TlkShare,
@@ -2044,8 +2171,13 @@ pub fn recover_messages3_pcs_key_with_pet(
         if !bottle_keys.peer_id.is_empty()
             && share.receiver.as_deref() == Some(bottle_keys.peer_id.as_str())
         {
-            if let Ok(unwrapped) = unwrap_tlk_share_full(share, &bottle_keys) {
-                record_tlk(&mut tlks_by_zone, &mut all_tlks, share, unwrapped);
+            match unwrap_tlk_share_full(share, &bottle_keys) {
+                Ok(unwrapped) => record_tlk(&mut tlks_by_zone, &mut all_tlks, share, unwrapped),
+                Err(e) => {
+                    if first_unwrap_err.is_none() {
+                        first_unwrap_err = Some(e.to_string());
+                    }
+                }
             }
         }
     }
@@ -2056,51 +2188,44 @@ pub fn recover_messages3_pcs_key_with_pet(
             {
                 continue;
             }
-            if let Ok(unwrapped) = unwrap_tlk_share_full(share, &bottle_keys) {
-                record_tlk(&mut tlks_by_zone, &mut all_tlks, share, unwrapped);
+            match unwrap_tlk_share_full(share, &bottle_keys) {
+                Ok(unwrapped) => record_tlk(&mut tlks_by_zone, &mut all_tlks, share, unwrapped),
+                Err(e) => {
+                    if first_unwrap_err.is_none() {
+                        first_unwrap_err = Some(e.to_string());
+                    }
+                }
             }
         }
     }
 
     if all_tlks.is_empty() {
+        let detail = first_unwrap_err
+            .map(|e| format!(" (first error: {e})"))
+            .unwrap_or_default();
         return Err(IMessageError::CloudKit(format!(
-            "unlocked escrow bottle for peer {}, but no CKKS TLKShare could be unwrapped across {} share(s) and {} zone(s)",
+            "unlocked escrow bottle for peer {}, but no CKKS TLKShare could be unwrapped across {} share(s) and {} zone(s){detail}",
             bottle_keys.peer_id,
             shares.len(),
             fetched_zones.len()
         )));
     }
 
-    // 7. Decrypt CKKS zones & extract PCS service private keys.
+    // 7. Decrypt CKKS zones using the full pool of recovered TLKs (handles rotated TLKs)
+    //    and extract ALL PCS service private keys.
     let mut pcs_keys: Vec<PcsServiceKey> = Vec::new();
+    let mut decrypted_item_total = 0usize;
     for (zone_name, recs) in &fetched_zones {
-        let mut decrypted_ok = false;
+        let mut zone_pool: Vec<(Option<String>, SivKey)> = Vec::new();
         if let Some(zone_tlks) = tlks_by_zone.get(zone_name) {
-            for (tlk_uid, tlk) in zone_tlks {
-                if let Ok((_hier, items)) = decrypt_zone_records_with_tlk_uuid(
-                    zone_name,
-                    recs,
-                    tlk,
-                    tlk_uid.as_deref(),
-                ) {
-                    pcs_keys.extend(extract_pcs_service_keys(&items));
-                    decrypted_ok = true;
-                    break;
-                }
-            }
+            zone_pool.extend(zone_tlks.iter().cloned());
         }
-        if !decrypted_ok {
-            for (tlk_uid, tlk) in &all_tlks {
-                if let Ok((_hier, items)) = decrypt_zone_records_with_tlk_uuid(
-                    zone_name,
-                    recs,
-                    tlk,
-                    tlk_uid.as_deref(),
-                ) {
-                    pcs_keys.extend(extract_pcs_service_keys(&items));
-                    break;
-                }
-            }
+        zone_pool.extend(all_tlks.iter().cloned());
+        let items = decrypt_zone_records_with_tlk_pool(zone_name, recs, &zone_pool);
+        decrypted_item_total += items.len();
+        pcs_keys.extend(extract_pcs_service_keys(&items));
+        for (_, k) in &mut zone_pool {
+            k.zeroize();
         }
     }
 
@@ -2113,8 +2238,60 @@ pub fn recover_messages3_pcs_key_with_pet(
         }
     }
 
-    // 8. Select & validate the Messages3 PCS service key.
-    select_and_encode_messages3_pcs_key(&pcs_keys)
+    // 8. Select & cryptographically verify the Messages3 PCS service key directly
+    //    against live `messageManateeZone` `protectionInfo` when reachable so rotated
+    //    keys or multi-key PCSIdentity blobs pick the exact active decryption key.
+    let live_msg_zone_pi: Option<Vec<u8>> = client
+        .cloudkit_messages_client()
+        .ok()
+        .and_then(|mut msg_ck| {
+            let msg_ani = anisette.get_data().ok()?;
+            msg_ck.ck_app_init(&mme_auth_token, &msg_ani).ok()?;
+            let owner = msg_ck.owner_id();
+            let zone = msg_ck
+                .fetch_zone(anisette, crate::cloud_records::MESSAGE_MANATEE_ZONE, &owner)
+                .ok()?;
+            zone.protection_info.and_then(|p| p.protection_info)
+        });
+
+    if let Some(ref zone_pi) = live_msg_zone_pi {
+        let mut prioritized: Vec<&PcsServiceKey> = Vec::with_capacity(pcs_keys.len());
+        for k in &pcs_keys {
+            let lower = k.service_name.to_ascii_lowercase();
+            if k.service_id == Some(PCS_SERVICE_MESSAGES3)
+                || lower.contains("imessage")
+                || lower.contains("messages3")
+                || lower.contains("messages")
+            {
+                prioritized.push(k);
+            }
+        }
+        for k in &pcs_keys {
+            if !prioritized.iter().any(|p| std::ptr::eq(*p, k)) {
+                prioritized.push(k);
+            }
+        }
+        for cand in prioritized {
+            if crate::pcs_zone::unwrap_zone(zone_pi, &cand.private_scalar).is_ok() {
+                if let Ok(canonical) = encode_validated_pcs_key(&cand.raw_v_data) {
+                    return Ok(canonical);
+                }
+            }
+        }
+    }
+
+    select_and_encode_messages3_pcs_key(&pcs_keys).map_err(|e| {
+        let svc_ids: Vec<String> = pcs_keys
+            .iter()
+            .take(12)
+            .map(|k| format!("{}:{:?}", k.service_name, k.service_id))
+            .collect();
+        IMessageError::CloudKit(format!(
+            "{e} (decrypted {decrypted_item_total} CKKS item(s), {} candidate PCS key(s), live_zone_pi={}, sample={svc_ids:?})",
+            pcs_keys.len(),
+            live_msg_zone_pi.is_some()
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -2149,6 +2326,104 @@ mod tests {
 
         // Wrong receiver key fails GCM authentication
         assert!(ies_decrypt_p384(&[0x99u8; 48], &ies).is_err());
+    }
+
+    #[test]
+    fn p384_ies_decrypt_matches_python_cryptography_vector() {
+        let decode_hex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let priv_scalar = [0x22u8; 48];
+        let eph_pub = decode_hex("04b34b8c0631557021dd5da7964b0f645443a969a1af9e0e33c1ebd1e9123d329ed7f07b9e37d6b24997351da3656de532be1d328e70005c0e759f93320dbbcc0b64c0c6d5d7c2122fa3649f20eef05795c070247bc87d81aedba6b03cf244ddd3");
+        let ct = decode_hex("171112616a9cd3157285c7108fc9aecfd3cb8ab7766b9352b885e7fd3d29dcce200c9bf04d66a7d9d8022611a6942e4a2f3026ba9f9182ced431a31e82510ba8");
+        let tag = decode_hex("2074d3e82a3fbbfca5b30651aabef2a6");
+        let ies = IesCiphertext {
+            ephemeral_public_key: eph_pub,
+            ciphertext: ct,
+            auth_tag: tag,
+        };
+        let pt = ies_decrypt_p384(&priv_scalar, &ies).unwrap();
+        assert_eq!(
+            pt,
+            b"hello-tlk-test-vector-64-bytes-0123456789abcdef0123456789abcdef!"
+        );
+    }
+
+    #[test]
+    fn decode_ies_nskeyed_archive_handles_rootless_top_and_sf_trailing_bytes() {
+        let priv_scalar = [0x44u8; 48];
+        let pub_key = p384::public_from_scalar(&priv_scalar);
+        let pt = b"rootless-top-cuttlefish-serialized-key-payload!";
+        let ies = ies_encrypt_p384(&pub_key, pt).unwrap();
+
+        // Append Apple SecurityFoundation's trailing 97 + 16 = 113 bytes to SFCiphertext.
+        let mut sf_ct = ies.ciphertext.clone();
+        sf_ct.extend_from_slice(&[0xABu8; 97 + 16]);
+
+        // Build an NSKeyedArchive matching live Apple CKKS TlkShare.wrappedkey where
+        // `$top` directly maps SFIESCiphertext keys (no `$top.root`).
+        let objects = vec![
+            plist::Value::String("$null".into()),
+            plist::Value::Data(ies.ephemeral_public_key.clone()),
+            plist::Value::Data(sf_ct),
+            plist::Value::Data(ies.auth_tag.clone()),
+        ];
+        let mut top = plist::Dictionary::new();
+        top.insert(
+            "SFEphemeralSenderPublicKeyExternaRepresentation".into(),
+            plist::Value::Uid(plist::Uid::new(1)),
+        );
+        top.insert("SFCiphertext".into(), plist::Value::Uid(plist::Uid::new(2)));
+        top.insert(
+            "SFIESAuthenticationCode".into(),
+            plist::Value::Uid(plist::Uid::new(3)),
+        );
+        let mut archive = plist::Dictionary::new();
+        archive.insert("$archiver".into(), plist::Value::String("NSKeyedArchiver".into()));
+        archive.insert("$objects".into(), plist::Value::Array(objects));
+        archive.insert("$top".into(), plist::Value::Dictionary(top));
+        archive.insert("$version".into(), plist::Value::Integer(100_000.into()));
+
+        let mut raw = Vec::new();
+        plist::to_writer_binary(&mut raw, &plist::Value::Dictionary(archive)).unwrap();
+
+        let decoded = decode_ies_nskeyed_archive(&raw).unwrap();
+        assert_eq!(decoded.ephemeral_public_key, ies.ephemeral_public_key);
+        assert_eq!(decoded.auth_tag, ies.auth_tag);
+        let decrypted = ies_decrypt_p384(&priv_scalar, &decoded).unwrap();
+        assert_eq!(decrypted, pt);
+    }
+
+    #[test]
+    fn parse_all_pcs_private_keys_extracts_both_keys_from_0x62_pcs_identity() {
+        let sign_d = [0x11u8; 32];
+        let enc_d = [0x22u8; 32];
+        let mk_raw96 = |d: &[u8; 32]| -> Vec<u8> {
+            let uncomp = crate::p256::public_from_scalar(d);
+            let mut out = Vec::with_capacity(96);
+            out.extend_from_slice(&uncomp[1..65]);
+            out.extend_from_slice(d);
+            out
+        };
+        let mut inner = Vec::new();
+        // Two OCTET STRINGs (96B each) wrapped inside an APPLICATION [2] CONSTRUCTED (0x62)
+        for key96 in [mk_raw96(&sign_d), mk_raw96(&enc_d)] {
+            inner.push(0x04);
+            inner.push(key96.len() as u8);
+            inner.extend_from_slice(&key96);
+        }
+        let mut app62 = vec![0x62, 0x81, inner.len() as u8];
+        app62.extend_from_slice(&inner);
+
+        let all = crate::pcs_zone::parse_all_pcs_private_keys(&app62);
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|(_, d)| d.as_slice() == sign_d));
+        assert!(all.iter().any(|(_, d)| d.as_slice() == enc_d));
+        let first = crate::pcs_zone::parse_pcs_private_key(&app62).unwrap();
+        assert_eq!(first.1.as_slice(), sign_d);
     }
 
     #[test]

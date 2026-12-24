@@ -76,17 +76,26 @@ pub fn expand_root(archive_bytes: &[u8]) -> Result<plist::Value> {
         .and_then(plist::Value::as_dictionary)
         .ok_or_else(|| IMessageError::Plist("NSKeyedArchiver missing $top dict".into()))?;
 
-    let root_val = top
-        .get("root")
-        .or_else(|| top.values().next())
-        .ok_or_else(|| IMessageError::Plist("NSKeyedArchiver $top is empty".into()))?;
-
     let mut ctx = ExpandCtx {
         objects,
         visiting: HashSet::new(),
         nodes_visited: 0,
     };
-    ctx.expand_value(root_val, 0)
+    if let Some(root_val) = top.get("root") {
+        return ctx.expand_value(root_val, 0);
+    }
+    if top.is_empty() {
+        return Err(IMessageError::Plist("NSKeyedArchiver $top is empty".into()));
+    }
+    // Apple SecurityFoundation (e.g. SFIESCiphertext in CKKS TlkShare.wrappedkey)
+    // stores the archived object's fields directly in `$top` without a `"root"` key.
+    let mut expanded_top = plist::Dictionary::new();
+    for (k, v) in top {
+        if !ctx.is_null_uid(v) {
+            expanded_top.insert(k.clone(), ctx.expand_value(v, 0)?);
+        }
+    }
+    Ok(plist::Value::Dictionary(expanded_top))
 }
 
 struct ExpandCtx<'a> {

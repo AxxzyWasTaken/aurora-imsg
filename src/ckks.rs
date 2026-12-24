@@ -401,7 +401,7 @@ pub fn record_to_enc_item(record: &Record) -> Result<EncItem> {
         pcspublicidentity: field_bytes(record, "pcspublicidentity"),
         parent_key_id,
         wrappedkey,
-        encver: field_i64(record, "encver").unwrap_or(1),
+        encver: field_i64(record, "encver").unwrap_or(2),
         aad_fields,
     })
 }
@@ -495,12 +495,125 @@ pub fn decrypt_zone_records_with_tlk_uuid(
     Ok((hierarchy, decrypted))
 }
 
+/// Unwrap ALL `classA`/`classC` protection-class keys in `records` matching ANY
+/// TLK in `tlks_by_uuid` (or self-verifying against `tlk_candidates`) and
+/// decrypt every `item` record present in the zone.
+///
+/// Handles rotated TLKs in the same zone without stopping at the first TLK.
+pub fn decrypt_zone_records_with_tlk_pool(
+    zone_name: &str,
+    records: &[Record],
+    tlk_pool: &[(Option<String>, SivKey)],
+) -> Vec<DecryptedKeychainItem> {
+    let mut sync_keys = Vec::new();
+    let mut item_records = Vec::new();
+    for rec in records {
+        match record_type_name(rec) {
+            "synckey" => sync_keys.push(rec),
+            "item" => item_records.push(rec),
+            _ => {
+                if record_field(rec, "class").is_some() && record_field(rec, "wrappedkey").is_some()
+                {
+                    sync_keys.push(rec);
+                } else if record_field(rec, "data").is_some()
+                    && record_field(rec, "parentkeyref").is_some()
+                {
+                    item_records.push(rec);
+                }
+            }
+        }
+    }
+
+    let mut parsed_sks = Vec::new();
+    for rec in sync_keys {
+        if let Ok(sk) = parse_sync_key_record(rec) {
+            parsed_sks.push(sk);
+        }
+    }
+
+    // Build uuid -> TLK map from both explicit CuttlefishSerializedKey UUIDs and
+    // self-wrapped `class == "tlk"` synckeys verified against every candidate TLK.
+    let mut verified_tlks: BTreeMap<String, SivKey> = BTreeMap::new();
+    for (uid_opt, tlk) in tlk_pool {
+        if let Some(uid) = uid_opt.as_deref().filter(|s| !s.is_empty()) {
+            verified_tlks.entry(uid.to_string()).or_insert_with(|| tlk.clone());
+        }
+    }
+    for sk in parsed_sks.iter().filter(|sk| sk.key_class == CkksKeyClass::Tlk) {
+        if verified_tlks.contains_key(&sk.uuid) {
+            continue;
+        }
+        for (_, candidate) in tlk_pool {
+            if verify_self_wrapped_tlk(&sk.wrapped_key, candidate).is_ok() {
+                verified_tlks.insert(sk.uuid.clone(), candidate.clone());
+                break;
+            }
+        }
+    }
+
+    // Unwrap every classA/classC synckey whose parent TLK we hold (and try pool fallback
+    // if parentkeyref is missing or rotated).
+    let mut class_keys: BTreeMap<String, SivKey> = BTreeMap::new();
+    for sk in &parsed_sks {
+        if sk.key_class == CkksKeyClass::Tlk {
+            continue;
+        }
+        if let Some(parent) = sk.parent_key_uuid.as_deref() {
+            if let Some(tlk) = verified_tlks.get(parent) {
+                if let Ok(key) = unwrap_ckks_key(tlk, &sk.wrapped_key) {
+                    class_keys.insert(sk.uuid.clone(), key);
+                    continue;
+                }
+            }
+        }
+        for (_, candidate) in tlk_pool {
+            if let Ok(key) = unwrap_ckks_key(candidate, &sk.wrapped_key) {
+                class_keys.insert(sk.uuid.clone(), key);
+                break;
+            }
+        }
+    }
+    // Include TLKs themselves as fallback parent keys.
+    for (uid, tlk) in &verified_tlks {
+        class_keys.entry(uid.clone()).or_insert_with(|| tlk.clone());
+    }
+
+    if class_keys.is_empty() {
+        return Vec::new();
+    }
+
+    let hierarchy = CkksKeyHierarchy {
+        zone_name: zone_name.to_string(),
+        tlk_uuid: verified_tlks.keys().next().cloned().unwrap_or_default(),
+        tlk: verified_tlks
+            .values()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| tlk_pool[0].1.clone()),
+        class_a_uuid: None,
+        class_a: None,
+        class_c_uuid: None,
+        class_c: None,
+        class_keys,
+    };
+
+    let mut decrypted = Vec::new();
+    for item in item_records {
+        match decrypt_ckks_item(item, &hierarchy) {
+            Ok(dec) => decrypted.push(dec),
+            Err(e) => log::debug!("CKKS zone {zone_name}: skipped item: {e}"),
+        }
+    }
+    decrypted
+}
+
 /// Extract Protected Cloud Storage service private keys (`PCS iMessage - *`,
 /// `PCS Photos - *`, etc.) from decrypted CKKS items.
 pub fn extract_pcs_service_keys(items: &[DecryptedKeychainItem]) -> Vec<PcsServiceKey> {
     let mut out = Vec::new();
     for item in items {
         let is_pcs = item.pcs_service.is_some()
+            || item.zone_name == ZONE_PROTECTED_CLOUD_STORAGE
             || item
                 .access_group
                 .as_deref()
@@ -521,21 +634,34 @@ pub fn extract_pcs_service_keys(items: &[DecryptedKeychainItem]) -> Vec<PcsServi
         let Some(v_data) = item.v_data.as_deref() else {
             continue;
         };
-        let Ok((public_x, private_scalar)) = crate::pcs_zone::parse_pcs_private_key(v_data) else {
+        let parsed_keys = crate::pcs_zone::parse_all_pcs_private_keys(v_data);
+        if parsed_keys.is_empty() {
             continue;
-        };
+        }
         let service_name = item
             .label
             .clone()
             .or_else(|| item.service.clone())
             .unwrap_or_else(|| format!("PCS-service-{}", item.pcs_service.unwrap_or(-1)));
-        out.push(PcsServiceKey {
-            service_name,
-            service_id: item.pcs_service,
-            public_x,
-            private_scalar,
-            raw_v_data: v_data.to_vec(),
-        });
+        for (public_x, private_scalar) in parsed_keys {
+            let mut canonical = Vec::with_capacity(96);
+            let pub_uncompressed = crate::p256::public_from_scalar(&private_scalar);
+            let raw_v_data = if pub_uncompressed.len() == 65 && pub_uncompressed[0] == 0x04 {
+                canonical.extend_from_slice(&pub_uncompressed[1..33]);
+                canonical.extend_from_slice(&pub_uncompressed[33..65]);
+                canonical.extend_from_slice(&private_scalar);
+                canonical
+            } else {
+                v_data.to_vec()
+            };
+            out.push(PcsServiceKey {
+                service_name: service_name.clone(),
+                service_id: item.pcs_service,
+                public_x,
+                private_scalar,
+                raw_v_data,
+            });
+        }
     }
     out
 }

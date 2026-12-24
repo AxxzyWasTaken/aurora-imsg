@@ -2104,6 +2104,9 @@ fn cmd_recover_pcs(
                 );
             }
         }
+        for line in &report.tlk_diagnostics {
+            println!("  [TLK] {line}");
+        }
         return Ok(());
     }
 
