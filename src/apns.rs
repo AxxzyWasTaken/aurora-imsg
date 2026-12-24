@@ -2174,7 +2174,7 @@ pub fn pack_encode_attr(
         PackedKey::FieldId(id) => {
             let kb = [*id];
             if let Some(kidx) = cache.find_key(&kb) {
-                write_tagged(5, val_flags | 0x20, kidx, out);
+                write_tagged(4, val_flags | 0x20, kidx, out);
             } else {
                 write_tagged(4, val_flags | 0x10, 0, out); // len - 1 = 0 => len = 1
                 out.push(*id);
@@ -2187,7 +2187,7 @@ pub fn pack_encode_attr(
         }
         PackedKey::Bytes(kb) => {
             if let Some(kidx) = cache.find_key(kb) {
-                write_tagged(5, val_flags | 0x20, kidx, out);
+                write_tagged(4, val_flags | 0x20, kidx, out);
             } else {
                 write_tagged(4, val_flags | 0x10, kb.len() - 1, out);
                 out.extend_from_slice(kb);
@@ -2348,26 +2348,43 @@ pub fn pack_decode_attr(
         .ok_or_else(|| IMessageError::Apns("truncated packed attr tag".into()))?;
     *input = rest;
 
-    // Decode key according to bits 5..4 (`0x20` = kcache ref, `0x10` = literal, `0x00` = inline 4-bit ID).
-    let key = if tag & 0x20 != 0 {
-        let idx = read_tagged(5, tag, input)?;
-        PackedKey::Bytes(cache.get_key(idx)?)
-    } else if tag & 0x10 != 0 {
-        let len = read_tagged(4, tag, input)?
-            .checked_add(1)
-            .ok_or_else(|| IMessageError::Apns("packed key length overflow".into()))?;
-        if len > input.len() {
-            return Err(IMessageError::Apns(format!(
-                "packed key len {len} exceeds remaining {}",
-                input.len()
-            )));
+    // Decode key according to bits 5..4 (`0x20` = 4-bit kcache ref, `0x10` = literal key + insert,
+    // `0x30` = literal key without kcache insert, `0x00` = inline 4-bit field ID).
+    let key = match tag & 0x30 {
+        0x20 => {
+            let idx = read_tagged(4, tag, input)?;
+            PackedKey::Bytes(cache.get_key(idx)?)
         }
-        let kb = input[..len].to_vec();
-        *input = &input[len..];
-        cache.push_key(kb.clone());
-        PackedKey::Bytes(kb)
-    } else {
-        PackedKey::FieldId(tag & 0x0F)
+        0x10 => {
+            let len = read_tagged(4, tag, input)?
+                .checked_add(1)
+                .ok_or_else(|| IMessageError::Apns("packed key length overflow".into()))?;
+            if len > input.len() {
+                return Err(IMessageError::Apns(format!(
+                    "packed key len {len} exceeds remaining {}",
+                    input.len()
+                )));
+            }
+            let kb = input[..len].to_vec();
+            *input = &input[len..];
+            cache.push_key(kb.clone());
+            PackedKey::Bytes(kb)
+        }
+        0x30 => {
+            let len = read_tagged(4, tag, input)?
+                .checked_add(1)
+                .ok_or_else(|| IMessageError::Apns("packed key length overflow".into()))?;
+            if len > input.len() {
+                return Err(IMessageError::Apns(format!(
+                    "packed uncached key len {len} exceeds remaining {}",
+                    input.len()
+                )));
+            }
+            let kb = input[..len].to_vec();
+            *input = &input[len..];
+            PackedKey::Bytes(kb)
+        }
+        _ => PackedKey::FieldId(tag & 0x0F),
     };
 
     // Decode value according to bits 7..6 (`0x80` = vcache ref, `0x40` = cache literal).
@@ -3005,6 +3022,7 @@ pub struct Courier {
     recv_cache: RecvCache,
     next_id: u32,
     enabled_topics: Vec<String>,
+    poisoned: bool,
 }
 
 impl Courier {
@@ -3031,6 +3049,7 @@ impl Courier {
                 "com.apple.madrid".to_owned(),
                 "com.apple.private.ids".to_owned(),
             ],
+            poisoned: false,
         }
     }
 
@@ -3123,6 +3142,7 @@ impl Courier {
             recv_cache: RecvCache::new(recv_lim),
             next_id,
             enabled_topics: Vec::new(),
+            poisoned: false,
         };
 
         // 0x07 Connect -> 0x08 ConnectAck
@@ -3206,6 +3226,11 @@ impl Courier {
 
     /// Write pre-encoded packet bytes directly to the TLS stream and flush.
     pub fn send_raw_packet(&mut self, wire: &[u8]) -> Result<()> {
+        if self.poisoned {
+            return Err(IMessageError::Network(
+                "APNs courier stream desynced; reconnect required".into(),
+            ));
+        }
         self.stream
             .write_all(wire)
             .map_err(|e| IMessageError::Network(format!("courier write: {e}")))?;
@@ -3440,23 +3465,44 @@ impl Courier {
 
     /// Read and decode one `apns-pack-v1` packet from the courier stream.
     pub fn read_packet(&mut self) -> Result<Packet> {
+        if self.poisoned {
+            return Err(IMessageError::Network(
+                "APNs courier stream desynced; reconnect required".into(),
+            ));
+        }
         let mut cmd_buf = [0u8; 1];
         self.stream.read_exact(&mut cmd_buf)?;
         let command = cmd_buf[0];
-        let body_len = read_body_len_from_reader(&mut self.stream)?;
+        let body_len = match read_body_len_from_reader(&mut self.stream) {
+            Ok(n) => n,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(e);
+            }
+        };
         let mut body = vec![0u8; body_len];
         if body_len > 0 {
-            self.stream.read_exact(&mut body)?;
+            if let Err(e) = self.stream.read_exact(&mut body) {
+                self.poisoned = true;
+                return Err(IMessageError::Io(e));
+            }
         }
         let mut cursor = body.as_slice();
         let mut attrs = Vec::new();
         while !cursor.is_empty() {
             if attrs.len() >= MAX_PACK_CONTAINER_ENTRIES {
+                self.poisoned = true;
                 return Err(IMessageError::Apns(
                     "incoming packet attribute count exceeds limit".into(),
                 ));
             }
-            attrs.push(pack_decode_attr(&mut cursor, &mut self.recv_cache, 0)?);
+            match pack_decode_attr(&mut cursor, &mut self.recv_cache, 0) {
+                Ok(a) => attrs.push(a),
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            }
         }
         Ok(Packet { command, attrs })
     }
@@ -3464,6 +3510,11 @@ impl Courier {
     /// Read one packet with a bounded read timeout. Returns `Ok(None)` when the
     /// read times out cleanly before any packet header byte arrives.
     pub fn read_packet_timeout(&mut self, timeout: Duration) -> Result<Option<Packet>> {
+        if self.poisoned {
+            return Err(IMessageError::Network(
+                "APNs courier stream desynced; reconnect required".into(),
+            ));
+        }
         self.set_read_timeout(Some(timeout))?;
         let mut cmd_buf = [0u8; 1];
         match self.stream.read(&mut cmd_buf) {
@@ -3472,20 +3523,36 @@ impl Courier {
                 // Header byte arrived; give full body a generous read timeout so we never split a frame.
                 let _ = self.set_read_timeout(Some(timeout.max(Duration::from_secs(10))));
                 let command = cmd_buf[0];
-                let body_len = read_body_len_from_reader(&mut self.stream)?;
+                let body_len = match read_body_len_from_reader(&mut self.stream) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.poisoned = true;
+                        return Err(e);
+                    }
+                };
                 let mut body = vec![0u8; body_len];
                 if body_len > 0 {
-                    self.stream.read_exact(&mut body)?;
+                    if let Err(e) = self.stream.read_exact(&mut body) {
+                        self.poisoned = true;
+                        return Err(IMessageError::Io(e));
+                    }
                 }
                 let mut cursor = body.as_slice();
                 let mut attrs = Vec::new();
                 while !cursor.is_empty() {
                     if attrs.len() >= MAX_PACK_CONTAINER_ENTRIES {
+                        self.poisoned = true;
                         return Err(IMessageError::Apns(
                             "incoming packet attribute count exceeds limit".into(),
                         ));
                     }
-                    attrs.push(pack_decode_attr(&mut cursor, &mut self.recv_cache, 0)?);
+                    match pack_decode_attr(&mut cursor, &mut self.recv_cache, 0) {
+                        Ok(a) => attrs.push(a),
+                        Err(e) => {
+                            self.poisoned = true;
+                            return Err(e);
+                        }
+                    }
                 }
                 Ok(Some(Packet { command, attrs }))
             }
@@ -4060,5 +4127,51 @@ mod tests {
         let d = parsed.as_dictionary().unwrap();
         assert_eq!(d.get("c").and_then(plist::Value::as_signed_integer), Some(97));
         assert_eq!(d.get("hs").and_then(plist::Value::as_signed_integer), Some(200));
+    }
+
+    #[test]
+    fn packed_kcache_4bit_ref_handles_index_15_and_above() {
+        let mut sc = SendCache::new(64);
+        let mut rc = RecvCache::new(64);
+
+        // Push 20 distinct keys into kcache.
+        let mut init_attrs = Vec::new();
+        for i in 0..20usize {
+            init_attrs.push((
+                PackedKey::Bytes(format!("key_{i:02}").into_bytes()),
+                PackedValue::Int(i as i64),
+            ));
+        }
+        let wire1 = pack_encode_with_cache(CMD_MESSAGE, &init_attrs, &mut sc);
+        let pkt1 = pack_decode_packet(&wire1, &mut rc).unwrap();
+        assert_eq!(pkt1.attrs.len(), 20);
+
+        // Now reference key index 15 ("key_04"), index 16 ("key_03"), and index 19 ("key_00")
+        // with a 126-byte Data payload (0x3F 0x3F) right after index 15 (0x2F 0x00) — the exact
+        // sequence that previously triggered "packed kcache index 94 out of range" under 5-bit decode.
+        let payload_126 = vec![0x42u8; 126];
+        let attrs2 = vec![
+            (
+                PackedKey::Bytes(b"key_04".to_vec()),
+                PackedValue::Bytes(payload_126.clone()),
+            ),
+            (
+                PackedKey::Bytes(b"key_03".to_vec()),
+                PackedValue::String("idx16".into()),
+            ),
+            (
+                PackedKey::Bytes(b"key_00".to_vec()),
+                PackedValue::Int(19),
+            ),
+        ];
+        let wire2 = pack_encode_with_cache(CMD_MESSAGE, &attrs2, &mut sc);
+        let pkt2 = pack_decode_packet(&wire2, &mut rc).unwrap();
+        assert_eq!(pkt2.attrs.len(), 3);
+        assert_eq!(pkt2.attrs[0].0, PackedKey::Bytes(b"key_04".to_vec()));
+        assert_eq!(pkt2.attrs[0].1, PackedValue::Bytes(payload_126));
+        assert_eq!(pkt2.attrs[1].0, PackedKey::Bytes(b"key_03".to_vec()));
+        assert_eq!(pkt2.attrs[1].1, PackedValue::String("idx16".into()));
+        assert_eq!(pkt2.attrs[2].0, PackedKey::Bytes(b"key_00".to_vec()));
+        assert_eq!(pkt2.attrs[2].1, PackedValue::Int(19));
     }
 }
