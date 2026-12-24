@@ -11,7 +11,7 @@ use aes_siv::siv::CmacSiv;
 use aes_siv::KeyInit;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
-use sha2::Sha256;
+use sha2::{Sha256, Sha384};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -263,6 +263,48 @@ pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out_len: usize) -> Resu
         counter = counter
             .checked_add(1)
             .ok_or_else(|| IMessageError::Crypto("HKDF counter overflow".into()))?;
+    }
+    prk.zeroize();
+    prev.zeroize();
+    okm.truncate(out_len);
+    Ok(okm)
+}
+
+/// HKDF-SHA384 (RFC 5869) extract-and-expand helper used for Apple Octagon
+/// `OTBottle` symmetric key derivation (`info = "Escrow Symmetric Key"`,
+/// `salt = UTF8(adsid)`).
+pub fn hkdf_sha384(salt: &[u8], ikm: &[u8], info: &[u8], out_len: usize) -> Result<Vec<u8>> {
+    if out_len == 0 || out_len > 255 * 48 {
+        return Err(IMessageError::Crypto(format!(
+            "invalid HKDF-SHA384 output length: {out_len}"
+        )));
+    }
+    let effective_salt = if salt.is_empty() {
+        &[0u8; 48][..]
+    } else {
+        salt
+    };
+    let mut extract = <Hmac<Sha384> as Mac>::new_from_slice(effective_salt)
+        .map_err(|e| IMessageError::Crypto(format!("HKDF-SHA384 extract init: {e}")))?;
+    extract.update(ikm);
+    let mut prk = extract.finalize().into_bytes();
+
+    let mut okm = Vec::with_capacity(out_len);
+    let mut prev = Vec::<u8>::new();
+    let mut counter = 1u8;
+    while okm.len() < out_len {
+        let mut expand = <Hmac<Sha384> as Mac>::new_from_slice(&prk)
+            .map_err(|e| IMessageError::Crypto(format!("HKDF-SHA384 expand init: {e}")))?;
+        expand.update(&prev);
+        expand.update(info);
+        expand.update(&[counter]);
+        let block = expand.finalize().into_bytes();
+        prev.clear();
+        prev.extend_from_slice(&block);
+        okm.extend_from_slice(&block);
+        counter = counter
+            .checked_add(1)
+            .ok_or_else(|| IMessageError::Crypto("HKDF-SHA384 counter overflow".into()))?;
     }
     prk.zeroize();
     prev.zeroize();

@@ -1961,28 +1961,16 @@ fn ensure_mme_client(dir: &Path) -> Result<(Client, Box<dyn AnisetteProvider>, S
 }
 
 fn format_escrow_device_line(idx: usize, dev: &imsg::keychain_recovery::EscrowDeviceInfo) -> String {
-    let name = dev
-        .device_name
-        .as_deref()
-        .unwrap_or("iCloud Keychain Escrow Record");
-    let passcode_desc = match (dev.numeric_passcode, dev.passcode_length) {
-        (Some(true), Some(len)) => format!("{len}-digit numeric passcode"),
-        (Some(true), None) => "numeric passcode".to_string(),
-        (Some(false), Some(len)) => format!("{len}-char alphanumeric/recovery secret"),
-        (Some(false), None) => "alphanumeric passcode / recovery key".to_string(),
-        (None, Some(len)) => format!("{len}-char passcode"),
-        (None, None) => "passcode or recovery key".to_string(),
-    };
+    let label = dev.display_label();
     let attempts = match dev.remaining_attempts {
         Some(n) => format!("{n} attempt(s) left"),
         None => "attempts unknown".to_string(),
     };
     format!(
-        "  {}) {} [id={}] — {}, {} (silent={})",
+        "  {}) {} [id={}] — {} (silent={})",
         idx + 1,
-        name,
+        label,
         dev.record_id,
-        passcode_desc,
         attempts,
         dev.silent_attempt_allowed
     )

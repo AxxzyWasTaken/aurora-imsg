@@ -17,9 +17,10 @@ use crate::cloudkit_proto::{
     CuttlefishSerializedKey, DirectPcsIdentityFetchResponse, OtBottle, Record, TlkShare,
 };
 use crate::error::{IMessageError, Result};
-use crate::escrow::{decrypt_ot_bottle, RecoveredBottleKeys};
+use crate::escrow::{decrypt_ot_bottle_with_adsid, RecoveredBottleKeys};
 use crate::escrow_client::{
     EscrowProxyClient, EscrowRecordSummary, EscrowRequestHeaders, DEFAULT_PCS_ESCROW_LABEL,
+    ICDP_RECORD_LABEL_PREFIX, LEGACY_STINGRAY_ESCROW_LABEL,
 };
 use crate::keychain::{SivKey, AES256_SIV_KEY_LEN};
 use crate::p384;
@@ -463,89 +464,163 @@ pub struct EscrowDeviceInfo {
 
 impl EscrowDeviceInfo {
     /// Extract human-friendly device & passcode metadata from a `GETRECORDS` [`EscrowRecordSummary`].
+    ///
+    /// Inspects Apple's `ClientMetadata` (and legacy/flat aliases) without ever
+    /// exposing serial numbers, MIDs, or credentials.
     pub fn from_record_summary(rec: &EscrowRecordSummary) -> Self {
         let meta = &rec.metadata;
-        let client_meta_owned = extract_nested_dict(meta, "client_metadata")
+        let client_meta_owned = extract_nested_dict(meta, "ClientMetadata")
+            .or_else(|| extract_nested_dict(meta, "client_metadata"))
             .or_else(|| extract_nested_dict(meta, "clientMetadata"))
             .or_else(|| extract_nested_dict(meta, "SecureBackupClientMetadata"));
         let client_meta = client_meta_owned.as_ref();
 
-        let device_name = first_nonempty_str(
-            meta,
-            &[
-                "device_name",
-                "deviceName",
-                "SecureBackupDeviceName",
-                "com.apple.securebackup.record.device_name",
-                "device_model_name",
-                "deviceModelName",
-                "device_model",
-                "deviceModel",
-                "device_platform",
-            ],
-        )
-        .or_else(|| {
-            client_meta.and_then(|cm| {
+        let is_legacy_pcs = rec.label == LEGACY_STINGRAY_ESCROW_LABEL
+            || rec.label == "com.apple.protectedcloudstorage.record.double";
+
+        let raw_name = client_meta
+            .and_then(|cm| {
                 first_nonempty_str(
                     cm,
                     &[
                         "device_name",
                         "deviceName",
-                        "device_model_name",
-                        "deviceModelName",
-                        "device_model",
-                        "deviceModel",
-                        "device_platform",
+                        "SecureBackupDeviceName",
                     ],
                 )
             })
-        });
+            .or_else(|| {
+                first_nonempty_str(
+                    meta,
+                    &[
+                        "device_name",
+                        "deviceName",
+                        "SecureBackupDeviceName",
+                        "com.apple.securebackup.record.device_name",
+                    ],
+                )
+            });
 
-        let explicit_numeric = first_bool(
-            meta,
-            &[
-                "SecureBackupUsesNumericPassphrase",
-                "UsesNumericPassphrase",
-                "usesNumericPassphrase",
-                "numeric_passcode",
-                "com.apple.securebackup.uses_numeric_passphrase",
-            ],
-        )
-        .or_else(|| {
-            client_meta.and_then(|cm| {
+        let model_version = client_meta
+            .and_then(|cm| {
+                first_nonempty_str(
+                    cm,
+                    &[
+                        "device_model_version",
+                        "deviceModelVersion",
+                        "device_model_name",
+                        "deviceModelName",
+                    ],
+                )
+            })
+            .or_else(|| {
+                first_nonempty_str(
+                    meta,
+                    &[
+                        "device_model_version",
+                        "deviceModelVersion",
+                        "device_model_name",
+                        "deviceModelName",
+                    ],
+                )
+            });
+
+        let model_id = client_meta
+            .and_then(|cm| {
+                first_nonempty_str(cm, &["device_model", "deviceModel", "ProductType", "model"])
+            })
+            .or_else(|| {
+                first_nonempty_str(meta, &["device_model", "deviceModel", "ProductType", "model"])
+            });
+
+        let model_class = client_meta
+            .and_then(|cm| first_nonempty_str(cm, &["device_model_class", "deviceModelClass"]))
+            .or_else(|| first_nonempty_str(meta, &["device_model_class", "deviceModelClass"]));
+
+        let platform_label = client_meta
+            .and_then(|cm| extract_platform_label(cm))
+            .or_else(|| extract_platform_label(meta));
+
+        let escrow_date = extract_escrow_short_date(meta, client_meta);
+
+        let friendly_model = model_version
+            .clone()
+            .or_else(|| {
+                model_id
+                    .as_deref()
+                    .and_then(friendly_apple_model_name)
+                    .map(str::to_owned)
+            })
+            .or_else(|| model_class.clone())
+            .or_else(|| model_id.clone())
+            .or_else(|| platform_label.map(str::to_owned));
+
+        let device_name = if is_legacy_pcs {
+            Some("Legacy iCloud Keychain".to_string())
+        } else {
+            match (raw_name, friendly_model, escrow_date) {
+                (Some(name), Some(model), _) if is_generic_device_name(&name) && model.len() > name.len() => {
+                    Some(model)
+                }
+                (Some(name), _, _) => Some(name),
+                (None, Some(model), Some(date)) => Some(format!("{model} ({date})")),
+                (None, Some(model), None) => Some(model),
+                (None, None, Some(date)) => Some(format!("Apple Device ({date})")),
+                (None, None, None) => None,
+            }
+        };
+
+        let explicit_numeric = client_meta
+            .and_then(|cm| {
                 first_bool(
                     cm,
                     &[
                         "SecureBackupUsesNumericPassphrase",
+                        "secure_backup_uses_numeric_passphrase",
                         "UsesNumericPassphrase",
                         "usesNumericPassphrase",
                         "numeric_passcode",
                     ],
                 )
             })
-        });
+            .or_else(|| {
+                first_bool(
+                    meta,
+                    &[
+                        "SecureBackupUsesNumericPassphrase",
+                        "secure_backup_uses_numeric_passphrase",
+                        "UsesNumericPassphrase",
+                        "usesNumericPassphrase",
+                        "numeric_passcode",
+                        "com.apple.securebackup.uses_numeric_passphrase",
+                    ],
+                )
+            });
 
-        let uses_complex = first_bool(
-            meta,
-            &[
-                "SecureBackupUsesComplexPassphrase",
-                "UsesComplexPassphrase",
-                "usesComplexPassphrase",
-                "com.apple.securebackup.uses_complex_passphrase",
-            ],
-        )
-        .or_else(|| {
-            client_meta.and_then(|cm| {
+        let uses_complex = client_meta
+            .and_then(|cm| {
                 first_bool(
                     cm,
                     &[
                         "SecureBackupUsesComplexPassphrase",
+                        "secure_backup_uses_complex_passphrase",
                         "UsesComplexPassphrase",
                         "usesComplexPassphrase",
                     ],
                 )
             })
-        });
+            .or_else(|| {
+                first_bool(
+                    meta,
+                    &[
+                        "SecureBackupUsesComplexPassphrase",
+                        "secure_backup_uses_complex_passphrase",
+                        "UsesComplexPassphrase",
+                        "usesComplexPassphrase",
+                        "com.apple.securebackup.uses_complex_passphrase",
+                    ],
+                )
+            });
 
         let uses_random = first_bool(
             meta,
@@ -557,30 +632,14 @@ impl EscrowDeviceInfo {
             ],
         );
 
-        let numeric_passcode = match (explicit_numeric, uses_complex, uses_random) {
-            (Some(v), _, _) => Some(v),
-            (None, _, Some(true)) => Some(false),
-            (None, Some(complex), _) => Some(!complex),
-            (None, None, _) => None,
-        };
-
-        let passcode_length = first_u64(
-            meta,
-            &[
-                "SecureBackupNumericPassphraseLength",
-                "PassphraseLength",
-                "passphraseLength",
-                "passcode_length",
-                "com.apple.securebackup.passphrase_length",
-                "NumericPassphraseLength",
-            ],
-        )
-        .or_else(|| {
-            client_meta.and_then(|cm| {
+        let passcode_length = client_meta
+            .and_then(|cm| {
                 first_u64(
                     cm,
                     &[
                         "SecureBackupNumericPassphraseLength",
+                        "secure_backup_numeric_passphrase_length",
+                        "NumericPassphraseLength",
                         "PassphraseLength",
                         "passphraseLength",
                         "passcode_length",
@@ -588,7 +647,29 @@ impl EscrowDeviceInfo {
                     ],
                 )
             })
-        });
+            .or_else(|| {
+                first_u64(
+                    meta,
+                    &[
+                        "SecureBackupNumericPassphraseLength",
+                        "secure_backup_numeric_passphrase_length",
+                        "NumericPassphraseLength",
+                        "PassphraseLength",
+                        "passphraseLength",
+                        "passcode_length",
+                        "com.apple.securebackup.passphrase_length",
+                    ],
+                )
+            })
+            .filter(|&n| n > 0);
+
+        let numeric_passcode = match (explicit_numeric, uses_complex, uses_random) {
+            (_, Some(true), _) | (_, _, Some(true)) => Some(false),
+            (Some(v), _, _) => Some(v),
+            (None, Some(false), _) => Some(true),
+            (None, None, _) if passcode_length.is_some() => Some(true),
+            (None, None, _) => None,
+        };
 
         Self {
             record_id: rec.record_id.clone(),
@@ -599,6 +680,218 @@ impl EscrowDeviceInfo {
             remaining_attempts: rec.remaining_attempts.map(u64::from),
             silent_attempt_allowed: rec.silent_attempt_allowed,
         }
+    }
+
+    /// Concise human-friendly passcode description (e.g. `"6-digit passcode"`,
+    /// `"Custom passcode"`).
+    pub fn passcode_summary(&self) -> String {
+        match (self.numeric_passcode, self.passcode_length) {
+            (Some(true), Some(len)) => format!("{len}-digit passcode"),
+            (Some(true), None) => "Numeric passcode".to_string(),
+            (Some(false), _) => "Custom passcode".to_string(),
+            (None, Some(len)) => format!("{len}-digit passcode"),
+            (None, None) => "Passcode or recovery key".to_string(),
+        }
+    }
+
+    /// Single-line display title combining device name and passcode type
+    /// (e.g. `"iPhone 16 Pro · 6-digit passcode"`).
+    pub fn display_label(&self) -> String {
+        let name = self
+            .device_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Apple Device");
+        if self.label == LEGACY_STINGRAY_ESCROW_LABEL {
+            return name.to_string();
+        }
+        format!("{name} · {}", self.passcode_summary())
+    }
+}
+
+/// Filter, rank, and convert `GETRECORDS` summaries into human-friendly
+/// [`EscrowDeviceInfo`] entries:
+/// - Drops internal `.double` companion records (which cannot be unlocked with a
+///   user's device passcode).
+/// - Drops legacy `com.apple.protectedcloudstorage.record` entries whenever
+///   modern `com.apple.icdp.record.*` records exist; keeps legacy entries at
+///   the bottom labeled `"Legacy iCloud Keychain"` only if no modern records exist.
+/// - Orders modern records with attempts remaining, valid status, and newest
+///   metadata timestamps first.
+pub fn summarize_and_order_escrow_devices(records: &[EscrowRecordSummary]) -> Vec<EscrowDeviceInfo> {
+    let mut modern: Vec<(&EscrowRecordSummary, EscrowDeviceInfo, Option<String>, bool)> =
+        Vec::new();
+    let mut legacy: Vec<EscrowDeviceInfo> = Vec::new();
+
+    for rec in records {
+        if rec.label.ends_with(".double") {
+            continue;
+        }
+        let info = EscrowDeviceInfo::from_record_summary(rec);
+        if rec.label.starts_with(ICDP_RECORD_LABEL_PREFIX) {
+            let client_meta = extract_nested_dict(&rec.metadata, "ClientMetadata")
+                .or_else(|| extract_nested_dict(&rec.metadata, "client_metadata"))
+                .or_else(|| extract_nested_dict(&rec.metadata, "clientMetadata"));
+            let date = extract_escrow_short_date(&rec.metadata, client_meta.as_ref());
+            let is_invalid = rec
+                .metadata
+                .get("recordStatus")
+                .and_then(|v| v.as_string())
+                .is_some_and(|s| s.eq_ignore_ascii_case("invalid"))
+                || rec
+                    .metadata
+                    .get("bottleValid")
+                    .and_then(|v| v.as_string())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("invalid"));
+            modern.push((rec, info, date, is_invalid));
+        } else {
+            legacy.push(info);
+        }
+    }
+
+    if modern.is_empty() {
+        return legacy;
+    }
+
+    modern.sort_by(|a, b| {
+        let a_has_attempts = a.0.remaining_attempts.unwrap_or(1) > 0;
+        let b_has_attempts = b.0.remaining_attempts.unwrap_or(1) > 0;
+        b_has_attempts
+            .cmp(&a_has_attempts)
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.1.device_name.is_some().cmp(&a.1.device_name.is_some()))
+    });
+
+    modern.into_iter().map(|(_, info, _, _)| info).collect()
+}
+
+fn is_generic_device_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "iphone" | "ipad" | "mac" | "macbook" | "macbook pro" | "macbook air" | "ipod touch"
+    )
+}
+
+fn extract_platform_label(dict: &plist::Dictionary) -> Option<&'static str> {
+    let v = dict.get("device_platform").or_else(|| dict.get("devicePlatform"))?;
+    if let Some(n) = v.as_unsigned_integer().or_else(|| v.as_signed_integer().and_then(|i| u64::try_from(i).ok())) {
+        return match n {
+            1 => Some("Mac"),
+            2 => Some("iPhone / iPad"),
+            3 => Some("Apple TV"),
+            4 => Some("Apple Watch"),
+            6 => Some("Apple Vision Pro"),
+            _ => None,
+        };
+    }
+    if let Some(s) = v.as_string() {
+        let lower = s.trim().to_ascii_lowercase();
+        if lower.contains("mac") || lower.contains("osx") || lower == "1" {
+            return Some("Mac");
+        }
+        if lower.contains("ios") || lower.contains("iphone") || lower == "2" {
+            return Some("iPhone / iPad");
+        }
+    }
+    None
+}
+
+fn extract_escrow_short_date(
+    meta: &plist::Dictionary,
+    client_meta: Option<&plist::Dictionary>,
+) -> Option<String> {
+    let candidates = [
+        client_meta.and_then(|cm| cm.get("SecureBackupMetadataTimestamp")),
+        client_meta.and_then(|cm| cm.get("secure_backup_metadata_timestamp")),
+        meta.get("com.apple.securebackup.timestamp"),
+        meta.get("SecureBackupMetadataTimestamp"),
+        meta.get("timestamp"),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if let Some(s) = cand.as_string() {
+            if let Some(d) = parse_short_date_str(s) {
+                return Some(d);
+            }
+        }
+        if let Some(dt) = cand.as_date() {
+            let xml = dt.to_xml_format();
+            if let Some(d) = parse_short_date_str(&xml) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+fn parse_short_date_str(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let prefix = &s[..10];
+    let bytes = prefix.as_bytes();
+    // "YYYY-MM-DD..."
+    if bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit())
+    {
+        return Some(prefix.to_string());
+    }
+    // Apple legacy "dd-MM-yyyy HH:mm:ss"
+    if bytes[2] == b'-'
+        && bytes[5] == b'-'
+        && bytes[0..2].iter().all(|b| b.is_ascii_digit())
+        && bytes[3..5].iter().all(|b| b.is_ascii_digit())
+        && bytes[6..10].iter().all(|b| b.is_ascii_digit())
+    {
+        return Some(format!("{}-{}-{}", &prefix[6..10], &prefix[3..5], &prefix[0..2]));
+    }
+    None
+}
+
+fn friendly_apple_model_name(model_id: &str) -> Option<&'static str> {
+    let m = model_id.trim();
+    match m {
+        "iPhone17,1" => Some("iPhone 16 Pro"),
+        "iPhone17,2" => Some("iPhone 16 Pro Max"),
+        "iPhone17,3" => Some("iPhone 16"),
+        "iPhone17,4" => Some("iPhone 16 Plus"),
+        "iPhone17,5" => Some("iPhone 16e"),
+        "iPhone16,1" => Some("iPhone 15 Pro"),
+        "iPhone16,2" => Some("iPhone 15 Pro Max"),
+        "iPhone15,4" => Some("iPhone 15"),
+        "iPhone15,5" => Some("iPhone 15 Plus"),
+        "iPhone15,2" => Some("iPhone 14 Pro"),
+        "iPhone15,3" => Some("iPhone 14 Pro Max"),
+        "iPhone14,7" => Some("iPhone 14"),
+        "iPhone14,8" => Some("iPhone 14 Plus"),
+        "iPhone14,2" => Some("iPhone 13 Pro"),
+        "iPhone14,3" => Some("iPhone 13 Pro Max"),
+        "iPhone14,4" => Some("iPhone 13 mini"),
+        "iPhone14,5" => Some("iPhone 13"),
+        "Mac16,1" | "Mac16,5" | "Mac16,6" | "Mac16,7" | "Mac16,8" => Some("MacBook Pro (M4)"),
+        "Mac16,12" | "Mac16,13" => Some("MacBook Air (M4)"),
+        "Mac16,10" | "Mac16,11" => Some("Mac mini (M4)"),
+        "Mac15,3" | "Mac15,6" | "Mac15,7" | "Mac15,8" | "Mac15,9" | "Mac15,10" | "Mac15,11" => {
+            Some("MacBook Pro (M3)")
+        }
+        "Mac15,12" | "Mac15,13" => Some("MacBook Air (M3)"),
+        "Mac14,5" | "Mac14,6" | "Mac14,9" | "Mac14,10" => Some("MacBook Pro (M2)"),
+        "Mac14,2" | "Mac14,15" => Some("MacBook Air (M2)"),
+        _ if m.starts_with("iPhone18,") => Some("iPhone 17"),
+        _ if m.starts_with("iPhone") => Some("iPhone"),
+        _ if m.starts_with("iPad") => Some("iPad"),
+        _ if m.starts_with("MacBookPro") => Some("MacBook Pro"),
+        _ if m.starts_with("MacBookAir") => Some("MacBook Air"),
+        _ if m.starts_with("MacBook") => Some("MacBook"),
+        _ if m.starts_with("iMac") => Some("iMac"),
+        _ if m.starts_with("Macmini") => Some("Mac mini"),
+        _ if m.starts_with("MacStudio") => Some("Mac Studio"),
+        _ if m.starts_with("Mac") => Some("Mac"),
+        _ => None,
     }
 }
 
@@ -763,10 +1056,7 @@ pub fn list_escrow_devices(
         pet_token.as_deref(),
         &headers,
     )?;
-    Ok(records
-        .iter()
-        .map(EscrowDeviceInfo::from_record_summary)
-        .collect())
+    Ok(summarize_and_order_escrow_devices(&records))
 }
 
 /// Parse a CloudKit CKKS `tlkshare` [`Record`] into a [`TlkShare`] struct ready
@@ -1037,6 +1327,10 @@ pub fn recover_messages3_pcs_key(
 
     let (escrow_url, dsid, mme_auth_token, pet_token) =
         resolve_escrow_connection(client, anisette)?;
+    let adsid = client
+        .login_session()
+        .map(|l| l.adsid.clone())
+        .filter(|s| !s.is_empty());
     let ani_data = anisette.get_data()?;
     let headers = EscrowRequestHeaders::from_anisette(&ani_data);
 
@@ -1050,8 +1344,9 @@ pub fn recover_messages3_pcs_key(
         &headers,
     )?;
 
-    // 2. Single-shot Escrow SRP-4096 recovery (NEVER retried on failure!).
+    // 2. Single-shot Escrow SRP-2048 recovery (NEVER retried on failure!).
     let mut cfg = EscrowRecoveryConfig::new(dsid, secret);
+    cfg.adsid = adsid.clone();
     cfg.record_id = record_id;
     cfg.min_remaining_attempts = 1;
     let escrow_res = recover_escrow_bottle(&escrow_client, &headers, &cfg)?;
@@ -1110,7 +1405,7 @@ pub fn recover_messages3_pcs_key(
                     .into(),
             )
         })?;
-        decrypt_ot_bottle(&ot_bottle, entropy)?
+        decrypt_ot_bottle_with_adsid(&ot_bottle, entropy, adsid.as_deref())?
     } else {
         return Err(IMessageError::Escrow(
             "escrow recovery completed but record contained neither OTBottle nor bottle entropy"
@@ -1322,6 +1617,116 @@ mod tests {
         assert_eq!(info2.passcode_length, Some(12));
         assert_eq!(info2.remaining_attempts, Some(10));
         assert!(info2.silent_attempt_allowed);
+    }
+
+    #[test]
+    fn real_apple_metadata_list_extracts_client_metadata_and_filters_legacy_and_double() {
+        use crate::escrow_client::parse_get_records_response;
+
+        let make_b64_meta = |dict: plist::Dictionary| -> plist::Value {
+            let mut buf = Vec::new();
+            plist::to_writer_binary(&mut buf, &plist::Value::Dictionary(dict)).unwrap();
+            plist::Value::String(base64::engine::general_purpose::STANDARD.encode(buf))
+        };
+
+        // Record 1: modern iPhone with PascalCase ClientMetadata (numeric 6-digit).
+        let mut cm1 = plist::Dictionary::new();
+        cm1.insert("device_name".into(), plist::Value::String("iPhone".into()));
+        cm1.insert("device_model".into(), plist::Value::String("iPhone17,1".into()));
+        cm1.insert(
+            "device_model_version".into(),
+            plist::Value::String("iPhone 16 Pro".into()),
+        );
+        cm1.insert("device_platform".into(), plist::Value::Integer(2.into()));
+        cm1.insert(
+            "SecureBackupUsesNumericPassphrase".into(),
+            plist::Value::Integer(1.into()),
+        );
+        cm1.insert(
+            "SecureBackupNumericPassphraseLength".into(),
+            plist::Value::Integer(6.into()),
+        );
+        cm1.insert(
+            "SecureBackupMetadataTimestamp".into(),
+            plist::Value::String("2026-12-20 12:00:00".into()),
+        );
+        let mut m1 = plist::Dictionary::new();
+        m1.insert("ClientMetadata".into(), plist::Value::Dictionary(cm1));
+        m1.insert("bottleID".into(), plist::Value::String("BOTTLE-IPHONE".into()));
+
+        // Record 2: modern Mac without custom device_name, complex passphrase (length 0 sentinel).
+        let mut cm2 = plist::Dictionary::new();
+        cm2.insert("device_model".into(), plist::Value::String("Mac16,5".into()));
+        cm2.insert("device_platform".into(), plist::Value::Integer(1.into()));
+        cm2.insert(
+            "SecureBackupUsesComplexPassphrase".into(),
+            plist::Value::Boolean(true),
+        );
+        cm2.insert(
+            "SecureBackupNumericPassphraseLength".into(),
+            plist::Value::Integer(0.into()),
+        );
+        let mut m2 = plist::Dictionary::new();
+        m2.insert("ClientMetadata".into(), plist::Value::Dictionary(cm2));
+        m2.insert(
+            "com.apple.securebackup.timestamp".into(),
+            plist::Value::String("15-11-2026 08:30:00".into()),
+        );
+
+        let make_entry = |label: &str, meta: plist::Value, rem: u64| -> plist::Value {
+            let mut e = plist::Dictionary::new();
+            e.insert("label".into(), plist::Value::String(label.into()));
+            e.insert("metadata".into(), meta);
+            e.insert("remainingAttempts".into(), plist::Value::Integer(rem.into()));
+            e.insert("silentAttemptAllowed".into(), plist::Value::Boolean(true));
+            plist::Value::Dictionary(e)
+        };
+
+        let mut resp = plist::Dictionary::new();
+        resp.insert("status".into(), plist::Value::Integer(0.into()));
+        resp.insert(
+            "metadataList".into(),
+            plist::Value::Array(vec![
+                make_entry(LEGACY_STINGRAY_ESCROW_LABEL, make_b64_meta(plist::Dictionary::new()), 10),
+                make_entry("com.apple.icdp.record.SHA256:mac.double", make_b64_meta(m2.clone()), 10),
+                make_entry("com.apple.icdp.record.SHA256:mac", make_b64_meta(m2), 10),
+                make_entry("com.apple.icdp.record.SHA256:iphone", make_b64_meta(m1), 9),
+            ]),
+        );
+
+        let summaries = parse_get_records_response(&resp).unwrap();
+        assert_eq!(summaries.len(), 4);
+
+        let devices = summarize_and_order_escrow_devices(&summaries);
+        // Legacy PCS and `.double` are filtered when modern iCDP records exist.
+        assert_eq!(devices.len(), 2);
+        // Newer iPhone (2026-12-20) sorts before older Mac (2026-11-15).
+        assert_eq!(devices[0].record_id, "SHA256:iphone");
+        assert_eq!(devices[0].device_name.as_deref(), Some("iPhone 16 Pro"));
+        assert_eq!(devices[0].numeric_passcode, Some(true));
+        assert_eq!(devices[0].passcode_length, Some(6));
+        assert_eq!(devices[0].display_label(), "iPhone 16 Pro · 6-digit passcode");
+
+        assert_eq!(devices[1].record_id, "SHA256:mac");
+        assert_eq!(
+            devices[1].device_name.as_deref(),
+            Some("MacBook Pro (M4) (2026-11-15)")
+        );
+        assert_eq!(devices[1].numeric_passcode, Some(false));
+        assert_eq!(devices[1].passcode_length, None);
+        assert_eq!(
+            devices[1].display_label(),
+            "MacBook Pro (M4) (2026-11-15) · Custom passcode"
+        );
+
+        // When ONLY legacy PCS record exists, it is retained and clearly labeled.
+        let legacy_only = summarize_and_order_escrow_devices(&summaries[..1]);
+        assert_eq!(legacy_only.len(), 1);
+        assert_eq!(
+            legacy_only[0].device_name.as_deref(),
+            Some("Legacy iCloud Keychain")
+        );
+        assert_eq!(legacy_only[0].display_label(), "Legacy iCloud Keychain");
     }
 
     #[test]

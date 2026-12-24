@@ -8,10 +8,12 @@ use crate::cloudkit_proto::{
     ot_bottle::OtAuthenticatedCiphertext, Bottle, OtBottle, OtInternalBottle, OtPrivateKey,
 };
 use crate::error::{IMessageError, Result};
-use crate::keychain::{constant_time_eq, hkdf_sha256};
+use crate::keychain::{constant_time_eq, hkdf_sha256, hkdf_sha384};
 use crate::p384;
+use aes_gcm::aead::consts::{U12, U16, U32};
+use aes_gcm::aead::generic_array::GenericArray;
 use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use aes_gcm::{Aes256Gcm, AesGcm, KeyInit, Nonce};
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use prost::Message;
 use rand::RngCore;
@@ -28,8 +30,11 @@ type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 /// from the SRP session key `K`.
 pub const ESCROW_RECORD_KEY_INFO: &[u8] = b"com.apple.securebackup.escrow.record-key";
 /// Default HKDF info string for deriving the 32-byte `OTBottle` symmetric key
-/// from escrow bottle entropy.
+/// from escrow bottle entropy (legacy SHA-256 fallback).
 pub const OT_BOTTLE_KEY_INFO: &[u8] = b"com.apple.security.octagon.bottle.key";
+/// Apple Octagon HKDF-SHA384 info string for deriving the 32-byte `OTBottle`
+/// AES-256-GCM symmetric key from `BottledPeerEntropy` salted with `adsid`.
+pub const OT_BOTTLE_SYMMETRIC_KEY_INFO: &[u8] = b"Escrow Symmetric Key";
 /// Standard `OTPrivateKey.keyType` for P-384 EC keys (`OTPrivateKey_KeyType_EC_NESTED_CURVE`).
 pub const OT_PRIVATE_KEY_TYPE_P384: u32 = 1;
 
@@ -304,7 +309,8 @@ pub fn parse_escrow_record_plist(plist_bytes: &[u8]) -> Result<SecureBackupBottl
         .map(str::to_owned);
 
     let bottle_entropy = dict
-        .get("escrowedKey")
+        .get("BottledPeerEntropy")
+        .or_else(|| dict.get("escrowedKey"))
         .or_else(|| dict.get("bottleEntropy"))
         .or_else(|| dict.get("entropy"))
         .or_else(|| dict.get("com.apple.securebackup.entropy"))
@@ -390,10 +396,25 @@ pub fn seal_ot_bottle(
     })
 }
 
-/// Decrypt an [`OtBottle`] protobuf using `bottle_entropy` (or a direct 32-byte
-/// AES-256 key if HKDF derivation fails) and verify that the recovered P-384
-/// private keys match the bottle's public keys when present.
+/// Decrypt an [`OtBottle`] protobuf using `bottle_entropy` (legacy helper
+/// without `adsid`; prefers `decrypt_ot_bottle_with_adsid` when the account
+/// `adsid` is available).
 pub fn decrypt_ot_bottle(bottle: &OtBottle, bottle_entropy: &[u8]) -> Result<RecoveredBottleKeys> {
+    decrypt_ot_bottle_with_adsid(bottle, bottle_entropy, None)
+}
+
+/// Decrypt an [`OtBottle`] protobuf using `bottle_entropy` (`BottledPeerEntropy`)
+/// and optional account `adsid`.
+///
+/// When `adsid` is provided, tries Apple's live Octagon derivation first:
+/// `HKDF-SHA384(salt = UTF8(adsid), ikm = bottle_entropy, info = "Escrow Symmetric Key", L = 32)`
+/// with AES-256-GCM (supporting 12-, 16-, and 32-byte IVs) and empty AAD.
+/// Falls back to legacy `HKDF-SHA256` / direct 32-byte key for offline fixtures.
+pub fn decrypt_ot_bottle_with_adsid(
+    bottle: &OtBottle,
+    bottle_entropy: &[u8],
+    adsid: Option<&str>,
+) -> Result<RecoveredBottleKeys> {
     let bottle_id = bottle.bottle_id.clone().unwrap_or_default();
     let peer_id = bottle.peer_id.clone().unwrap_or_default();
     let auth_ct = bottle
@@ -412,7 +433,7 @@ pub fn decrypt_ot_bottle(bottle: &OtBottle, bottle_entropy: &[u8]) -> Result<Rec
         .initialization_vector
         .as_deref()
         .ok_or_else(|| IMessageError::Escrow("OTBottle initializationVector missing".into()))?;
-    if iv.len() != 12 || tag.len() != 16 {
+    if !matches!(iv.len(), 12 | 16 | 32) || tag.len() != 16 {
         return Err(IMessageError::Escrow(format!(
             "OTBottle invalid IV ({}) or GCM tag ({}) length",
             iv.len(),
@@ -424,21 +445,35 @@ pub fn decrypt_ot_bottle(bottle: &OtBottle, bottle_entropy: &[u8]) -> Result<Rec
     combined.extend_from_slice(ct);
     combined.extend_from_slice(tag);
 
-    let mut derived_key = derive_ot_bottle_key(bottle_entropy, &bottle_id)?;
-    let mut plaintext = match try_gcm_decrypt(&derived_key, iv, &combined, bottle_id.as_bytes()) {
-        Ok(pt) => pt,
-        Err(_) => match try_gcm_decrypt(&derived_key, iv, &combined, &[]) {
-            Ok(pt) => pt,
-            Err(_) if bottle_entropy.len() == 32 => {
-                try_gcm_decrypt(bottle_entropy, iv, &combined, &[])?
+    // 1. Try Apple's real Octagon HKDF-SHA384(salt=adsid, info="Escrow Symmetric Key") first.
+    let mut plaintext_opt: Option<Vec<u8>> = None;
+    if let Some(adsid_str) = adsid.filter(|s| !s.is_empty()) {
+        if let Ok(mut apple_key) = derive_apple_ot_bottle_key(bottle_entropy, adsid_str) {
+            if let Ok(pt) = decrypt_escrow_gcm_any_iv(&apple_key, iv, &combined, &[]) {
+                plaintext_opt = Some(pt);
             }
-            Err(e) => {
-                derived_key.zeroize();
-                return Err(e);
-            }
-        },
+            apple_key.zeroize();
+        }
+    }
+
+    // 2. Fallback to HKDF-SHA256 / direct 32-byte key (offline fixtures / tests).
+    let mut plaintext = match plaintext_opt {
+        Some(pt) => pt,
+        None => {
+            let mut derived_key = derive_ot_bottle_key(bottle_entropy, &bottle_id)?;
+            let res = decrypt_escrow_gcm_any_iv(&derived_key, iv, &combined, bottle_id.as_bytes())
+                .or_else(|_| decrypt_escrow_gcm_any_iv(&derived_key, iv, &combined, &[]))
+                .or_else(|e| {
+                    if bottle_entropy.len() == 32 {
+                        decrypt_escrow_gcm_any_iv(bottle_entropy, iv, &combined, &[])
+                    } else {
+                        Err(e)
+                    }
+                });
+            derived_key.zeroize();
+            res?
+        }
     };
-    derived_key.zeroize();
 
     let internal = OtInternalBottle::decode(plaintext.as_slice())
         .map_err(|e| IMessageError::Escrow(format!("OTInternalBottle decode: {e}")))?;
@@ -521,6 +556,16 @@ pub fn verify_bottle_signatures(
         .map_err(|e| IMessageError::Escrow(format!("decode inner OTBottle protobuf: {e}")))
 }
 
+/// Derive Apple's 32-byte Octagon `OTBottle` symmetric key via HKDF-SHA384:
+/// `salt = UTF8(adsid)`, `ikm = BottledPeerEntropy`, `info = "Escrow Symmetric Key"`.
+pub fn derive_apple_ot_bottle_key(entropy: &[u8], adsid: &str) -> Result<[u8; 32]> {
+    let mut okm = hkdf_sha384(adsid.as_bytes(), entropy, OT_BOTTLE_SYMMETRIC_KEY_INFO, 32)?;
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&okm);
+    okm.zeroize();
+    Ok(key)
+}
+
 fn derive_ot_bottle_key(entropy: &[u8], bottle_id: &str) -> Result<[u8; 32]> {
     let mut okm = hkdf_sha256(bottle_id.as_bytes(), entropy, OT_BOTTLE_KEY_INFO, 32)?;
     let mut key = [0u8; 32];
@@ -529,12 +574,102 @@ fn derive_ot_bottle_key(entropy: &[u8], bottle_id: &str) -> Result<[u8; 32]> {
     Ok(key)
 }
 
-fn try_gcm_decrypt(key: &[u8], iv: &[u8], ct_and_tag: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|e| IMessageError::Crypto(format!("OTBottle GCM init: {e}")))?;
-    cipher
-        .decrypt(Nonce::from_slice(iv), Payload { msg: ct_and_tag, aad })
-        .map_err(|_| IMessageError::Escrow("OTBottle AES-256-GCM decrypt failed".into()))
+/// Decrypt an AES-256-GCM ciphertext (`ct || tag(16)`) supporting Apple's
+/// 12-, 16-, and 32-byte GCM nonce sizes used in Escrow v2 and `OTBottle`.
+pub fn decrypt_escrow_gcm_any_iv(
+    key: &[u8],
+    iv: &[u8],
+    ct_and_tag: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
+    if key.len() != 32 {
+        return Err(IMessageError::Crypto(format!(
+            "AES-256-GCM key must be 32 bytes (got {})",
+            key.len()
+        )));
+    }
+    if ct_and_tag.len() < 16 {
+        return Err(IMessageError::Escrow(format!(
+            "AES-256-GCM ciphertext too short ({} bytes)",
+            ct_and_tag.len()
+        )));
+    }
+    let payload = Payload {
+        msg: ct_and_tag,
+        aad,
+    };
+    match iv.len() {
+        12 => {
+            let cipher = AesGcm::<aes::Aes256, U12>::new_from_slice(key)
+                .map_err(|e| IMessageError::Crypto(format!("AES-256-GCM-12 init: {e}")))?;
+            cipher
+                .decrypt(GenericArray::<u8, U12>::from_slice(iv), payload)
+                .map_err(|_| IMessageError::Escrow("AES-256-GCM authentication failed".into()))
+        }
+        16 => {
+            let cipher = AesGcm::<aes::Aes256, U16>::new_from_slice(key)
+                .map_err(|e| IMessageError::Crypto(format!("AES-256-GCM-16 init: {e}")))?;
+            cipher
+                .decrypt(GenericArray::<u8, U16>::from_slice(iv), payload)
+                .map_err(|_| IMessageError::Escrow("AES-256-GCM authentication failed".into()))
+        }
+        32 => {
+            let cipher = AesGcm::<aes::Aes256, U32>::new_from_slice(key)
+                .map_err(|e| IMessageError::Crypto(format!("AES-256-GCM-32 init: {e}")))?;
+            cipher
+                .decrypt(GenericArray::<u8, U32>::from_slice(iv), payload)
+                .map_err(|_| IMessageError::Escrow("AES-256-GCM authentication failed".into()))
+        }
+        other => Err(IMessageError::Escrow(format!(
+            "unsupported AES-256-GCM IV length {other} (expected 12, 16, or 32)"
+        ))),
+    }
+}
+
+/// Encrypt plaintext with AES-256-GCM using an explicit 12-, 16-, or 32-byte IV,
+/// returning `ciphertext || tag(16)`.
+pub fn encrypt_escrow_gcm_with_iv(
+    key: &[u8],
+    iv: &[u8],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
+    if key.len() != 32 {
+        return Err(IMessageError::Crypto(format!(
+            "AES-256-GCM key must be 32 bytes (got {})",
+            key.len()
+        )));
+    }
+    let payload = Payload {
+        msg: plaintext,
+        aad,
+    };
+    match iv.len() {
+        12 => {
+            let cipher = AesGcm::<aes::Aes256, U12>::new_from_slice(key)
+                .map_err(|e| IMessageError::Crypto(format!("AES-256-GCM-12 init: {e}")))?;
+            cipher
+                .encrypt(GenericArray::<u8, U12>::from_slice(iv), payload)
+                .map_err(|_| IMessageError::Crypto("AES-256-GCM encrypt failed".into()))
+        }
+        16 => {
+            let cipher = AesGcm::<aes::Aes256, U16>::new_from_slice(key)
+                .map_err(|e| IMessageError::Crypto(format!("AES-256-GCM-16 init: {e}")))?;
+            cipher
+                .encrypt(GenericArray::<u8, U16>::from_slice(iv), payload)
+                .map_err(|_| IMessageError::Crypto("AES-256-GCM encrypt failed".into()))
+        }
+        32 => {
+            let cipher = AesGcm::<aes::Aes256, U32>::new_from_slice(key)
+                .map_err(|e| IMessageError::Crypto(format!("AES-256-GCM-32 init: {e}")))?;
+            cipher
+                .encrypt(GenericArray::<u8, U32>::from_slice(iv), payload)
+                .map_err(|_| IMessageError::Crypto("AES-256-GCM encrypt failed".into()))
+        }
+        other => Err(IMessageError::Crypto(format!(
+            "unsupported AES-256-GCM IV length {other} (expected 12, 16, or 32)"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -605,5 +740,56 @@ mod tests {
         let mut tampered = bottle.clone();
         tampered.peer_signing_key = Some(p384::public_from_scalar(&[0x33u8; 48]));
         assert!(decrypt_ot_bottle(&tampered, &entropy).is_err());
+    }
+
+    #[test]
+    fn apple_hkdf_sha384_ot_bottle_decrypt_with_32_byte_iv() {
+        let sig_scalar = [0x13u8; 48];
+        let enc_scalar = [0x24u8; 48];
+        let entropy = [0x66u8; 72];
+        let adsid = "000123-4567-89AB-CDEF-0123456789AB";
+
+        let mut sig_x963 = p384::public_from_scalar(&sig_scalar);
+        sig_x963.extend_from_slice(&sig_scalar);
+        let mut enc_x963 = p384::public_from_scalar(&enc_scalar);
+        enc_x963.extend_from_slice(&enc_scalar);
+
+        let internal = OtInternalBottle {
+            signing_key: Some(OtPrivateKey {
+                key_type: Some(OT_PRIVATE_KEY_TYPE_P384),
+                key_data: Some(sig_x963),
+            }),
+            encryption_key: Some(OtPrivateKey {
+                key_type: Some(OT_PRIVATE_KEY_TYPE_P384),
+                key_data: Some(enc_x963),
+            }),
+        };
+        let key = derive_apple_ot_bottle_key(&entropy, adsid).unwrap();
+        let iv32 = [0x9Au8; 32];
+        let ct_and_tag = encrypt_escrow_gcm_with_iv(&key, &iv32, &internal.encode_to_vec(), &[])
+            .unwrap();
+        let split = ct_and_tag.len() - 16;
+
+        let bottle = OtBottle {
+            peer_id: Some("SHA256:applepeer".into()),
+            bottle_id: Some("bottle-apple-1".into()),
+            escrowed_signing_key: None,
+            escrowed_encryption_key: None,
+            peer_signing_key: Some(p384::public_from_scalar(&sig_scalar)),
+            peer_encryption_key: Some(p384::public_from_scalar(&enc_scalar)),
+            ciphertext: Some(OtAuthenticatedCiphertext {
+                ciphertext: Some(ct_and_tag[..split].to_vec()),
+                authentication_code: Some(ct_and_tag[split..].to_vec()),
+                initialization_vector: Some(iv32.to_vec()),
+            }),
+        };
+
+        let recovered = decrypt_ot_bottle_with_adsid(&bottle, &entropy, Some(adsid)).unwrap();
+        assert_eq!(recovered.peer_id, "SHA256:applepeer");
+        assert_eq!(recovered.signing_private_scalar().unwrap(), sig_scalar);
+        assert_eq!(recovered.encryption_private_scalar().unwrap(), enc_scalar);
+
+        // Wrong ADSID must fail.
+        assert!(decrypt_ot_bottle_with_adsid(&bottle, &entropy, Some("wrong-adsid")).is_err());
     }
 }
