@@ -466,7 +466,8 @@ impl EscrowDeviceInfo {
     pub fn from_record_summary(rec: &EscrowRecordSummary) -> Self {
         let meta = &rec.metadata;
         let client_meta_owned = extract_nested_dict(meta, "client_metadata")
-            .or_else(|| extract_nested_dict(meta, "clientMetadata"));
+            .or_else(|| extract_nested_dict(meta, "clientMetadata"))
+            .or_else(|| extract_nested_dict(meta, "SecureBackupClientMetadata"));
         let client_meta = client_meta_owned.as_ref();
 
         let device_name = first_nonempty_str(
@@ -474,11 +475,13 @@ impl EscrowDeviceInfo {
             &[
                 "device_name",
                 "deviceName",
+                "SecureBackupDeviceName",
                 "com.apple.securebackup.record.device_name",
                 "device_model_name",
                 "deviceModelName",
                 "device_model",
                 "deviceModel",
+                "device_platform",
             ],
         )
         .or_else(|| {
@@ -492,6 +495,7 @@ impl EscrowDeviceInfo {
                         "deviceModelName",
                         "device_model",
                         "deviceModel",
+                        "device_platform",
                     ],
                 )
             })
@@ -500,6 +504,7 @@ impl EscrowDeviceInfo {
         let explicit_numeric = first_bool(
             meta,
             &[
+                "SecureBackupUsesNumericPassphrase",
                 "UsesNumericPassphrase",
                 "usesNumericPassphrase",
                 "numeric_passcode",
@@ -511,6 +516,7 @@ impl EscrowDeviceInfo {
                 first_bool(
                     cm,
                     &[
+                        "SecureBackupUsesNumericPassphrase",
                         "UsesNumericPassphrase",
                         "usesNumericPassphrase",
                         "numeric_passcode",
@@ -522,19 +528,29 @@ impl EscrowDeviceInfo {
         let uses_complex = first_bool(
             meta,
             &[
+                "SecureBackupUsesComplexPassphrase",
                 "UsesComplexPassphrase",
                 "usesComplexPassphrase",
                 "com.apple.securebackup.uses_complex_passphrase",
             ],
         )
         .or_else(|| {
-            client_meta
-                .and_then(|cm| first_bool(cm, &["UsesComplexPassphrase", "usesComplexPassphrase"]))
+            client_meta.and_then(|cm| {
+                first_bool(
+                    cm,
+                    &[
+                        "SecureBackupUsesComplexPassphrase",
+                        "UsesComplexPassphrase",
+                        "usesComplexPassphrase",
+                    ],
+                )
+            })
         });
 
         let uses_random = first_bool(
             meta,
             &[
+                "SecureBackupUsesRandomPassphrase",
                 "UsesRandomPassphrase",
                 "usesRandomPassphrase",
                 "com.apple.securebackup.uses_random_passphrase",
@@ -551,6 +567,7 @@ impl EscrowDeviceInfo {
         let passcode_length = first_u64(
             meta,
             &[
+                "SecureBackupNumericPassphraseLength",
                 "PassphraseLength",
                 "passphraseLength",
                 "passcode_length",
@@ -563,6 +580,7 @@ impl EscrowDeviceInfo {
                 first_u64(
                     cm,
                     &[
+                        "SecureBackupNumericPassphraseLength",
                         "PassphraseLength",
                         "passphraseLength",
                         "passcode_length",
@@ -593,6 +611,16 @@ fn extract_nested_dict(dict: &plist::Dictionary, key: &str) -> Option<plist::Dic
         if let Ok(inner) = plist::from_bytes::<plist::Value>(bytes) {
             if let Some(d) = inner.into_dictionary() {
                 return Some(d);
+            }
+        }
+    }
+    if let Some(s) = val.as_string() {
+        let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(compact.as_bytes()) {
+            if let Ok(inner) = plist::from_bytes::<plist::Value>(&bytes) {
+                if let Some(d) = inner.into_dictionary() {
+                    return Some(d);
+                }
             }
         }
     }

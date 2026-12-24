@@ -175,7 +175,12 @@ pub fn recover_escrow_bottle(
     };
 
     let mut srp = EscrowSrpClient::new(config.dsid.as_bytes().to_vec(), initial_srp_secret)?;
-    let start = client.start_recovery(headers, &chosen.record_id, &config.label, srp.public_a())?;
+    let recovery_label = if chosen.label.is_empty() {
+        config.label.as_str()
+    } else {
+        chosen.label.as_str()
+    };
+    let start = client.start_recovery(headers, &chosen.record_id, recovery_label, srp.public_a())?;
 
     // If STARTRECOVERY returned a different salt or iteration count (or GETRECORDS
     // omitted srpSalt), re-derive the PBKDF2 secret while reusing the exact
@@ -191,7 +196,7 @@ pub fn recover_escrow_bottle(
     let rec_resp = client.recover(
         headers,
         &chosen.record_id,
-        &config.label,
+        recovery_label,
         &proof.client_m1,
         start.session_id.as_deref(),
     )?;
