@@ -1,27 +1,29 @@
-# aurora-imsg
+# Enclave (`enclave-imsg`)
 
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange?style=flat-square)](https://www.rust-lang.org/)
 [![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-blue?style=flat-square)](LICENSE)
-[![Platform: Aurora Linux (Apple Silicon M1–M6)](https://img.shields.io/badge/platform-Aurora%20Linux%20(M1%E2%80%93M6)-10b981?style=flat-square)](#quick-start)
+[![Platform: Apple Silicon Linux (M1–M6)](https://img.shields.io/badge/platform-Apple%20Silicon%20Linux%20(M1%E2%80%93M6)-10b981?style=flat-square)](#quick-start)
 
-**Native iMessage on Linux for Apple Silicon Macs (M1–M6)** — fork of [`ehmo/imsg`](https://github.com/ehmo/imsg) (by [@synopsi](https://x.com/synopsi)) that talks directly to your Mac's Secure Enclave over Linux `/dev/sep-key`, so iMessage works out of the box with **no macOS boot, no VM, no iPhone dongle, no SIP toggle, and no relay server**.
+**Enclave (`enclave-imsg`)** — pure-Rust iMessage protocol library & `imsg` CLI for Apple Silicon Linux (and any Linux host with a remote BAA signer). Fork of [`ehmo/imsg`](https://github.com/ehmo/imsg) (by [@synopsi](https://x.com/synopsi)) that talks directly to your Mac's Secure Enclave over Linux `/dev/sep-key`, so iMessage works out of the box with **no macOS boot, no VM, no iPhone dongle, no SIP toggle, and no relay server**.
+
+Independent community project. Not affiliated with Apple Inc. or Aurora Silicon.
 
 ## How It Works
 
-1. **Hardware attestation (`/dev/sep-key`):** `aurora-baa-signer` generates hardware-bound P-256 keys inside your Mac's Secure Enclave (private keys never leave SEP silicon) and reads your Mac's silicon identity (`ChipID`, `BoardId`, `ECID`, `AONSecurity`, Device Tree serial) dynamically at runtime.
+1. **Hardware attestation (`/dev/sep-key`):** The local Apple Silicon hardware SEP BAA signer (`aurora-baa-signer`) generates hardware-bound P-256 keys inside your Mac's Secure Enclave (private keys never leave SEP silicon) and reads your Mac's silicon identity (`ChipID`, `BoardId`, `ECID`, `AONSecurity`, Device Tree serial) dynamically at runtime.
 2. **Direct Apple BAA minting (`humb.apple.com`):** Using your SEP's factory-signed attestation, `aurora-baa-signer` mints real Apple-signed Basic Attestation Architecture (BAA) chains for both **APNs** (~3-year validity) and **IDS** (~100-day validity), caching and auto-renewing them locally.
-3. **Pure-Rust iMessage stack (`imsg`):** `imsg` talks to `aurora-baa-signer` over a local Unix socket (`/run/aurora-baa-signer/sock`) to authenticate directly with Apple's `apns-security-v3` courier and register `com.apple.madrid` with PQ3/Tetra end-to-end encryption.
+3. **Pure-Rust iMessage stack (`imsg`):** `imsg` talks to the local hardware SEP BAA signer over a Unix socket (`/run/aurora-baa-signer/sock`) to authenticate directly with Apple's `apns-security-v3` courier and register `com.apple.madrid` with PQ3/Tetra end-to-end encryption.
 
 ## How It Differs from Upstream `ehmo/imsg`
 
-| Area | Upstream `ehmo/imsg` | `aurora-imsg` |
+| Area | Upstream `ehmo/imsg` | `enclave-imsg` |
 | --- | --- | --- |
-| **IDS BAA signing** | Requires a separate jailbroken iOS device or SIP-disabled macOS helper (`--baa-url` / `--baa-cmd`) | Built-in `aurora-baa-signer` daemon talking natively to Linux `/dev/sep-key` on Apple Silicon **M1–M6** (auto-detected) |
+| **IDS BAA signing** | Requires a separate jailbroken iOS device or SIP-disabled macOS helper (`--baa-url` / `--baa-cmd`) | Built-in local Apple Silicon hardware SEP BAA signer (`aurora-baa-signer`) talking natively to Linux `/dev/sep-key` on Apple Silicon **M1–M6** (auto-detected) |
 | **APNs push identity** | Legacy Albert RSA cert / FairPlay key enrollment | Native 3-year **SEP ECDSA BAA** APNs identity using `apns-security-v3` + in-band `0x07 Connect` (`0x5000` BAA presence) |
 | **AuthKit / GSA login** | Generic headers; can fail with `ec=-29004` environment mismatch | Sends your Mac's real Device Tree serial (`X-Apple-I-SRL-NO`), updated AuthKit headers, and automatic reprovision retry on `-29004` |
-| **Setup** | Multi-step manual BAA helper + `imsg setup` | Single `./install.sh` (installs binaries + systemd service) followed by `imsg setup` |
+| **Setup** | Multi-step manual BAA helper + `imsg setup` | Single `./install.sh` (installs binaries + systemd service) followed by `imsg setup` (Desktop UI via [Enclave](https://github.com/AxxzyWasTaken/enclave-messages) or Terminal CLI) |
 
-See [AURORA.md](AURORA.md) for architecture details, systemd hardening, and environment overrides.
+See [AURORA.md](AURORA.md) for local hardware SEP BAA architecture details, systemd hardening, and environment overrides.
 
 ---
 
@@ -31,13 +33,13 @@ See [AURORA.md](AURORA.md) for architecture details, systemd hardening, and envi
 
 ## Quick Start
 
-### Aurora Linux (Apple Silicon M1–M6)
+### Apple Silicon Linux (M1–M6)
 
 Requires Rust (`1.88+`), `protoc`, and a kernel exposing `/dev/sep-key`:
 
 ```bash
-git clone https://github.com/AxxzyWasTaken/aurora-imsg.git
-cd aurora-imsg
+git clone https://github.com/AxxzyWasTaken/enclave-imsg.git
+cd enclave-imsg
 ./install.sh
 imsg setup
 ```
@@ -47,7 +49,7 @@ imsg setup
 ### Install with Cargo
 
 ```bash
-cargo install --git https://github.com/AxxzyWasTaken/aurora-imsg --locked
+cargo install --git https://github.com/AxxzyWasTaken/enclave-imsg --locked
 ```
 
 ### Guided Setup
@@ -233,7 +235,7 @@ Pull requests are not accepted and will be closed. Open an issue for ideas, bug 
 
 ## Disclaimer
 
-`imsg` is an independent protocol research project and is not affiliated with, endorsed by, or sponsored by Apple Inc. Apple, iMessage, APNs, iCloud, Mac, iPhone, and iPad are trademarks of Apple Inc. Use `imsg` only with Apple accounts and devices you own or are authorized to test.
+`Enclave` (`enclave-imsg`) is an independent community project and is not affiliated with, endorsed by, or sponsored by Apple Inc. or Aurora Silicon. Apple, iMessage, APNs, iCloud, Mac, iPhone, and iPad are trademarks of Apple Inc. Use `imsg` only with Apple accounts and devices you own or are authorized to test.
 
 ## License
 

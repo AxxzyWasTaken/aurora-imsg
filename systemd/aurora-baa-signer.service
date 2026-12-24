@@ -1,5 +1,5 @@
 [Unit]
-Description=Aurora Linux Apple Silicon SEP BAA Signer
+Description=Apple Silicon Linux Hardware SEP BAA Signer
 Documentation=file:///usr/local/share/doc/imsg/AURORA.md
 After=network-online.target dev-sep\x2dkey.device
 Wants=network-online.target

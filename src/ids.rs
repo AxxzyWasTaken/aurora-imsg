@@ -1020,7 +1020,7 @@ enum RemoteBaaTransport {
 }
 
 /// Remote Secure Enclave BAA signer client talking to `scripts/baa-signer/baa_signer.m`
-/// (subprocess CLI or HTTP) or natively to the Aurora Linux `aurora-baa-signer`
+/// (subprocess CLI or HTTP) or natively to the local Apple Silicon `aurora-baa-signer`
 /// Unix domain socket daemon.
 #[derive(Clone)]
 pub struct RemoteBaaSigner {
@@ -1099,7 +1099,7 @@ impl RemoteBaaSigner {
 
     /// Resolve a `RemoteBaaSigner` from environment variables (`IMSG_BAA_SIGNER_CMD` /
     /// `IMSG_BAA_CMD`, `IMSG_BAA_SIGNER_URL` / `IMSG_BAA_URL`), automatically falling
-    /// back to the local Aurora Linux `aurora-baa-signer` Unix socket when available.
+    /// back to the local Apple Silicon `aurora-baa-signer` Unix socket when available.
     pub fn from_env() -> Result<Option<Self>> {
         for var in ["IMSG_BAA_SIGNER_CMD", "IMSG_BAA_CMD"] {
             if let Ok(cmd) = std::env::var(var) {

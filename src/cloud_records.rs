@@ -1347,7 +1347,7 @@ where
 }
 
 /// Shared Messages-in-iCloud incremental sync used by both `imsg read` /
-/// `imsg recover-pcs` and Aurora Messages' live backend.
+/// `imsg recover-pcs` and Enclave's live backend.
 ///
 /// 1. Pulls `attachmentManateeZone` metadata incrementally into `store`.
 /// 2. Pulls `chatManateeZone` + `chat1ManateeZone` for display names,

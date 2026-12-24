@@ -1,4 +1,4 @@
-//! Safe userspace wrapper for the Aurora Linux `/dev/sep-key` ioctl ABI.
+//! Safe userspace wrapper for the Apple Silicon Linux `/dev/sep-key` ioctl ABI.
 //!
 //! Matches `drivers/soc/apple/key.rs` (magic `0xB1`, interface version 4):
 //! - `IOC_INFO` (`0x20`, 16 B)
@@ -415,7 +415,7 @@ pub struct SepKeyDevice;
 impl SepKeyDevice {
     pub fn open() -> Result<Self> {
         Err(IMessageError::Crypto(
-            "/dev/sep-key is only available on Aurora Linux".into(),
+            "/dev/sep-key is only available on Apple Silicon Linux".into(),
         ))
     }
 }

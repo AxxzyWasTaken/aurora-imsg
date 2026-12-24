@@ -1,6 +1,6 @@
-# Native Aurora Linux Support (Apple Silicon M1–M6)
+# Native Apple Silicon Linux Hardware SEP BAA Support (M1–M6)
 
-`imsg` includes native Secure Enclave BAA attestation (`aurora-baa-signer`) and native SEP ECDSA APNs support for Apple Silicon Macs running Aurora Linux.
+`imsg` includes a local Apple Silicon hardware Secure Enclave BAA signer (`aurora-baa-signer`) and native SEP ECDSA APNs support for Apple Silicon Macs running Linux with `/dev/sep-key`.
 
 On any Apple Silicon Mac (M1, M2, M3, M4, M5, or M6) with `/dev/sep-key` support:
 
@@ -17,8 +17,8 @@ On any Apple Silicon Mac (M1, M2, M3, M4, M5, or M6) with `/dev/sep-key` support
    - Automatically renews certificates before expiry (`< 14 days` remaining for IDS, `< 30 days` remaining for APNs).
    - Exposes a minimal newline-delimited JSON Unix socket at `/run/aurora-baa-signer/sock` (`0660`, group-accessible to `wheel` / `sudo`).
 2. **`imsg` automatic integration**:
-   - Auto-detects `/run/aurora-baa-signer/sock` (or `$AURORA_BAA_SOCKET`) whenever explicit `--baa-cmd` / `--baa-url` flags are omitted.
-   - `imsg enroll-push` automatically enrolls a 3-year native SEP ECDSA APNs push identity (`--aurora-sep` forces this explicitly) and authenticates in-band over `apns-security-v3` (`0x07 Connect` with BAA presence flags, 2-cert chain, and SEP ECDSA signature).
+   - Auto-detects `/run/aurora-baa-signer/sock` (or `$ENCLAVE_BAA_SOCK` / `$IMSG_BAA_SOCK` / `$AURORA_BAA_SOCKET`) whenever explicit `--baa-cmd` / `--baa-url` flags are omitted.
+   - `imsg enroll-push` automatically enrolls a 3-year native SEP ECDSA APNs push identity (`--sep-baa` / `--aurora-sep` forces this explicitly) and authenticates in-band over `apns-security-v3` (`0x07 Connect` with BAA presence flags, 2-cert chain, and SEP ECDSA signature).
    - `imsg register`, `imsg verify --baa-only`, `imsg setup`, and `imsg listen --auto-renew` automatically use the native SEP BAA signer with zero extra flags.
 
 ## Quick Install
@@ -62,7 +62,7 @@ imsg login
 imsg auth-cert
 
 # Enroll 3-year native SEP ECDSA APNs push identity
-imsg enroll-push --aurora-sep
+imsg enroll-push --sep-baa
 
 # Register device on IDS with automatic SEP BAA attestation
 imsg register --handle you@example.com
@@ -74,7 +74,7 @@ imsg verify --loopback
 
 ## Environment Overrides
 
-- `AURORA_BAA_SOCKET` — override Unix socket path (default `/run/aurora-baa-signer/sock`).
+- `ENCLAVE_BAA_SOCK` / `IMSG_BAA_SOCK` / `AURORA_BAA_SOCKET` — override Unix socket path (default `/run/aurora-baa-signer/sock`).
 - `AURORA_BAA_OS_BUILD` — override `OsBuildVersion` sent to Humbug (default `24E263`).
 - `AURORA_BAA_GROUP` — override socket group in `install.sh` (auto-detects `wheel` or `sudo`).
 

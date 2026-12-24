@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${PREFIX:-/usr/local}"
 BIN_DIR="${PREFIX}/bin"
 SERVICE_DST="/etc/systemd/system/aurora-baa-signer.service"
-SOCKET_PATH="${AURORA_BAA_SOCKET:-/run/aurora-baa-signer/sock}"
+SOCKET_PATH="${ENCLAVE_BAA_SOCK:-${IMSG_BAA_SOCK:-${AURORA_BAA_SOCKET:-/run/aurora-baa-signer/sock}}}"
 
 die() {
     echo "error: $*" >&2
@@ -17,7 +17,7 @@ info() {
 }
 
 if [[ ! -e /dev/sep-key ]]; then
-    die "/dev/sep-key not found. This installer requires an Apple Silicon Mac running an Aurora Linux kernel with apple-sep key support."
+    die "/dev/sep-key not found. This installer requires an Apple Silicon Mac running a Linux kernel with apple-sep key support."
 fi
 
 # Choose socket group: wheel (Arch/Fedora) -> sudo (Debian/Ubuntu) -> primary group of invoking user.

@@ -1,4 +1,4 @@
-//! `aurora-baa-signer`: native Aurora Linux Apple Silicon SEP BAA daemon & CLI.
+//! `aurora-baa-signer`: local Apple Silicon Linux hardware SEP BAA daemon & CLI.
 //!
 //! Usage:
 //!   aurora-baa-signer daemon [--socket PATH] [--state-dir DIR] [--group GROUP]
@@ -171,7 +171,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs> {
 }
 
 fn print_help() {
-    eprintln!("aurora-baa-signer {VERSION} - Aurora Linux Apple Silicon SEP BAA signer");
+    eprintln!("aurora-baa-signer {VERSION} - Apple Silicon Linux hardware SEP BAA signer");
     eprintln!();
     eprintln!("Usage:");
     eprintln!("  aurora-baa-signer daemon [--socket PATH] [--state-dir DIR] [--group GROUP]");
@@ -274,7 +274,7 @@ fn cmd_daemon(socket: &Path, state_dir: &Path, group: Option<&str>) -> Result<()
 #[cfg(not(target_os = "linux"))]
 fn cmd_daemon(_socket: &Path, _state_dir: &Path, _group: Option<&str>) -> Result<()> {
     Err(IMessageError::Crypto(
-        "aurora-baa-signer daemon requires Aurora Linux with /dev/sep-key".into(),
+        "aurora-baa-signer daemon requires Apple Silicon Linux with /dev/sep-key".into(),
     ))
 }
 

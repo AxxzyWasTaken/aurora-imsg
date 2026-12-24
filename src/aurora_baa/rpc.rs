@@ -18,21 +18,50 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/run/aurora-baa-signer/sock";
+pub const LEGACY_ALT_SOCKET_PATH: &str = "/run/aurora-baa/baa.sock";
 pub const SOCKET_ENV_VAR: &str = "AURORA_BAA_SOCKET";
+const SOCKET_ENV_VARS: &[&str] = &[
+    "ENCLAVE_BAA_SOCK",
+    "ENCLAVE_BAA_SOCKET",
+    "IMSG_BAA_SOCK",
+    "IMSG_BAA_SOCKET",
+    SOCKET_ENV_VAR,
+    "AURORA_BAA_SOCK",
+];
 pub const MAX_RPC_LINE_BYTES: usize = 64 * 1024;
 const MAX_SIGN_PAYLOAD_BYTES: usize = 32 * 1024;
 
 const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Resolve the Aurora BAA signer Unix socket path (`AURORA_BAA_SOCKET` or default).
+fn resolve_socket_path_with<F, E>(get_env: F, exists: E) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+    E: Fn(&Path) -> bool,
+{
+    for var in SOCKET_ENV_VARS {
+        if let Some(val) = get_env(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+    }
+    let primary = PathBuf::from(DEFAULT_SOCKET_PATH);
+    if !exists(&primary) {
+        let alt = PathBuf::from(LEGACY_ALT_SOCKET_PATH);
+        if exists(&alt) {
+            return alt;
+        }
+    }
+    primary
+}
+
+/// Resolve the local hardware SEP BAA signer Unix socket path
+/// (`ENCLAVE_BAA_SOCK`, `ENCLAVE_BAA_SOCKET`, `IMSG_BAA_SOCK`, `IMSG_BAA_SOCKET`,
+/// `AURORA_BAA_SOCKET`, `AURORA_BAA_SOCK`, or default `/run/aurora-baa-signer/sock`).
 pub fn resolve_socket_path() -> PathBuf {
-    std::env::var(SOCKET_ENV_VAR)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH))
+    resolve_socket_path_with(|k| std::env::var(k).ok(), |p| p.exists())
 }
 
 /// Public daemon status returned by `{"op":"status"}` (no serial number or ECID).
@@ -577,5 +606,49 @@ mod tests {
         assert!(st1.apns_ready);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_socket_path_prefers_new_aliases_and_preserves_legacy() {
+        let p = resolve_socket_path_with(
+            |k| match k {
+                "ENCLAVE_BAA_SOCK" => Some("/tmp/enclave.sock".into()),
+                "AURORA_BAA_SOCKET" => Some("/tmp/aurora.sock".into()),
+                _ => None,
+            },
+            |_| false,
+        );
+        assert_eq!(p, PathBuf::from("/tmp/enclave.sock"));
+
+        let p = resolve_socket_path_with(
+            |k| match k {
+                "IMSG_BAA_SOCK" => Some("/tmp/imsg.sock".into()),
+                "AURORA_BAA_SOCKET" => Some("/tmp/aurora.sock".into()),
+                _ => None,
+            },
+            |_| false,
+        );
+        assert_eq!(p, PathBuf::from("/tmp/imsg.sock"));
+
+        let p = resolve_socket_path_with(
+            |k| (k == "AURORA_BAA_SOCKET").then(|| "/tmp/aurora-socket.sock".into()),
+            |_| false,
+        );
+        assert_eq!(p, PathBuf::from("/tmp/aurora-socket.sock"));
+
+        let p = resolve_socket_path_with(
+            |k| (k == "AURORA_BAA_SOCK").then(|| "/tmp/aurora-sock.sock".into()),
+            |_| false,
+        );
+        assert_eq!(p, PathBuf::from("/tmp/aurora-sock.sock"));
+
+        let p = resolve_socket_path_with(|_| None, |_| false);
+        assert_eq!(p, PathBuf::from(DEFAULT_SOCKET_PATH));
+
+        let p = resolve_socket_path_with(
+            |_| None,
+            |path| path == Path::new(LEGACY_ALT_SOCKET_PATH),
+        );
+        assert_eq!(p, PathBuf::from(LEGACY_ALT_SOCKET_PATH));
     }
 }

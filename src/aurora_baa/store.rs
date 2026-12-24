@@ -1,4 +1,4 @@
-//! Persistent auto-renewing storage for Aurora SEP BAA key handles and
+//! Persistent auto-renewing storage for Apple Silicon hardware SEP BAA key handles and
 //! Humbug-minted certificate chains (`/var/lib/aurora-baa-signer/{ids,apns}.json`).
 
 use crate::aurora_baa::humbug::{

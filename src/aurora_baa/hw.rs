@@ -1,7 +1,7 @@
 //! Apple Silicon hardware identity discovery from SEP DAK attestation (`oska(9, 2)`)
 //! and Linux Device Tree (`/sys/firmware/devicetree/base`).
 //!
-//! Works across all Aurora Apple Silicon Macs (M1, M2, M3, M4, M5, M6) with zero
+//! Works across Apple Silicon Macs (M1, M2, M3, M4, M5, M6) running Linux with zero
 //! hardcoded hardware identifiers.
 
 use crate::aurora_baa::sep::{SepKeyBackend, ATTEST_GEN_COMMITTED, SYSKEY_DAK};

@@ -1,4 +1,4 @@
-//! Native Aurora Linux Apple Silicon Secure Enclave BAA attestation and signing.
+//! Native Apple Silicon Linux hardware Secure Enclave BAA attestation and signing.
 //!
 //! Provides direct `/dev/sep-key` hardware key creation, attestation, and ECDSA
 //! P-256 signing, automatic hardware ID discovery from DAK attestation + Device

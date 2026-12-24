@@ -769,7 +769,7 @@ fn cmd_enroll_push(dir: &Path, force: bool, aurora_sep: bool) -> Result<()> {
     let use_aurora = aurora_sep || should_default_to_aurora_sep_push();
     let push = if use_aurora {
         println!(
-            "Enrolling native Aurora SEP BAA APNs push certificate (com.apple.apsd) and connecting to courier..."
+            "Enrolling via local Apple Silicon hardware SEP BAA APNs push certificate (com.apple.apsd) and connecting to courier..."
         );
         obtain_push_identity_aurora_sep(None)?
     } else {
@@ -781,7 +781,7 @@ fn cmd_enroll_push(dir: &Path, force: bool, aurora_sep: bool) -> Result<()> {
         .map(|(_, na)| format_validity(na).1)
         .unwrap_or_else(|_| "unknown".into());
     let mode = if push.is_aurora_sep_baa() {
-        "aurora-sep-baa"
+        "hardware-sep-baa"
     } else {
         "albert-rsa"
     };
@@ -946,7 +946,7 @@ fn cmd_doctor(dir: &Path) -> Result<i32> {
         let aurora = AuroraBaaClient::default_socket();
         if aurora.is_available() {
             println!(
-                "[OK]      Native Aurora SEP BAA signer socket active ({})",
+                "[OK]      Local Apple Silicon hardware SEP BAA signer socket active ({})",
                 aurora.socket_path().display()
             );
         }
@@ -961,7 +961,7 @@ fn cmd_doctor(dir: &Path) -> Result<i32> {
     }
 }
 
-const AURORA_MESSAGES_REPO_URL: &str = "https://github.com/AxxzyWasTaken/aurora-messages";
+const ENCLAVE_MESSAGES_REPO_URL: &str = "https://github.com/AxxzyWasTaken/enclave-messages";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SetupMode {
@@ -1016,48 +1016,55 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn find_aurora_messages_bin_in(
+fn find_enclave_messages_bin_in(
     override_bin: Option<PathBuf>,
+    legacy_override_bin: Option<PathBuf>,
     sibling_dir: Option<PathBuf>,
     path_env: Option<&std::ffi::OsStr>,
+    fixed_dirs: &[&str],
     home_dir: Option<PathBuf>,
 ) -> Option<PathBuf> {
-    if let Some(p) = override_bin {
-        if is_executable_file(&p) {
-            return Some(p);
-        }
-    }
-    if let Some(dir) = sibling_dir {
-        let candidate = dir.join("aurora-messages");
+    for candidate in [override_bin, legacy_override_bin].into_iter().flatten() {
         if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
-    if let Some(paths) = path_env {
-        for dir in std::env::split_paths(paths) {
-            let candidate = dir.join("aurora-messages");
+    for bin_name in ["enclave-messages", "aurora-messages"] {
+        if let Some(dir) = sibling_dir.as_deref() {
+            let candidate = dir.join(bin_name);
             if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
-    }
-    for fixed in ["/usr/local/bin/aurora-messages", "/usr/bin/aurora-messages"] {
-        let p = PathBuf::from(fixed);
-        if is_executable_file(&p) {
-            return Some(p);
+        if let Some(paths) = path_env {
+            for dir in std::env::split_paths(paths) {
+                let candidate = dir.join(bin_name);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
         }
-    }
-    if let Some(home) = home_dir {
-        let p = home.join(".local/bin/aurora-messages");
-        if is_executable_file(&p) {
-            return Some(p);
+        for fixed_dir in fixed_dirs {
+            let p = Path::new(fixed_dir).join(bin_name);
+            if is_executable_file(&p) {
+                return Some(p);
+            }
+        }
+        if let Some(home) = home_dir.as_deref() {
+            let p = home.join(".local/bin").join(bin_name);
+            if is_executable_file(&p) {
+                return Some(p);
+            }
         }
     }
     None
 }
 
-fn find_aurora_messages_bin() -> Option<PathBuf> {
-    let override_bin = std::env::var_os("AURORA_MESSAGES_BIN")
+fn find_enclave_messages_bin() -> Option<PathBuf> {
+    let override_bin = std::env::var_os("ENCLAVE_MESSAGES_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let legacy_override_bin = std::env::var_os("AURORA_MESSAGES_BIN")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let sibling_dir = std::env::current_exe()
@@ -1065,7 +1072,14 @@ fn find_aurora_messages_bin() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let path_env = std::env::var_os("PATH");
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
-    find_aurora_messages_bin_in(override_bin, sibling_dir, path_env.as_deref(), home_dir)
+    find_enclave_messages_bin_in(
+        override_bin,
+        legacy_override_bin,
+        sibling_dir,
+        path_env.as_deref(),
+        &["/usr/local/bin", "/usr/bin"],
+        home_dir,
+    )
 }
 
 fn has_graphical_display() -> bool {
@@ -1080,11 +1094,8 @@ fn has_graphical_display() -> bool {
     false
 }
 
-fn launch_aurora_messages_ui(bin: &Path, dir: &Path) -> Result<()> {
-    println!(
-        "Launching Aurora Messages UI setup ({})...",
-        bin.display()
-    );
+fn launch_enclave_messages_ui(bin: &Path, dir: &Path) -> Result<()> {
+    println!("Launching Enclave UI setup ({})...", bin.display());
     let status = std::process::Command::new(bin)
         .arg("--setup")
         .arg("--state-dir")
@@ -1098,13 +1109,14 @@ fn launch_aurora_messages_ui(bin: &Path, dir: &Path) -> Result<()> {
         })?;
     if !status.success() {
         return Err(IMessageError::Protocol(format!(
-            "aurora-messages exited with status {status}"
+            "Enclave UI ({}) exited with status {status}",
+            bin.display()
         )));
     }
     Ok(())
 }
 
-fn install_aurora_messages_ui() -> Result<Option<PathBuf>> {
+fn install_enclave_messages_ui() -> Result<Option<PathBuf>> {
     let mut suffix = [0u8; 6];
     rand::rngs::OsRng.fill_bytes(&mut suffix);
     let base = std::env::var_os("XDG_CACHE_HOME")
@@ -1112,10 +1124,10 @@ fn install_aurora_messages_ui() -> Result<Option<PathBuf>> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(std::env::temp_dir);
-    let tmp_dir = base.join(format!("aurora-messages-install-{}", hex::encode(suffix)));
-    println!("Cloning {AURORA_MESSAGES_REPO_URL}...");
+    let tmp_dir = base.join(format!("enclave-messages-install-{}", hex::encode(suffix)));
+    println!("Cloning {ENCLAVE_MESSAGES_REPO_URL}...");
     let clone_status = std::process::Command::new("git")
-        .args(["clone", "--depth", "1", AURORA_MESSAGES_REPO_URL])
+        .args(["clone", "--depth", "1", ENCLAVE_MESSAGES_REPO_URL])
         .arg(&tmp_dir)
         .status()
         .map_err(|e| {
@@ -1127,10 +1139,10 @@ fn install_aurora_messages_ui() -> Result<Option<PathBuf>> {
     if !clone_status.success() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(IMessageError::Protocol(format!(
-            "git clone {AURORA_MESSAGES_REPO_URL} failed ({clone_status})"
+            "git clone {ENCLAVE_MESSAGES_REPO_URL} failed ({clone_status})"
         )));
     }
-    println!("Building and installing Aurora Messages (this may take a few minutes)...");
+    println!("Building and installing Enclave (this may take a few minutes)...");
     let install_status = std::process::Command::new("bash")
         .arg(tmp_dir.join("install.sh"))
         .current_dir(&tmp_dir)
@@ -1144,10 +1156,10 @@ fn install_aurora_messages_ui() -> Result<Option<PathBuf>> {
     })?;
     if !status.success() {
         return Err(IMessageError::Protocol(format!(
-            "aurora-messages install.sh failed ({status})"
+            "enclave-messages install.sh failed ({status})"
         )));
     }
-    Ok(find_aurora_messages_bin())
+    Ok(find_enclave_messages_bin())
 }
 
 fn cmd_setup(dir: &Path, mode: SetupMode) -> Result<()> {
@@ -1159,14 +1171,14 @@ fn cmd_setup(dir: &Path, mode: SetupMode) -> Result<()> {
         SetupMode::Ui => SetupMode::Ui,
         SetupMode::Cli => SetupMode::Cli,
         SetupMode::Prompt => {
-            let ui_bin = find_aurora_messages_bin();
+            let ui_bin = find_enclave_messages_bin();
             let has_gui = has_graphical_display();
             let ui_status = match &ui_bin {
                 Some(p) => format!("installed at {}", p.display()),
                 None => "not installed yet".to_owned(),
             };
             println!("Choose setup interface:");
-            println!("  1) Desktop UI — Aurora Messages ({ui_status})");
+            println!("  1) Desktop UI — Enclave ({ui_status})");
             println!("  2) Terminal CLI — guided 6-step text setup");
             if !has_gui {
                 println!("  (no graphical display detected — defaulting to Terminal CLI)");
@@ -1199,23 +1211,23 @@ fn cmd_setup(dir: &Path, mode: SetupMode) -> Result<()> {
     };
 
     if chosen == SetupMode::Ui {
-        if let Some(bin) = find_aurora_messages_bin() {
-            return launch_aurora_messages_ui(&bin, dir);
+        if let Some(bin) = find_enclave_messages_bin() {
+            return launch_enclave_messages_ui(&bin, dir);
         }
-        println!("Aurora Messages desktop app was not found on PATH.");
-        println!("Repo: {AURORA_MESSAGES_REPO_URL}");
+        println!("Enclave desktop app was not found on PATH.");
+        println!("Repo: {ENCLAVE_MESSAGES_REPO_URL}");
         if mode == SetupMode::Ui {
             return Err(IMessageError::Protocol(format!(
-                "aurora-messages binary not found; install from {AURORA_MESSAGES_REPO_URL} or run `imsg setup --cli`"
+                "enclave-messages binary not found; install from {ENCLAVE_MESSAGES_REPO_URL} or run `imsg setup --cli`"
             )));
         }
-        let ans = prompt_line("Clone and install Aurora Messages now (requires git + cargo)? [Y/n]: ")?;
+        let ans = prompt_line("Clone and install Enclave now (requires git + cargo)? [Y/n]: ")?;
         if ans.is_empty() || ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes") {
-            match install_aurora_messages_ui()? {
-                Some(bin) => return launch_aurora_messages_ui(&bin, dir),
+            match install_enclave_messages_ui()? {
+                Some(bin) => return launch_enclave_messages_ui(&bin, dir),
                 None => {
                     return Err(IMessageError::Protocol(
-                        "Aurora Messages installed, but `aurora-messages` was not found on PATH — add ~/.local/bin to PATH or set AURORA_MESSAGES_BIN".into(),
+                        "Enclave installed, but `enclave-messages` was not found on PATH — add ~/.local/bin to PATH or set ENCLAVE_MESSAGES_BIN".into(),
                     ));
                 }
             }
@@ -1292,7 +1304,7 @@ fn cmd_setup_cli(dir: &Path) -> Result<()> {
         println!("APNs push identity is already configured.");
     } else if AuroraBaaClient::default_socket().is_available() {
         println!("Choose how to configure an APNs push certificate:");
-        println!("  1) Enroll natively via Aurora SEP BAA (recommended — 3-year ECDSA cert)");
+        println!("  1) Enroll natively via Apple Silicon hardware SEP BAA (recommended — 3-year ECDSA cert)");
         println!("  2) Import existing Apple Push Services cert and private key");
         println!("  3) Enroll via Apple Albert (requires IMSG_ALBERT_FAIRPLAY_KEY_B64 + cert chain)");
         let choice = prompt_line("Select [1]: ")?;
@@ -1379,7 +1391,7 @@ fn cmd_setup_cli(dir: &Path) -> Result<()> {
         println!("Valid IDS certificate and PQ3 keys already exist.");
     } else if AuroraBaaClient::default_socket().is_available() {
         println!(
-            "Native Aurora SEP BAA signer detected at {}; registering automatically...",
+            "Local Apple Silicon hardware SEP BAA signer detected at {}; registering automatically...",
             AuroraBaaClient::default_socket().socket_path().display()
         );
         cmd_register(dir, Some(&handle), true, None, None, None, false, false)?;
@@ -3904,7 +3916,7 @@ fn cmd_import(
 }
 
 fn print_help(dir: &Path) {
-    eprintln!("imsg {} - pure-Rust iMessage client and CLI", VERSION);
+    eprintln!("imsg {} (Enclave) - pure-Rust iMessage client and CLI", VERSION);
     eprintln!("state dir: {} (override via IMSG_STATE_DIR)", dir.display());
     eprintln!();
     eprintln!("Getting started:");
@@ -3919,7 +3931,7 @@ fn print_help(dir: &Path) {
     eprintln!("  login                              GrandSlam + MME login (prompts or reads env vars)");
     eprintln!("  twofa <code>                       Submit 6-digit 2FA code");
     eprintln!("  auth-cert [--force]                Mint and save an Apple IDS auth cert (authenticateDS)");
-    eprintln!("  enroll-push [--aurora-sep] [--force] Enroll APNs push cert (auto Aurora SEP or Albert) and fetch token");
+    eprintln!("  enroll-push [--sep-baa] [--force]  Enroll APNs push cert (auto hardware SEP BAA or Albert) and fetch token");
     eprintln!("  import-push <cert> <key> [--connect] Import APNs push cert+key (PEM/DER) and optionally fetch token");
     eprintln!("  register [--handle <uri>] [--baa-url URL [--baa-token TOK] | --baa-cmd CMD] [--force] [--skip-verify]");
     eprintln!("                                     Register com.apple.madrid with persistent NGM/PQ3 identity (verifies reachability)");
@@ -4020,8 +4032,8 @@ fn main() {
         }
         "enroll-push" => {
             let force = args.iter().any(|a| a == "--force");
-            let aurora_sep = args.iter().any(|a| a == "--aurora-sep");
-            cmd_enroll_push(&dir, force, aurora_sep).map(|_| 0)
+            let sep_baa = args.iter().any(|a| a == "--sep-baa" || a == "--aurora-sep");
+            cmd_enroll_push(&dir, force, sep_baa).map(|_| 0)
         }
         "import-push" => match (args.get(2), args.get(3)) {
             (Some(cert), Some(key)) => {
@@ -4623,45 +4635,86 @@ mod tests {
     }
 
     #[test]
-    fn find_aurora_messages_bin_prefers_override_then_sibling_then_path() {
+    fn find_enclave_messages_bin_prefers_override_then_enclave_then_legacy() {
         let mut suffix = [0u8; 6];
         rand::rngs::OsRng.fill_bytes(&mut suffix);
         let root = std::env::temp_dir().join(format!("imsg-ui-find-{}", hex::encode(suffix)));
         let dir_a = root.join("a");
         let dir_b = root.join("b");
+        let dir_legacy = root.join("legacy");
         std::fs::create_dir_all(&dir_a).unwrap();
         std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_legacy).unwrap();
 
-        let bin_a = dir_a.join("aurora-messages");
-        let bin_b = dir_b.join("aurora-messages");
-        std::fs::write(&bin_a, b"#!/bin/sh\n").unwrap();
-        std::fs::write(&bin_b, b"#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&bin_a, std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::fs::set_permissions(&bin_b, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin_a = dir_a.join("enclave-messages");
+        let bin_b = dir_b.join("enclave-messages");
+        let bin_legacy = dir_legacy.join("aurora-messages");
+        for p in [&bin_a, &bin_b, &bin_legacy] {
+            std::fs::write(p, b"#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
 
-        // Override wins over sibling & PATH.
+        // ENCLAVE_MESSAGES_BIN override wins over legacy override, sibling, and PATH.
         assert_eq!(
-            find_aurora_messages_bin_in(
+            find_enclave_messages_bin_in(
                 Some(bin_a.clone()),
+                Some(bin_legacy.clone()),
                 Some(dir_b.clone()),
                 Some(dir_b.as_os_str()),
+                &[],
                 None
             ),
             Some(bin_a.clone())
         );
-        // Sibling wins over PATH.
+        // Legacy AURORA_MESSAGES_BIN override works when ENCLAVE_MESSAGES_BIN is absent.
         assert_eq!(
-            find_aurora_messages_bin_in(None, Some(dir_b.clone()), Some(dir_a.as_os_str()), None),
-            Some(bin_b.clone())
+            find_enclave_messages_bin_in(
+                None,
+                Some(bin_legacy.clone()),
+                Some(dir_b.clone()),
+                Some(dir_a.as_os_str()),
+                &[],
+                None
+            ),
+            Some(bin_legacy.clone())
+        );
+        // `enclave-messages` in PATH beats legacy `aurora-messages` in sibling dir.
+        assert_eq!(
+            find_enclave_messages_bin_in(
+                None,
+                None,
+                Some(dir_legacy.clone()),
+                Some(dir_a.as_os_str()),
+                &[],
+                None
+            ),
+            Some(bin_a.clone())
+        );
+        // Sibling `enclave-messages` wins over PATH `enclave-messages`.
+        assert_eq!(
+            find_enclave_messages_bin_in(
+                None,
+                None,
+                Some(dir_b.clone()),
+                Some(dir_a.as_os_str()),
+                &[],
+                None
+            ),
+            Some(bin_b)
         );
         // PATH lookup works when no override/sibling.
         assert_eq!(
-            find_aurora_messages_bin_in(None, None, Some(dir_a.as_os_str()), None),
+            find_enclave_messages_bin_in(None, None, None, Some(dir_a.as_os_str()), &[], None),
             Some(bin_a)
+        );
+        // Fallback to legacy `aurora-messages` works when `enclave-messages` is absent.
+        assert_eq!(
+            find_enclave_messages_bin_in(None, None, Some(dir_legacy), None, &[], None),
+            Some(bin_legacy)
         );
         let _ = std::fs::remove_dir_all(&root);
     }

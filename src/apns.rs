@@ -998,7 +998,7 @@ pub struct PushSignatureMaterial {
 pub enum PushKey {
     /// Software RSA-1024/2048 push key (Albert activation or imported key).
     Rsa(RsaPrivateKey),
-    /// Native Aurora Linux Apple Silicon SEP ECDSA P-256 BAA key (`com.apple.apsd`).
+    /// Native Apple Silicon Linux hardware SEP ECDSA P-256 BAA key (`com.apple.apsd`).
     AuroraSepBaa {
         socket_path: PathBuf,
         cert_chain_der: Vec<Vec<u8>>,
@@ -1024,7 +1024,7 @@ impl std::fmt::Debug for PushKey {
     }
 }
 
-/// Persistent APNs push identity: RSA or Aurora SEP BAA key, DER certificate,
+/// Persistent APNs push identity: RSA or Apple Silicon hardware SEP BAA key, DER certificate,
 /// and 32-byte base push token assigned by `ConnectAck` (`0x08`).
 #[derive(Clone)]
 pub struct PushIdentity {
@@ -1122,14 +1122,16 @@ impl PushIdentity {
         }
     }
 
-    /// Construct a `PushIdentity` backed by the Aurora Linux SEP BAA daemon (`com.apple.apsd`).
+    /// Construct a `PushIdentity` backed by the local Apple Silicon hardware SEP BAA daemon (`com.apple.apsd`).
     pub fn from_aurora_sep_baa(
         socket_path: PathBuf,
         cert_chain_der: Vec<Vec<u8>>,
         token: Vec<u8>,
     ) -> Result<Self> {
         let leaf_der = cert_chain_der.first().cloned().ok_or_else(|| {
-            IMessageError::Apns("Aurora SEP BAA push identity requires at least a leaf cert".into())
+            IMessageError::Apns(
+                "Apple Silicon hardware SEP BAA push identity requires at least a leaf cert".into(),
+            )
         })?;
         Ok(Self {
             key: PushKey::AuroraSepBaa {
@@ -1141,7 +1143,7 @@ impl PushIdentity {
         })
     }
 
-    /// Return true if this push identity uses native Aurora SEP BAA ECDSA signing.
+    /// Return true if this push identity uses native Apple Silicon hardware SEP BAA ECDSA signing.
     pub fn is_aurora_sep_baa(&self) -> bool {
         matches!(self.key, PushKey::AuroraSepBaa { .. })
     }
@@ -1679,7 +1681,7 @@ pub fn obtain_push_identity_with_key(fairplay_key: &RsaPrivateKey) -> Result<Pus
     })
 }
 
-/// Obtain a native Aurora Linux SEP BAA APNs push identity (`com.apple.apsd`, ~3-year
+/// Obtain a native Apple Silicon hardware SEP BAA APNs push identity (`com.apple.apsd`, ~3-year
 /// ECDSA P-256 certificate chain) and connect to Apple's APNs courier to obtain the
 /// 32-byte base push token.
 pub fn obtain_push_identity_aurora_sep(socket_path: Option<PathBuf>) -> Result<PushIdentity> {
@@ -2823,7 +2825,7 @@ pub fn build_connect_attrs_ecdsa_with_signer(
 }
 
 /// Build the `0x07` Connect packet attributes with explicit in-band ECDSA cert chain/nonce/sig
-/// signed via the Aurora Linux SEP BAA daemon (`BaaProfile::Apns`).
+/// signed via the local Apple Silicon hardware SEP BAA daemon (`BaaProfile::Apns`).
 pub fn build_connect_attrs_ecdsa(
     cert_chain_der: &[Vec<u8>],
     socket_path: &Path,
@@ -3043,7 +3045,7 @@ impl Courier {
         Self::connect_with_push_key(cert_der, &PushKey::Rsa(key.clone()), prev_token)
     }
 
-    /// Connect to a randomly selected courier host using either an RSA or Aurora SEP BAA push key.
+    /// Connect to a randomly selected courier host using either an RSA or hardware SEP BAA push key.
     pub fn connect_with_push_key(
         cert_der: &[u8],
         key: &PushKey,
@@ -3067,7 +3069,7 @@ impl Courier {
         Self::connect_to_with_push_key(host, port, cert_der, &PushKey::Rsa(key.clone()), prev_token)
     }
 
-    /// Connect to a specific courier `host` and `port` using either an RSA or Aurora SEP BAA push key.
+    /// Connect to a specific courier `host` and `port` using either an RSA or hardware SEP BAA push key.
     pub fn connect_to_with_push_key(
         host: &str,
         port: u16,
