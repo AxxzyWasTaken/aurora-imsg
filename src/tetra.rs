@@ -1041,14 +1041,14 @@ impl SymmetricChain {
         }
 
         if discard {
-            self.message_keys.remove(&index).ok_or_else(|| {
-                IMessageError::Crypto("Tetra message key was already discarded".into())
-            })
+            self.message_keys
+                .remove(&index)
+                .ok_or(IMessageError::TetraKeyConsumed)
         } else {
             self.message_keys
                 .get(&index)
                 .cloned()
-                .ok_or_else(|| IMessageError::Crypto("Tetra message key is unavailable".into()))
+                .ok_or(IMessageError::TetraKeyConsumed)
         }
     }
 }
@@ -1113,15 +1113,19 @@ impl<S> TetraSessionStore<S> {
     where
         F: FnMut(&mut S) -> Result<R>,
     {
+        let mut last_error = None;
         if let Some(hash) = prekey_hash {
             if self.default.prekey_hash == hash {
                 return open(&mut self.default.state);
             }
-        } else if let Ok(result) = open(&mut self.default.state) {
-            return Ok(result);
+        } else {
+            match open(&mut self.default.state) {
+                Ok(result) => return Ok(result),
+                Err(IMessageError::TetraKeyConsumed) => return Err(IMessageError::TetraKeyConsumed),
+                Err(error) => last_error = Some(error),
+            }
         }
 
-        let mut last_error = None;
         for index in 0..self.others.len() {
             if prekey_hash.is_some_and(|hash| self.others[index].prekey_hash != hash) {
                 continue;
@@ -1130,6 +1134,9 @@ impl<S> TetraSessionStore<S> {
                 Ok(result) => {
                     self.make_default(index);
                     return Ok(result);
+                }
+                Err(IMessageError::TetraKeyConsumed) => {
+                    return Err(IMessageError::TetraKeyConsumed);
                 }
                 Err(error) => last_error = Some(error),
             }

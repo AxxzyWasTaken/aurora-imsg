@@ -34,11 +34,11 @@ use rand::RngCore as _;
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256, Sha384};
 use std::collections::VecDeque;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
 // ---------------------------------------------------------------------------
@@ -62,6 +62,25 @@ pub const COURIER_PORT_PRIMARY: u16 = 5223;
 
 /// Alternate APNs courier TLS port (for networks blocking 5223).
 pub const COURIER_PORT_FALLBACK: u16 = 443;
+
+/// Total TCP connect budget across resolved courier socket addresses.
+const COURIER_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Per-address TCP connect cap when DNS returns multiple addresses (e.g. IPv4 + IPv6).
+const COURIER_TCP_PER_ADDR_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounded timeout for the courier TLS handshake before restoring [`COURIER_IO_TIMEOUT`].
+const COURIER_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Steady-state courier socket read/write timeout after TLS handshake completes.
+const COURIER_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum distinct courier shards tried per automatic connect call when rotating on failure.
+const COURIER_ROTATION_ATTEMPTS: usize = 2;
+
+/// Prime stride against `DEFAULT_COURIER_HOST_COUNT` (50) so consecutive rotations
+/// spread across distinct courier shards.
+const COURIER_ROTATION_STRIDE: u32 = 17;
 
 /// ALPN protocol offered by packed APNs courier clients.
 pub const APNS_ALPN_PACK_V1: &str = "apns-pack-v1";
@@ -3179,6 +3198,8 @@ pub struct Courier {
     next_id: u32,
     enabled_topics: Vec<String>,
     poisoned: bool,
+    #[cfg(test)]
+    outbound_capture: Option<Vec<(String, Vec<u8>)>>,
 }
 
 impl Courier {
@@ -3186,6 +3207,18 @@ impl Courier {
     /// [`crate::messages::Messenger`] via queued notifications without live TLS I/O.
     #[cfg(test)]
     pub(crate) fn dummy_for_test(token: Vec<u8>) -> Self {
+        Self::dummy_for_test_inner(token, false)
+    }
+
+    /// Construct an offline test `Courier` that captures outbound `send_message`
+    /// payloads in memory instead of writing to the dummy TLS stream.
+    #[cfg(test)]
+    pub(crate) fn dummy_capturing_for_test(token: Vec<u8>) -> Self {
+        Self::dummy_for_test_inner(token, true)
+    }
+
+    #[cfg(test)]
+    fn dummy_for_test_inner(token: Vec<u8>, capture: bool) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
         let addr = listener.local_addr().expect("loopback addr");
         let tcp = TcpStream::connect(addr).expect("loopback connect");
@@ -3206,7 +3239,16 @@ impl Courier {
                 "com.apple.private.ids".to_owned(),
             ],
             poisoned: false,
+            outbound_capture: capture.then(Vec::new),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_captured_messages(&mut self) -> Vec<(String, Vec<u8>)> {
+        self.outbound_capture
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// Connect to a randomly selected `<1..50>-courier.push.apple.com:5223` host,
@@ -3220,7 +3262,8 @@ impl Courier {
         Self::connect_with_push_key(cert_der, &PushKey::Rsa(key.clone()), prev_token)
     }
 
-    /// Connect to a randomly selected courier host using either an RSA or hardware SEP BAA push key.
+    /// Connect to a randomly selected courier host using either an RSA or hardware SEP BAA push key,
+    /// rotating to another shard if TCP connect or TLS handshake stalls/fails.
     pub fn connect_with_push_key(
         cert_der: &[u8],
         key: &PushKey,
@@ -3228,9 +3271,37 @@ impl Courier {
     ) -> Result<Self> {
         let mut r = [0u8; 4];
         rand::rngs::OsRng.fill_bytes(&mut r);
-        let idx = (u32::from_be_bytes(r) % DEFAULT_COURIER_HOST_COUNT) + 1;
-        let host = format!("{idx}-{DEFAULT_COURIER_HOSTNAME}");
-        Self::connect_to_with_push_key(&host, COURIER_PORT_PRIMARY, cert_der, key, prev_token)
+        let start_idx = u32::from_be_bytes(r) % DEFAULT_COURIER_HOST_COUNT;
+        let hosts = select_courier_hosts(
+            DEFAULT_COURIER_HOSTNAME,
+            DEFAULT_COURIER_HOST_COUNT,
+            start_idx,
+            COURIER_ROTATION_ATTEMPTS,
+        );
+        let mut last_err = None;
+        for (i, host) in hosts.iter().enumerate() {
+            match Self::connect_to_with_push_key(
+                host,
+                COURIER_PORT_PRIMARY,
+                cert_der,
+                key,
+                prev_token,
+            ) {
+                Ok(courier) => return Ok(courier),
+                Err(err @ (IMessageError::Network(_) | IMessageError::Io(_))) => {
+                    if i + 1 < hosts.len() {
+                        log::warn!(
+                            "APNs courier connect to {host} failed ({err}); rotating shard"
+                        );
+                    }
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            IMessageError::Network("no APNs courier hosts available".into())
+        }))
     }
 
     /// Connect to a specific courier `host` and `port` (SNI is always `courier.push.apple.com`).
@@ -3270,20 +3341,17 @@ impl Courier {
         let conn = rustls::ClientConnection::new(tls_cfg, sni)
             .map_err(|e| IMessageError::Apns(format!("courier TLS init: {e}")))?;
 
-        let tcp = TcpStream::connect((host, port))
-            .map_err(|e| IMessageError::Network(format!("courier connect {host}:{port}: {e}")))?;
+        let tcp = connect_tcp_with_timeout(host, port, COURIER_TCP_CONNECT_TIMEOUT)?;
         let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
-        let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+        let _ = tcp.set_read_timeout(Some(COURIER_TLS_HANDSHAKE_TIMEOUT));
+        let _ = tcp.set_write_timeout(Some(COURIER_TLS_HANDSHAKE_TIMEOUT));
 
         let mut stream = rustls::StreamOwned::new(conn, tcp);
-        // Complete TLS handshake explicitly so we can inspect ALPN before sending Connect.
-        while stream.conn.is_handshaking() {
-            stream
-                .conn
-                .complete_io(&mut stream.sock)
-                .map_err(|e| IMessageError::Network(format!("courier TLS handshake: {e}")))?;
-        }
+        // Complete TLS handshake explicitly within a bounded deadline so a stalled
+        // socket fails fast instead of hanging 30s, then restore steady-state timeouts.
+        complete_tls_handshake(&mut stream, COURIER_TLS_HANDSHAKE_TIMEOUT)?;
+        let _ = stream.sock.set_read_timeout(Some(COURIER_IO_TIMEOUT));
+        let _ = stream.sock.set_write_timeout(Some(COURIER_IO_TIMEOUT));
         let (alpn, _send_lim, recv_lim) = parse_negotiated_alpn(stream.conn.alpn_protocol())?;
 
         let mut id_seed = [0u8; 4];
@@ -3299,6 +3367,8 @@ impl Courier {
             next_id,
             enabled_topics: Vec::new(),
             poisoned: false,
+            #[cfg(test)]
+            outbound_capture: None,
         };
 
         // 0x07 Connect -> 0x08 ConnectAck
@@ -3471,6 +3541,11 @@ impl Courier {
     /// Send an outbound `0x0A` SendMessage packet on `topic` using this session's
     /// base push token and `msg_id`.
     pub fn send_message(&mut self, topic: &str, payload: &[u8], msg_id: u32) -> Result<()> {
+        #[cfg(test)]
+        if let Some(cap) = self.outbound_capture.as_mut() {
+            cap.push((topic.to_owned(), payload.to_vec()));
+            return Ok(());
+        }
         let dest = self.token.clone();
         self.send_message_to(topic, &dest, payload, msg_id)
     }
@@ -3746,8 +3821,216 @@ impl Courier {
     }
 }
 
+/// Interleave IPv4 and IPv6 addresses (starting with IPv4) so a blackholed IPv6
+/// route on VPN/dual-stack networks fails over cleanly to IPv4 and vice versa.
+fn order_socket_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for addr in addrs {
+        match addr {
+            SocketAddr::V4(_) => v4.push(addr),
+            SocketAddr::V6(_) => v6.push(addr),
+        }
+    }
+    let mut ordered = Vec::with_capacity(v4.len() + v6.len());
+    let mut i4 = v4.into_iter();
+    let mut i6 = v6.into_iter();
+    loop {
+        match (i4.next(), i6.next()) {
+            (Some(a), Some(b)) => {
+                ordered.push(a);
+                ordered.push(b);
+            }
+            (Some(a), None) => ordered.push(a),
+            (None, Some(b)) => ordered.push(b),
+            (None, None) => break,
+        }
+    }
+    ordered
+}
+
+/// Resolve `(host, port)` and connect within a single bounded `total_timeout`
+/// (covering both DNS resolution and ordered per-address TCP connect attempts)
+/// so a stalled resolver or blackholed IP never hangs 30s+.
+fn connect_tcp_with_timeout(host: &str, port: u16, total_timeout: Duration) -> Result<TcpStream> {
+    let deadline = Instant::now() + total_timeout;
+    let host_owned = host.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .map(|iter| iter.collect::<Vec<SocketAddr>>());
+        let _ = tx.send(res);
+    });
+    let rem_dns = deadline.saturating_duration_since(Instant::now());
+    let resolved = match rx.recv_timeout(rem_dns) {
+        Ok(Ok(addrs)) => addrs,
+        Ok(Err(e)) => {
+            return Err(IMessageError::Network(format!(
+                "courier resolve {host}:{port}: {e}"
+            )));
+        }
+        Err(_) => {
+            return Err(IMessageError::Network(format!(
+                "courier resolve {host}:{port}: timed out after {}s",
+                total_timeout.as_secs()
+            )));
+        }
+    };
+    if resolved.is_empty() {
+        return Err(IMessageError::Network(format!(
+            "courier resolve {host}:{port}: no addresses returned"
+        )));
+    }
+    let ordered = order_socket_addrs(resolved);
+    let multi = ordered.len() > 1;
+    let mut last_err: Option<std::io::Error> = None;
+
+    for addr in ordered {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let slice = if multi {
+            rem.min(COURIER_TCP_PER_ADDR_TIMEOUT)
+        } else {
+            rem
+        }
+        .max(Duration::from_millis(1));
+        match TcpStream::connect_timeout(&addr, slice) {
+            Ok(tcp) => return Ok(tcp),
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    let detail = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| format!("timed out after {}s", total_timeout.as_secs()));
+    Err(IMessageError::Network(format!(
+        "courier connect {host}:{port}: {detail}"
+    )))
+}
+
+/// Drive a `rustls` client TLS handshake to completion within a hard `timeout`,
+/// stepping one `write_tls` / `read_tls` syscall per iteration so a trickling
+/// peer cannot extend the handshake past the deadline, and handling `Interrupted`
+/// and transient `WouldBlock`/`TimedOut` cleanly.
+fn complete_tls_handshake(
+    stream: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    while stream.conn.is_handshaking() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(IMessageError::Network(format!(
+                "courier TLS handshake timed out after {}s",
+                timeout.as_secs()
+            )));
+        }
+        // Never pass a sub-millisecond Duration to setsockopt(SO_RCVTIMEO/SO_SNDTIMEO),
+        // because 0 microseconds disables the socket timeout on Linux.
+        let sock_timeout = rem.max(Duration::from_millis(1));
+        let _ = stream.sock.set_read_timeout(Some(sock_timeout));
+        let _ = stream.sock.set_write_timeout(Some(sock_timeout));
+
+        if stream.conn.wants_write() {
+            match stream.conn.write_tls(&mut stream.sock) {
+                Ok(0) => {
+                    return Err(IMessageError::Network(
+                        "courier TLS handshake: unexpected EOF on write".into(),
+                    ));
+                }
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(IMessageError::Network(format!(
+                            "courier TLS handshake: {e}"
+                        )));
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(10)));
+                    continue;
+                }
+                Err(e) => {
+                    return Err(IMessageError::Network(format!(
+                        "courier TLS handshake: {e}"
+                    )));
+                }
+            }
+        }
+
+        if stream.conn.wants_read() {
+            match stream.conn.read_tls(&mut stream.sock) {
+                Ok(0) => {
+                    return Err(IMessageError::Network(
+                        "courier TLS handshake: peer closed connection".into(),
+                    ));
+                }
+                Ok(_) => {
+                    stream.conn.process_new_packets().map_err(|e| {
+                        IMessageError::Network(format!("courier TLS handshake: {e}"))
+                    })?;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(IMessageError::Network(format!(
+                            "courier TLS handshake: {e}"
+                        )));
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(10)));
+                }
+                Err(e) => {
+                    return Err(IMessageError::Network(format!(
+                        "courier TLS handshake: {e}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Advance a 0-based courier shard index deterministically across `count` shards.
+fn next_courier_host_index(prev: u32, count: u32) -> u32 {
+    let c = count.max(1);
+    if c <= 1 {
+        return 0;
+    }
+    let step = if c % COURIER_ROTATION_STRIDE != 0 {
+        COURIER_ROTATION_STRIDE
+    } else {
+        1
+    };
+    (prev + step) % c
+}
+
+/// Generate up to `max_hosts` distinct `<1..=host_count>-<hostname>` shards
+/// starting at 0-based `start_idx`.
+fn select_courier_hosts(
+    hostname: &str,
+    host_count: u32,
+    start_idx: u32,
+    max_hosts: usize,
+) -> Vec<String> {
+    let count = host_count.max(1);
+    let n = max_hosts.max(1).min(count as usize);
+    let mut out = Vec::with_capacity(n);
+    let mut idx = start_idx % count;
+    for _ in 0..n {
+        out.push(format!("{}-{hostname}", idx + 1));
+        idx = next_courier_host_index(idx, count);
+    }
+    out
+}
+
 /// Manages APNs courier connection setup, topic filter restoration, push-token
-/// persistence, and capped exponential-backoff reconnection (`1s..30s`).
+/// persistence, shard rotation, and capped exponential-backoff reconnection (`1s..30s`).
 #[derive(Clone)]
 pub struct CourierLifecycle {
     cert_der: Vec<u8>,
@@ -3758,6 +4041,7 @@ pub struct CourierLifecycle {
     host_count: u32,
     port: u16,
     backoff_attempt: u32,
+    last_host_idx: Option<u32>,
 }
 
 impl CourierLifecycle {
@@ -3775,6 +4059,7 @@ impl CourierLifecycle {
             host_count: DEFAULT_COURIER_HOST_COUNT,
             port: COURIER_PORT_PRIMARY,
             backoff_attempt: 0,
+            last_host_idx: None,
         }
     }
 
@@ -3836,20 +4121,62 @@ impl CourierLifecycle {
     }
 
     /// Connect and also report whether Apple rotated the 32-byte push token.
+    /// Rotates across distinct courier shards on TCP/TLS connect failure so a
+    /// stalled shard never causes repeated 30s hangs against the same host.
     pub fn connect_tracking_rotation(&mut self) -> Result<(Courier, bool)> {
-        let mut r = [0u8; 4];
-        rand::rngs::OsRng.fill_bytes(&mut r);
-        let idx = (u32::from_be_bytes(r) % self.host_count.max(1)) + 1;
-        let host = format!("{idx}-{}", self.hostname);
+        let count = self.host_count.max(1);
+        let start_idx = match self.last_host_idx {
+            Some(prev) => next_courier_host_index(prev, count),
+            None => {
+                let mut r = [0u8; 4];
+                rand::rngs::OsRng.fill_bytes(&mut r);
+                u32::from_be_bytes(r) % count
+            }
+        };
+        let attempts = if count > 1 {
+            COURIER_ROTATION_ATTEMPTS.min(count as usize)
+        } else {
+            1
+        };
 
         let prev = self.token.clone();
-        let mut courier = Courier::connect_to_with_push_key(
-            &host,
-            self.port,
-            &self.cert_der,
-            &self.key,
-            prev.as_deref(),
-        )?;
+        let mut courier_opt = None;
+        let mut last_err = None;
+        let mut idx = start_idx;
+        for attempt in 0..attempts {
+            self.last_host_idx = Some(idx);
+            let host = format!("{}-{}", idx + 1, self.hostname);
+            match Courier::connect_to_with_push_key(
+                &host,
+                self.port,
+                &self.cert_der,
+                &self.key,
+                prev.as_deref(),
+            ) {
+                Ok(c) => {
+                    courier_opt = Some(c);
+                    break;
+                }
+                Err(err @ (IMessageError::Network(_) | IMessageError::Io(_))) => {
+                    if attempt + 1 < attempts {
+                        log::warn!(
+                            "APNs courier connect to {host} failed ({err}); rotating to next shard"
+                        );
+                    }
+                    last_err = Some(err);
+                    idx = next_courier_host_index(idx, count);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let mut courier = match courier_opt {
+            Some(c) => c,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    IMessageError::Network("APNs courier connect failed".into())
+                }));
+            }
+        };
 
         // Restore active state and topic filters per apsd lifecycle.
         courier.set_state(1)?;
@@ -4517,5 +4844,107 @@ mod tests {
         let k_pkt = pack_decode_packet(&k_wire, &mut rc_zero).unwrap();
         assert_eq!(k_pkt.attrs.len(), 2);
         assert_eq!(k_pkt.attrs[1], (PackedKey::Bytes(b"zero_vcache_key".to_vec()), PackedValue::Int(2)));
+    }
+
+    #[test]
+    fn courier_host_rotation_and_addr_ordering() {
+        // Interleaves IPv4 and IPv6 starting with IPv4 so VPN IPv6 blackholes fail over fast.
+        let v4_a: SocketAddr = "17.57.145.1:5223".parse().unwrap();
+        let v4_b: SocketAddr = "17.57.145.2:5223".parse().unwrap();
+        let v6_a: SocketAddr = "[2620:149:a44::1]:5223".parse().unwrap();
+        let v6_b: SocketAddr = "[2620:149:a44::2]:5223".parse().unwrap();
+        let ordered = order_socket_addrs(vec![v6_a, v6_b, v4_a, v4_b]);
+        assert_eq!(ordered, vec![v4_a, v6_a, v4_b, v6_b]);
+
+        // Rotating across 50 shards produces 50 unique 1..=50 hosts without repeating.
+        let hosts = select_courier_hosts(DEFAULT_COURIER_HOSTNAME, 50, 39, 50);
+        assert_eq!(hosts.len(), 50);
+        assert_eq!(hosts[0], "40-courier.push.apple.com");
+        assert_ne!(hosts[1], hosts[0]);
+        let unique: std::collections::HashSet<&String> = hosts.iter().collect();
+        assert_eq!(unique.len(), 50);
+
+        // Edge cases: host_count=1 and host_count divisible by stride (17).
+        assert_eq!(
+            select_courier_hosts(DEFAULT_COURIER_HOSTNAME, 1, 0, 3),
+            vec!["1-courier.push.apple.com"]
+        );
+        let hosts17 = select_courier_hosts(DEFAULT_COURIER_HOSTNAME, 17, 0, 17);
+        let unique17: std::collections::HashSet<&String> = hosts17.iter().collect();
+        assert_eq!(unique17.len(), 17);
+    }
+
+    #[test]
+    fn courier_tls_handshake_respects_tight_timeout_on_stalled_peer() {
+        // Bind a loopback TCP server that accepts and never responds to ClientHello.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let _server = std::thread::spawn(move || {
+            if let Ok((sock, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(2));
+                drop(sock);
+            }
+        });
+
+        let tcp = connect_tcp_with_timeout("127.0.0.1", addr.port(), Duration::from_secs(2))
+            .expect("loopback TCP connect");
+        let tls_cfg = crate::tls::apple_tls_config();
+        let sni = rustls::pki_types::ServerName::try_from(DEFAULT_COURIER_HOSTNAME.to_owned())
+            .expect("valid courier SNI");
+        let conn = rustls::ClientConnection::new(tls_cfg, sni).expect("client connection");
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+
+        let started = Instant::now();
+        let err = complete_tls_handshake(&mut stream, Duration::from_millis(200))
+            .expect_err("stalled peer must time out within handshake deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(2),
+            "handshake timeout elapsed {elapsed:?} outside expected bounded window"
+        );
+        assert!(
+            matches!(err, IMessageError::Network(_)),
+            "expected Network error on TLS timeout, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn courier_tls_handshake_enforces_hard_deadline_against_trickling_peer() {
+        // Bind a loopback TCP server that trickles partial TLS record header bytes
+        // slowly (1 byte every 40ms) to verify the handshake cannot stretch past deadline.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let _server = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                // Valid TLS 1.2/1.3 ServerHello record header prefix (0x16, 0x03, 0x03, len=0x00, 0x40)
+                // trickled 1 byte at a time so rustls keeps waiting for the full record.
+                let trickle = [0x16u8, 0x03, 0x03, 0x00, 0x40, 0x02, 0x00, 0x00, 0x3c, 0x03];
+                for b in trickle {
+                    std::thread::sleep(Duration::from_millis(45));
+                    if sock.write_all(&[b]).is_err() {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+
+        let tcp = connect_tcp_with_timeout("127.0.0.1", addr.port(), Duration::from_secs(2))
+            .expect("loopback TCP connect");
+        let tls_cfg = crate::tls::apple_tls_config();
+        let sni = rustls::pki_types::ServerName::try_from(DEFAULT_COURIER_HOSTNAME.to_owned())
+            .expect("valid courier SNI");
+        let conn = rustls::ClientConnection::new(tls_cfg, sni).expect("client connection");
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+
+        let started = Instant::now();
+        let err = complete_tls_handshake(&mut stream, Duration::from_millis(220))
+            .expect_err("trickling peer must hit hard handshake deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "trickling peer stretched handshake to {elapsed:?} past hard deadline"
+        );
+        assert!(matches!(err, IMessageError::Network(_)));
     }
 }

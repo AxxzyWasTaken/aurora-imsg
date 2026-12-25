@@ -517,6 +517,13 @@ impl TetraSessionState {
             .kem_encap
             .as_deref()
             .ok_or_else(|| crypto_err("initiation missing KEM encapsulation"))?;
+        const MLKEM1024_CT_LEN: usize = 1568;
+        if kem_encap.len() != MLKEM1024_CT_LEN {
+            return Err(IMessageError::Tetra(format!(
+                "initiation kem_encap length {} != {MLKEM1024_CT_LEN} (not an ML-KEM-1024 initiation)",
+                kem_encap.len()
+            )));
+        }
         let recv_conversation_dst = ids.conversation_dst();
         let send_conversation_dst = ids.reverse_conversation_dst();
         let init_dst = crate::tetra::build_init_dst(

@@ -79,6 +79,21 @@ pub const RECEIPT_PLAYED: u8 = 103;
 /// APNs Madrid receipt command for Saved (`c = 104`, Audio Messages).
 pub const RECEIPT_SAVED: u8 = 104;
 
+/// APNs Madrid command for delivery / decryption error NACK (`c = 120`).
+pub const COMMAND_DELIVERY_ERROR: u64 = 120;
+
+/// Apple Madrid `fR` status code for Tetra / PQ3 decryption failure (`fR = 200`).
+pub const FAILURE_REASON_TETRA_DECRYPTION: u64 = 200;
+
+/// ML-KEM-1024 ciphertext length required for a PQ3 initiation (`kem_encap`).
+const MLKEM1024_CIPHERTEXT_LEN: usize = 1568;
+
+/// Per-peer cooldown between outbound `c = 120` Tetra decryption-error NACKs.
+const TETRA_NACK_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Maximum tracked `(peer_token, message_uuid)` pairs for `c = 120` NACK deduplication.
+const TETRA_NACK_SEEN_CAP: usize = 256;
+
 /// Default Apple IDS `id-query` endpoint URL.
 pub const DEFAULT_ID_QUERY_URL: &str =
     "https://query.ess.apple.com/WebObjects/QueryService.woa/wa/query";
@@ -2721,6 +2736,55 @@ fn select_5032_retry_targets(
 // Messenger: Madrid transport, E2E encryption, and session management
 // ---------------------------------------------------------------------------
 
+/// Per-peer and per-message rate limiter preventing `c = 120` Tetra NACK storms.
+#[derive(Default)]
+struct TetraNackRateLimiter {
+    seen_order: VecDeque<(Vec<u8>, String)>,
+    seen_set: HashSet<(Vec<u8>, String)>,
+    last_sent_by_peer: HashMap<Vec<u8>, Instant>,
+}
+
+impl TetraNackRateLimiter {
+    fn can_send_at(&self, now: Instant, peer_token: &[u8], for_uuid: &str) -> bool {
+        let guid = for_uuid.trim().to_ascii_uppercase();
+        if peer_token.is_empty() || guid.is_empty() {
+            return false;
+        }
+        if self.seen_set.contains(&(peer_token.to_vec(), guid)) {
+            return false;
+        }
+        if self
+            .last_sent_by_peer
+            .get(peer_token)
+            .is_some_and(|&prev| now.saturating_duration_since(prev) < TETRA_NACK_COOLDOWN)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn record_sent_at(&mut self, now: Instant, peer_token: &[u8], for_uuid: &str) {
+        let guid = for_uuid.trim().to_ascii_uppercase();
+        if peer_token.is_empty() || guid.is_empty() {
+            return;
+        }
+        let key = (peer_token.to_vec(), guid);
+        if self.seen_set.insert(key.clone()) {
+            self.seen_order.push_back(key);
+            while self.seen_order.len() > TETRA_NACK_SEEN_CAP {
+                if let Some(evicted) = self.seen_order.pop_front() {
+                    self.seen_set.remove(&evicted);
+                }
+            }
+        }
+        if self.last_sent_by_peer.len() >= 512 {
+            self.last_sent_by_peer
+                .retain(|_, ts| now.saturating_duration_since(*ts) < TETRA_NACK_COOLDOWN);
+        }
+        self.last_sent_by_peer.insert(peer_token.to_vec(), now);
+    }
+}
+
 /// High-level iMessage courier messenger managing `id-query` (`c = 96`),
 /// per-device PQ3/Tetra, NGM-EC, and Legacy Pair sealing/opening, MMCS
 /// attachment transfers, and incoming event dispatch.
@@ -2738,6 +2802,7 @@ pub struct Messenger {
     peer_cache: HashMap<Vec<u8>, DeviceTarget>,
     pending_notifications: VecDeque<ApnsNotification>,
     mmcs_cfg: MmcsConfig,
+    tetra_nack_limiter: TetraNackRateLimiter,
 }
 
 impl Messenger {
@@ -2775,6 +2840,7 @@ impl Messenger {
             peer_cache: HashMap::new(),
             pending_notifications: VecDeque::new(),
             mmcs_cfg: MmcsConfig::default(),
+            tetra_nack_limiter: TetraNackRateLimiter::default(),
         })
     }
 
@@ -2797,6 +2863,7 @@ impl Messenger {
             peer_cache: HashMap::new(),
             pending_notifications: VecDeque::new(),
             mmcs_cfg: MmcsConfig::default(),
+            tetra_nack_limiter: TetraNackRateLimiter::default(),
         }
     }
 
@@ -3536,6 +3603,76 @@ impl Messenger {
         Ok(())
     }
 
+    /// Send a rate-limited `c = 120` Madrid decryption-error NACK (`fR = 200`)
+    /// to a single peer device so it evicts its stale PQ3 ratchet and re-initiates.
+    ///
+    /// Enforces strict loop prevention (never NACKs our own push token, max 1
+    /// NACK per `(peer_token, for_uuid)`, and 30s per-peer cooldown). Returns
+    /// `Ok(true)` if a `c = 120` packet was sent, `Ok(false)` if suppressed.
+    pub fn send_tetra_decryption_error(
+        &mut self,
+        for_uuid: &str,
+        reason_message: &str,
+        peer_uri: &str,
+        peer_token: &[u8],
+        peer_session_token: &[u8],
+    ) -> Result<bool> {
+        self.send_tetra_decryption_error_from(
+            None,
+            for_uuid,
+            reason_message,
+            peer_uri,
+            peer_token,
+            peer_session_token,
+        )
+    }
+
+    /// Same as [`Self::send_tetra_decryption_error`], using `self_uri_override`
+    /// (typically the incoming envelope's `tP` alias) as `sP` when non-empty.
+    pub fn send_tetra_decryption_error_from(
+        &mut self,
+        self_uri_override: Option<&str>,
+        for_uuid: &str,
+        reason_message: &str,
+        peer_uri: &str,
+        peer_token: &[u8],
+        peer_session_token: &[u8],
+    ) -> Result<bool> {
+        let now = Instant::now();
+        if peer_token.is_empty()
+            || peer_token == self.courier.token()
+            || peer_uri.trim().is_empty()
+            || for_uuid.trim().is_empty()
+        {
+            return Ok(false);
+        }
+        if !self.tetra_nack_limiter.can_send_at(now, peer_token, for_uuid) {
+            return Ok(false);
+        }
+        let sender_uri = self_uri_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.self_handle);
+        let Some(env) = build_tetra_decryption_error_envelope(
+            for_uuid,
+            reason_message,
+            sender_uri,
+            self.courier.token(),
+            peer_uri,
+            peer_token,
+            peer_session_token,
+            random_msg_id() as u64,
+        )?
+        else {
+            return Ok(false);
+        };
+        let msg_id = self.courier.next_msg_id();
+        self.courier.send_message(TOPIC_MADRID, &env, msg_id)?;
+        self.tetra_nack_limiter
+            .record_sent_at(now, peer_token, for_uuid);
+        Ok(true)
+    }
+
     /// Send an unencrypted `c = 103` Played receipt for an incoming Audio Message
     /// to peer devices and own devices (cross-device self-sync).
     pub fn send_played_receipt(
@@ -4073,17 +4210,27 @@ impl Messenger {
             return Ok(());
         };
         for (tok_hex, entry) in obj {
-            let tok = hex::decode(tok_hex)
-                .map_err(|e| IMessageError::Storage(format!("tetra token hex: {e}")))?;
+            let Ok(tok) = hex::decode(tok_hex) else {
+                log::warn!("Skipping tetra session entry with invalid token hex");
+                continue;
+            };
             let def_obj = &entry["default"];
             let def_hash = hex::decode(def_obj["prekeyHash"].as_str().unwrap_or_default())
                 .unwrap_or_default();
-            let def_state_str = def_obj["state"]
-                .as_str()
-                .ok_or_else(|| IMessageError::Storage("tetra default state missing".into()))?;
+            let Some(def_state_str) = def_obj["state"].as_str() else {
+                log::warn!("Skipping tetra session entry missing default state");
+                continue;
+            };
+            let def_state = match TetraSessionState::load_state(def_state_str) {
+                Ok(st) => st,
+                Err(err) => {
+                    log::warn!("Skipping corrupt tetra default session entry: {err}");
+                    continue;
+                }
+            };
             let mut store = TetraSessionStore::new(SessionEntry {
                 prekey_hash: def_hash,
-                state: TetraSessionState::load_state(def_state_str)?,
+                state: def_state,
             });
             if let Some(arr) = entry["others"].as_array() {
                 for o in arr {
@@ -4735,7 +4882,7 @@ impl Messenger {
                     .and_then(plist::Value::as_boolean)
                     .unwrap_or(false);
 
-                let (plain, verified) = if let Some(enc_payload) =
+                let open_res = if let Some(enc_payload) =
                     d.get("P").and_then(plist::Value::as_data)
                 {
                     self.open_incoming_payload(
@@ -4745,7 +4892,7 @@ impl Messenger {
                         target_uri.as_deref(),
                         sender_token.as_deref(),
                         signer,
-                    )?
+                    )
                 } else if let Some(offloaded) = extract_offloaded_payload_ref(d) {
                     let mmcs_cfg = self.mmcs_cfg.clone();
                     let fetched = self.fetch_offloaded_payload(&offloaded, &mmcs_cfg)?;
@@ -4756,7 +4903,7 @@ impl Messenger {
                         target_uri.as_deref(),
                         sender_token.as_deref(),
                         signer,
-                    )?
+                    )
                 } else if cmd == 100
                     && !d.contains_key("E")
                     && d.get("htu").and_then(plist::Value::as_boolean) == Some(true)
@@ -4792,6 +4939,64 @@ impl Messenger {
                         "c={cmd} missing 'P' and no MMCS offload pointers (outer_keys={outer_keys:?}, meta=[{}])",
                         ctrl_meta.join(", ")
                     )));
+                };
+                let (plain, verified) = match open_res {
+                    Ok(v) => v,
+                    Err(IMessageError::TetraRatchetDesync {
+                        reason,
+                        peer_token,
+                        peer_uri,
+                        session_token,
+                    }) => {
+                        // cmd is strictly 100 | 118 | 190 here (never c=120), so sending a
+                        // rate-limited c=120 NACK back to this specific peer device cannot loop.
+                        // Evict stale session ONLY when a c=120 NACK is actually sent so a
+                        // delayed packet from an older session during cooldown can never wipe
+                        // a freshly established replacement session.
+                        // Never abort poll_messages_with_signer on a best-effort NACK send error:
+                        // earlier messages in the same batch may already have consumed keys.
+                        if let (Some(for_uuid), Some(uri)) =
+                            (uuid.as_deref(), peer_uri.as_deref())
+                        {
+                            let wire_reason = if reason.contains("missingRegisteredKeysHash") {
+                                "TetraAKE-0 missingRegisteredKeysHash"
+                            } else {
+                                "TetraRatchetingErrors nonInitiationKemEncap"
+                            };
+                            match self.send_tetra_decryption_error_from(
+                                target_uri.as_deref(),
+                                for_uuid,
+                                wire_reason,
+                                uri,
+                                &peer_token,
+                                &session_token,
+                            ) {
+                                Ok(true) => {
+                                    self.tetra_sessions.remove(&peer_token);
+                                    log::warn!(
+                                        "Incoming c={cmd} Tetra ratchet desync ({reason}); evicted stale session and sent c=120 NACK"
+                                    );
+                                }
+                                Ok(false) => {
+                                    log::warn!(
+                                        "Incoming c={cmd} Tetra ratchet desync ({reason}); c=120 NACK suppressed by rate limit (preserving existing session)"
+                                    );
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "Incoming c={cmd} Tetra ratchet desync ({reason}); best-effort c=120 NACK failed: {e}"
+                                    );
+                                }
+                            }
+                        }
+                        return Err(IMessageError::TetraRatchetDesync {
+                            reason,
+                            peer_token,
+                            peer_uri,
+                            session_token,
+                        });
+                    }
+                    Err(e) => return Err(e),
                 };
                 let meta = EventMeta {
                     sender: sender.clone(),
@@ -4893,7 +5098,7 @@ impl Messenger {
             None
         };
         if let Some(ref raw) = maybe_decompressed {
-            if let Ok(res) = self.open_incoming_payload(
+            match self.open_incoming_payload(
                 enc_mode,
                 raw,
                 sender_uri,
@@ -4901,7 +5106,9 @@ impl Messenger {
                 sender_token,
                 signer,
             ) {
-                return Ok(res);
+                Ok(res) => return Ok(res),
+                Err(e @ IMessageError::TetraRatchetDesync { .. }) => return Err(e),
+                Err(_) => {}
             }
         }
         let candidate = maybe_decompressed.as_deref().unwrap_or(fetched);
@@ -5005,17 +5212,66 @@ impl Messenger {
                 let prekey_hash = wire.used_registered_keys.as_deref();
                 let tok_key = peer_dev.push_token.clone();
 
+                let had_session = self.tetra_sessions.contains_key(&tok_key);
                 if let Some(store) = self.tetra_sessions.get_mut(&tok_key) {
-                    if let Ok(pt) = store.open(prekey_hash, |st| {
-                        st.open_message_with_aad(&outgoing, topic.as_bytes())
-                            .or_else(|_| st.open_message_with_aad(&outgoing, TOPIC_MADRID.as_bytes()))
-                            .or_else(|_| st.open_message(&outgoing))
+                    match store.open(prekey_hash, |st| {
+                        match st.open_message_with_aad(&outgoing, topic.as_bytes()) {
+                            Ok(pt) => Ok(pt),
+                            Err(IMessageError::TetraKeyConsumed) => {
+                                Err(IMessageError::TetraKeyConsumed)
+                            }
+                            Err(_) => match st
+                                .open_message_with_aad(&outgoing, TOPIC_MADRID.as_bytes())
+                            {
+                                Ok(pt) => Ok(pt),
+                                Err(IMessageError::TetraKeyConsumed) => {
+                                    Err(IMessageError::TetraKeyConsumed)
+                                }
+                                Err(_) => st.open_message(&outgoing),
+                            },
+                        }
                     }) {
-                        return Ok((pt, Some(true)));
+                        Ok(pt) => return Ok((pt, Some(true))),
+                        Err(IMessageError::TetraKeyConsumed) => {
+                            return Err(IMessageError::Tetra(
+                                "duplicate Tetra message (key already consumed)".into(),
+                            ));
+                        }
+                        Err(_) => {}
                     }
                 }
 
-                // New incoming PQ3 initiation (has kem_encap and used_registered_keys).
+                // Only attempt fresh PQ3 receiver initiation when the wire packet
+                // carries both `used_registered_keys` and a 1568-byte ML-KEM-1024
+                // encapsulation. Otherwise this is an undecryptable continuation /
+                // ratchet packet (missing persisted session or genuine ratchet desync).
+                let has_registered_keys = prekey_hash.is_some_and(|h| !h.is_empty());
+                let kem_len = wire.kem_encap.as_deref().map(<[u8]>::len);
+                if !has_registered_keys || kem_len != Some(MLKEM1024_CIPHERTEXT_LEN) {
+                    let kind = if !has_registered_keys {
+                        "TetraAKE-0 missingRegisteredKeysHash"
+                    } else {
+                        "TetraRatchetingErrors nonInitiationKemEncap"
+                    };
+                    let peer_uri = sender_uri
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            (!peer_dev.participant.trim().is_empty())
+                                .then(|| peer_dev.participant.clone())
+                        });
+                    return Err(IMessageError::TetraRatchetDesync {
+                        reason: format!(
+                            "{kind} (had_session={had_session}, kem_len={kem_len:?})"
+                        ),
+                        peer_token: tok_key,
+                        peer_uri,
+                        session_token: peer_dev.session_token.clone(),
+                    });
+                }
+
+                // New incoming PQ3 initiation (has 1568-byte kem_encap and used_registered_keys).
                 let receiver_uri = target_uri
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&self.self_handle);
@@ -5299,6 +5555,53 @@ pub fn build_receipt_envelope(
         ("U".into(), BValue::data(&uuid_bytes)),
         ("c".into(), BValue::UInt(u64::from(command))),
         ("dtl".into(), BValue::Array(dtl)),
+        ("fcn".into(), BValue::UInt(1)),
+        ("i".into(), BValue::UInt(msg_id)),
+        ("sP".into(), BValue::str(self_handle)),
+        ("ua".into(), BValue::str(&crate::ids::device_ua())),
+        ("v".into(), BValue::UInt(8)),
+    ]));
+    Ok(Some(env))
+}
+
+/// Encode an unencrypted APNs Madrid `c = 120` decryption-error NACK outer
+/// envelope (`fR = 200`, `fRM`, `fU`, `U`, `dtl`, `sP`) targeting a single
+/// peer device so it evicts its stale PQ3 ratchet and re-initiates.
+///
+/// Returns `Ok(None)` when `peer_token` is empty, matches `self_token`, or
+/// `peer_uri` / `for_uuid` is empty.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tetra_decryption_error_envelope(
+    for_uuid: &str,
+    reason_message: &str,
+    self_handle: &str,
+    self_token: &[u8],
+    peer_uri: &str,
+    peer_token: &[u8],
+    peer_session_token: &[u8],
+    msg_id: u64,
+) -> Result<Option<Vec<u8>>> {
+    if peer_token.is_empty()
+        || peer_token == self_token
+        || peer_uri.trim().is_empty()
+        || for_uuid.trim().is_empty()
+    {
+        return Ok(None);
+    }
+    let for_uuid_bytes = parse_uuid_bytes(for_uuid)?;
+    let (err_uuid_bytes, _) = random_uuid();
+    let target_dict = vec![
+        ("sT".into(), BValue::data(peer_session_token)),
+        ("t".into(), BValue::data(peer_token)),
+        ("tP".into(), BValue::str(peer_uri)),
+    ];
+    let env = write_bplist(&BValue::Dict(vec![
+        ("U".into(), BValue::data(&err_uuid_bytes)),
+        ("c".into(), BValue::UInt(COMMAND_DELIVERY_ERROR)),
+        ("dtl".into(), BValue::Array(vec![BValue::Dict(target_dict)])),
+        ("fR".into(), BValue::UInt(FAILURE_REASON_TETRA_DECRYPTION)),
+        ("fRM".into(), BValue::str(reason_message)),
+        ("fU".into(), BValue::data(&for_uuid_bytes)),
         ("fcn".into(), BValue::UInt(1)),
         ("i".into(), BValue::UInt(msg_id)),
         ("sP".into(), BValue::str(self_handle)),
@@ -7168,5 +7471,747 @@ mod tests {
             !messenger.tetra_sessions.contains_key(&bob_tok),
             "c=120 Tetra error must evict cached Tetra session for sender_token"
         );
+    }
+
+    #[test]
+    fn incoming_tetra_non_initiation_desync_evicts_and_sends_rate_limited_c120_nack() {
+        let alice_id = IdsMessageIdentity::generate().unwrap();
+        let bob_id = IdsMessageIdentity::generate().unwrap();
+        let alice_ngm = NgmIdentity::generate().unwrap();
+        let bob_ngm = NgmIdentity::generate().unwrap();
+        let alice_pub = alice_ngm.device_public_compact();
+        let bob_pub = bob_ngm.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob_ngm, &bob_pub).unwrap();
+        let alice_bundle = crate::tetra::bundle_for(&alice_ngm, &alice_pub).unwrap();
+        let alice_tok = vec![0xA1; 32];
+        let bob_tok = vec![0xB2; 32];
+        let alice_session_tok = vec![0x55; 16];
+
+        // Alice establishes a PQ3 session with Bob and produces:
+        //  - msg1 (initiation, 1568B kem_encap + used_registered_keys)
+        //  - msg2 (continuation, used_registered_keys = None)
+        //  - Bob replies -> Alice produces msg3 (ratchet with 1088B ML-KEM-768 kem_encap, used_registered_keys = None)
+        let alice_to_bob_ids = TetraConversationIds {
+            sender_uri: b"mailto:alice@example.com".to_vec(),
+            sender_push_token: alice_tok.clone(),
+            sender_id_pub: alice_pub.to_vec(),
+            receiver_uri: b"mailto:bob@example.com".to_vec(),
+            receiver_push_token: bob_tok.clone(),
+            receiver_id_pub: bob_pub.to_vec(),
+        };
+        let mut alice_state =
+            TetraSessionState::from_sender(&alice_ngm, &bob_bundle, &alice_to_bob_ids).unwrap();
+        let inner1 = write_bplist(&BValue::Dict(vec![
+            ("t".into(), BValue::str("msg 1 init")),
+            ("r".into(), BValue::str("11111111-1111-4111-8111-111111111111")),
+            ("p".into(), BValue::Array(vec![
+                BValue::str("mailto:bob@example.com"),
+                BValue::str("mailto:alice@example.com"),
+            ])),
+            ("v".into(), BValue::str("1")),
+        ]));
+        let out1 = alice_state
+            .seal_message_with_aad(&alice_ngm, &inner1, TOPIC_MADRID.as_bytes())
+            .unwrap();
+        // Bob receives msg1, replies so Alice ratchets with a 1088-byte KEM-768 encap on msg2.
+        let mut temp_bob = TetraSessionState::from_receiver_wire(
+            &bob_ngm,
+            out1.wire(),
+            &alice_to_bob_ids,
+            &alice_pub,
+        )
+        .unwrap();
+        assert_eq!(
+            temp_bob.open_message_with_aad(&out1, TOPIC_MADRID.as_bytes()).unwrap(),
+            inner1
+        );
+        let reply_out = temp_bob
+            .seal_message_with_aad(&bob_ngm, b"reply", TOPIC_MADRID.as_bytes())
+            .unwrap();
+        assert_eq!(
+            alice_state.open_message_with_aad(&reply_out, TOPIC_MADRID.as_bytes()).unwrap(),
+            b"reply"
+        );
+        let inner2 = write_bplist(&BValue::Dict(vec![
+            ("t".into(), BValue::str("msg 2 continuation")),
+            ("r".into(), BValue::str("22222222-2222-4222-8222-222222222222")),
+            ("p".into(), BValue::Array(vec![
+                BValue::str("mailto:bob@example.com"),
+                BValue::str("mailto:alice@example.com"),
+            ])),
+            ("v".into(), BValue::str("1")),
+        ]));
+        let out2 = alice_state
+            .seal_message_with_aad(&alice_ngm, &inner2, TOPIC_MADRID.as_bytes())
+            .unwrap();
+        assert!(out2.wire().used_registered_keys.is_none());
+        let p2 = out2.encode_outer();
+
+        // Bob has a fresh Messenger with NO persisted Tetra session (simulating state loss).
+        let mut bob_messenger = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(bob_tok.clone()),
+            bob_id,
+            "mailto:bob@example.com".into(),
+        );
+        bob_messenger.set_ngm(bob_ngm.clone());
+        let alice_target = DeviceTarget {
+            participant: "mailto:alice@example.com".into(),
+            push_token: alice_tok.clone(),
+            session_token: alice_session_tok.clone(),
+            identity: alice_id.public_identity(),
+            ngm: None,
+            tetra: Some(alice_bundle),
+            capabilities: PeerCapabilities::default(),
+            linked_uris: vec![],
+        };
+        let mut known = HashMap::new();
+        known.insert(alice_tok.clone(), alice_target);
+
+        let msg2_guid = "22222222-2222-4222-8222-222222222222";
+        let make_c100_notif = |guid: &str, payload: &[u8], sender_tok: &[u8]| ApnsNotification {
+            topic_hash: topic_sha1(TOPIC_MADRID),
+            payload: write_bplist(&BValue::Dict(vec![
+                ("c".into(), BValue::UInt(100)),
+                ("E".into(), BValue::str("pair-tetra")),
+                ("P".into(), BValue::data(payload)),
+                ("U".into(), BValue::data(&parse_uuid_bytes(guid).unwrap())),
+                ("sP".into(), BValue::str("mailto:alice@example.com")),
+                ("tP".into(), BValue::str("mailto:bob@example.com")),
+                ("t".into(), BValue::data(sender_tok)),
+            ])),
+            message_id: vec![0, 0, 0, 2],
+            token: vec![],
+        };
+
+        // 1. First undecryptable non-initiation packet -> DecodeError (no PII, no "kem ct length")
+        //    AND exactly 1 outbound c=120 NACK targeting Alice's device.
+        bob_messenger
+            .pending_notifications
+            .push_back(make_c100_notif(msg2_guid, &p2, &alice_tok));
+        let evs1 = bob_messenger
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .unwrap();
+        assert_eq!(evs1.len(), 1);
+        match &evs1[0] {
+            ReceivedEvent::DecodeError { command, error, .. } => {
+                assert_eq!(*command, 100);
+                assert!(error.contains("Tetra ratchet desync"), "unexpected error: {error}");
+                assert!(!error.contains("kem ct length"), "must not leak raw slice error: {error}");
+                assert!(!error.contains("alice@example.com"), "DecodeError must not leak handles");
+            }
+            other => panic!("expected DecodeError, got {other:?}"),
+        }
+        let sent1 = bob_messenger.courier.take_captured_messages();
+        assert_eq!(sent1.len(), 1, "must emit exactly one c=120 NACK");
+        assert_eq!(sent1[0].0, TOPIC_MADRID);
+        let nack_val: plist::Value = plist::from_bytes(&sent1[0].1).unwrap();
+        let nack_dict = nack_val.as_dictionary().unwrap();
+        assert_eq!(nack_dict.get("c").and_then(plist::Value::as_signed_integer), Some(120));
+        assert_eq!(nack_dict.get("fR").and_then(plist::Value::as_signed_integer), Some(200));
+        assert!(
+            nack_dict
+                .get("fRM")
+                .and_then(plist::Value::as_string)
+                .is_some_and(|s| s.contains("Tetra"))
+        );
+        assert_eq!(
+            nack_dict.get("fU").and_then(plist::Value::as_data).map(uuid_string).as_deref(),
+            Some(msg2_guid)
+        );
+        assert_eq!(
+            nack_dict.get("sP").and_then(plist::Value::as_string),
+            Some("mailto:bob@example.com")
+        );
+        let dtl = nack_dict.get("dtl").and_then(plist::Value::as_array).unwrap();
+        assert_eq!(dtl.len(), 1);
+        let target = dtl[0].as_dictionary().unwrap();
+        assert_eq!(target.get("t").and_then(plist::Value::as_data), Some(alice_tok.as_slice()));
+        assert_eq!(target.get("sT").and_then(plist::Value::as_data), Some(alice_session_tok.as_slice()));
+        assert_eq!(target.get("tP").and_then(plist::Value::as_string), Some("mailto:alice@example.com"));
+
+        // 2. Duplicate UUID AND a new UUID within cooldown -> 0 additional c=120 NACKs sent.
+        bob_messenger
+            .pending_notifications
+            .push_back(make_c100_notif(msg2_guid, &p2, &alice_tok));
+        bob_messenger.pending_notifications.push_back(make_c100_notif(
+            "33333333-3333-4333-8333-333333333333",
+            &p2,
+            &alice_tok,
+        ));
+        let evs2 = bob_messenger
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .unwrap();
+        assert_eq!(evs2.len(), 2);
+        assert!(
+            bob_messenger.courier.take_captured_messages().is_empty(),
+            "rate limiter must suppress duplicate UUID and per-peer cooldown bursts"
+        );
+
+        // 3. Incoming c=120 error NEVER triggers a c=120 reply (no loop!).
+        let c120_in = ApnsNotification {
+            topic_hash: topic_sha1(TOPIC_MADRID),
+            payload: write_bplist(&BValue::Dict(vec![
+                ("c".into(), BValue::UInt(120)),
+                ("fR".into(), BValue::UInt(200)),
+                ("fRM".into(), BValue::str("TetraAKE-0 missingRegisteredKeysHash")),
+                ("fU".into(), BValue::data(&parse_uuid_bytes(msg2_guid).unwrap())),
+                ("sP".into(), BValue::str("mailto:alice@example.com")),
+                ("t".into(), BValue::data(&alice_tok)),
+            ])),
+            message_id: vec![0, 0, 0, 3],
+            token: vec![],
+        };
+        bob_messenger.pending_notifications.push_back(c120_in);
+        let evs3 = bob_messenger
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .unwrap();
+        assert_eq!(evs3.len(), 1);
+        assert!(matches!(evs3[0], ReceivedEvent::Error { .. }));
+        assert!(
+            bob_messenger.courier.take_captured_messages().is_empty(),
+            "c=120 must never reply with c=120"
+        );
+
+        // 4. Self-token guard: build_tetra_decryption_error_envelope returns Ok(None) for self token.
+        assert!(
+            build_tetra_decryption_error_envelope(
+                msg2_guid,
+                "TetraAKE-0 missingRegisteredKeysHash",
+                "mailto:bob@example.com",
+                &bob_tok,
+                "mailto:bob@example.com",
+                &bob_tok,
+                &[],
+                42,
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn duplicate_apns_delivery_does_not_evict_healthy_tetra_session_or_send_c120() {
+        let alice_id = IdsMessageIdentity::generate().unwrap();
+        let bob_id = IdsMessageIdentity::generate().unwrap();
+        let alice_ngm = NgmIdentity::generate().unwrap();
+        let bob_ngm = NgmIdentity::generate().unwrap();
+        let alice_pub = alice_ngm.device_public_compact();
+        let bob_pub = bob_ngm.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob_ngm, &bob_pub).unwrap();
+        let alice_bundle = crate::tetra::bundle_for(&alice_ngm, &alice_pub).unwrap();
+        let alice_tok = vec![0xA1; 32];
+        let bob_tok = vec![0xB2; 32];
+
+        let ids = TetraConversationIds {
+            sender_uri: b"mailto:alice@example.com".to_vec(),
+            sender_push_token: alice_tok.clone(),
+            sender_id_pub: alice_pub.to_vec(),
+            receiver_uri: b"mailto:bob@example.com".to_vec(),
+            receiver_push_token: bob_tok.clone(),
+            receiver_id_pub: bob_pub.to_vec(),
+        };
+        let mut alice_state = TetraSessionState::from_sender(&alice_ngm, &bob_bundle, &ids).unwrap();
+        let make_inner = |guid: &str, text: &str| {
+            write_bplist(&BValue::Dict(vec![
+                ("t".into(), BValue::str(text)),
+                ("r".into(), BValue::str(guid)),
+                ("p".into(), BValue::Array(vec![
+                    BValue::str("mailto:bob@example.com"),
+                    BValue::str("mailto:alice@example.com"),
+                ])),
+                ("v".into(), BValue::str("1")),
+            ]))
+        };
+        let g1 = "11111111-1111-4111-8111-111111111111";
+        let g2 = "22222222-2222-4222-8222-222222222222";
+        let g3 = "33333333-3333-4333-8333-333333333333";
+        let out1 = alice_state
+            .seal_message_with_aad(&alice_ngm, &make_inner(g1, "first"), TOPIC_MADRID.as_bytes())
+            .unwrap()
+            .encode_outer();
+        let out2 = alice_state
+            .seal_message_with_aad(&alice_ngm, &make_inner(g2, "second"), TOPIC_MADRID.as_bytes())
+            .unwrap()
+            .encode_outer();
+        let out3 = alice_state
+            .seal_message_with_aad(&alice_ngm, &make_inner(g3, "third"), TOPIC_MADRID.as_bytes())
+            .unwrap()
+            .encode_outer();
+
+        let mut bob_messenger = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(bob_tok.clone()),
+            bob_id,
+            "mailto:bob@example.com".into(),
+        );
+        bob_messenger.set_ngm(bob_ngm);
+        let mut known = HashMap::new();
+        known.insert(
+            alice_tok.clone(),
+            DeviceTarget {
+                participant: "mailto:alice@example.com".into(),
+                push_token: alice_tok.clone(),
+                session_token: vec![0x44; 16],
+                identity: alice_id.public_identity(),
+                ngm: None,
+                tetra: Some(alice_bundle),
+                capabilities: PeerCapabilities::default(),
+                linked_uris: vec![],
+            },
+        );
+        let mk = |guid: &str, p: &[u8]| ApnsNotification {
+            topic_hash: topic_sha1(TOPIC_MADRID),
+            payload: write_bplist(&BValue::Dict(vec![
+                ("c".into(), BValue::UInt(100)),
+                ("E".into(), BValue::str("pair-tetra")),
+                ("P".into(), BValue::data(p)),
+                ("U".into(), BValue::data(&parse_uuid_bytes(guid).unwrap())),
+                ("sP".into(), BValue::str("mailto:alice@example.com")),
+                ("tP".into(), BValue::str("mailto:bob@example.com")),
+                ("t".into(), BValue::data(&alice_tok)),
+            ])),
+            message_id: vec![0, 0, 0, 9],
+            token: vec![],
+        };
+
+        // Deliver msg1 and msg2 -> both decrypt cleanly.
+        bob_messenger.pending_notifications.push_back(mk(g1, &out1));
+        bob_messenger.pending_notifications.push_back(mk(g2, &out2));
+        let evs = bob_messenger
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .unwrap();
+        assert_eq!(evs.len(), 2);
+        assert!(matches!(&evs[0], ReceivedEvent::Message { msg, .. } if msg.text == "first"));
+        assert!(matches!(&evs[1], ReceivedEvent::Message { msg, .. } if msg.text == "second"));
+
+        // Redeliver msg2 (duplicate APNs packet, key already consumed):
+        // must NOT evict the session and must NOT send c=120!
+        bob_messenger.pending_notifications.push_back(mk(g2, &out2));
+        let dup_evs = bob_messenger
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .unwrap();
+        assert_eq!(dup_evs.len(), 1);
+        assert!(matches!(&dup_evs[0], ReceivedEvent::DecodeError { error, .. } if error.contains("duplicate Tetra message")));
+        assert!(bob_messenger.tetra_sessions.contains_key(&alice_tok));
+        assert!(bob_messenger.courier.take_captured_messages().is_empty());
+
+        // Subsequent msg3 on the same session STILL decrypts cleanly!
+        bob_messenger.pending_notifications.push_back(mk(g3, &out3));
+        let evs3 = bob_messenger
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .unwrap();
+        assert_eq!(evs3.len(), 1);
+        assert!(matches!(&evs3[0], ReceivedEvent::Message { msg, .. } if msg.text == "third"));
+    }
+
+    #[test]
+    fn tetra_session_dump_and_load_survives_continuation_and_kem768_ratchet() {
+        let alice_id = IdsMessageIdentity::generate().unwrap();
+        let bob_id = IdsMessageIdentity::generate().unwrap();
+        let alice_ngm = NgmIdentity::generate().unwrap();
+        let bob_ngm = NgmIdentity::generate().unwrap();
+        let alice_pub = alice_ngm.device_public_compact();
+        let bob_pub = bob_ngm.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob_ngm, &bob_pub).unwrap();
+        let alice_bundle = crate::tetra::bundle_for(&alice_ngm, &alice_pub).unwrap();
+        let alice_tok = vec![0xA1; 32];
+        let bob_tok = vec![0xB2; 32];
+
+        let ids = TetraConversationIds {
+            sender_uri: b"mailto:alice@example.com".to_vec(),
+            sender_push_token: alice_tok.clone(),
+            sender_id_pub: alice_pub.to_vec(),
+            receiver_uri: b"mailto:bob@example.com".to_vec(),
+            receiver_push_token: bob_tok.clone(),
+            receiver_id_pub: bob_pub.to_vec(),
+        };
+        let mut alice_state = TetraSessionState::from_sender(&alice_ngm, &bob_bundle, &ids).unwrap();
+        let mk_inner = |guid: &str, text: &str| {
+            write_bplist(&BValue::Dict(vec![
+                ("t".into(), BValue::str(text)),
+                ("r".into(), BValue::str(guid)),
+                ("p".into(), BValue::Array(vec![
+                    BValue::str("mailto:bob@example.com"),
+                    BValue::str("mailto:alice@example.com"),
+                ])),
+                ("v".into(), BValue::str("1")),
+            ]))
+        };
+        let mk_notif = |guid: &str, p: &[u8]| ApnsNotification {
+            topic_hash: topic_sha1(TOPIC_MADRID),
+            payload: write_bplist(&BValue::Dict(vec![
+                ("c".into(), BValue::UInt(100)),
+                ("E".into(), BValue::str("pair-tetra")),
+                ("P".into(), BValue::data(p)),
+                ("U".into(), BValue::data(&parse_uuid_bytes(guid).unwrap())),
+                ("sP".into(), BValue::str("mailto:alice@example.com")),
+                ("tP".into(), BValue::str("mailto:bob@example.com")),
+                ("t".into(), BValue::data(&alice_tok)),
+            ])),
+            message_id: vec![0, 0, 0, 1],
+            token: vec![],
+        };
+        let mut known = HashMap::new();
+        known.insert(
+            alice_tok.clone(),
+            DeviceTarget {
+                participant: "mailto:alice@example.com".into(),
+                push_token: alice_tok.clone(),
+                session_token: vec![0x44; 16],
+                identity: alice_id.public_identity(),
+                ngm: None,
+                tetra: Some(alice_bundle),
+                capabilities: PeerCapabilities::default(),
+                linked_uris: vec![],
+            },
+        );
+
+        // Daemon receives msg1 (initiation), dumps sessions, and drops Messenger.
+        let g1 = "11111111-1111-4111-8111-111111111111";
+        let out1 = alice_state
+            .seal_message_with_aad(&alice_ngm, &mk_inner(g1, "hello init"), TOPIC_MADRID.as_bytes())
+            .unwrap()
+            .encode_outer();
+        let mut bob_daemon = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(bob_tok.clone()),
+            bob_id.clone(),
+            "mailto:bob@example.com".into(),
+        );
+        bob_daemon.set_ngm(bob_ngm.clone());
+        bob_daemon.pending_notifications.push_back(mk_notif(g1, &out1));
+        let evs1 = bob_daemon
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .unwrap();
+        assert!(matches!(&evs1[0], ReceivedEvent::Message { msg, .. } if msg.text == "hello init"));
+        let dumped = bob_daemon.dump_tetra_sessions().unwrap();
+        drop(bob_daemon);
+
+        // GUI loads dumped sessions and receives msg2 (continuation, no registered keys) cleanly.
+        let g2 = "22222222-2222-4222-8222-222222222222";
+        let out2_obj = alice_state
+            .seal_message_with_aad(&alice_ngm, &mk_inner(g2, "hello cont"), TOPIC_MADRID.as_bytes())
+            .unwrap();
+        let out2 = out2_obj.encode_outer();
+        let mut bob_gui = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(bob_tok.clone()),
+            bob_id.clone(),
+            "mailto:bob@example.com".into(),
+        );
+        bob_gui.set_ngm(bob_ngm.clone());
+        bob_gui.load_tetra_sessions(&dumped).unwrap();
+        bob_gui.pending_notifications.push_back(mk_notif(g2, &out2));
+        let evs2 = bob_gui
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .unwrap();
+        assert!(matches!(&evs2[0], ReceivedEvent::Message { msg, .. } if msg.text == "hello cont"));
+
+        // Bob replies on GUI (generating ML-KEM-768 keypair), dumps state, hands off back to daemon.
+        let bob_reply = bob_gui
+            .tetra_sessions
+            .get_mut(&alice_tok)
+            .unwrap()
+            .default_session_mut()
+            .state
+            .seal_message_with_aad(&bob_ngm, b"gui reply", TOPIC_MADRID.as_bytes())
+            .unwrap();
+        let dumped2 = bob_gui.dump_tetra_sessions().unwrap();
+        drop(bob_gui);
+
+        // Alice opens Bob's reply and sends msg3 with a 1088-byte ML-KEM-768 encapsulation.
+        assert_eq!(
+            alice_state.open_message_with_aad(&bob_reply, TOPIC_MADRID.as_bytes()).unwrap(),
+            b"gui reply"
+        );
+        let g3 = "33333333-3333-4333-8333-333333333333";
+        let out3_obj = alice_state
+            .seal_message_with_aad(&alice_ngm, &mk_inner(g3, "hello kem768"), TOPIC_MADRID.as_bytes())
+            .unwrap();
+        assert!(out3_obj.wire().used_registered_keys.is_none());
+        assert_eq!(out3_obj.wire().kem_encap.as_deref().map(<[u8]>::len), Some(1088));
+        let out3 = out3_obj.encode_outer();
+
+        // Resumed daemon loads dumped2 and decrypts the 1088-byte KEM-768 ratchet message cleanly!
+        let mut bob_daemon2 = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(bob_tok),
+            bob_id,
+            "mailto:bob@example.com".into(),
+        );
+        bob_daemon2.set_ngm(bob_ngm);
+        bob_daemon2.load_tetra_sessions(&dumped2).unwrap();
+        bob_daemon2.pending_notifications.push_back(mk_notif(g3, &out3));
+        let evs3 = bob_daemon2
+            .poll_messages_with_signer(Duration::ZERO, &known, None)
+            .unwrap();
+        assert!(matches!(&evs3[0], ReceivedEvent::Message { msg, .. } if msg.text == "hello kem768"));
+        assert!(bob_daemon2.courier.take_captured_messages().is_empty());
+    }
+
+    #[test]
+    fn duplicate_replay_with_nonempty_others_preserves_session_and_skips_c120() {
+        let alice_id = IdsMessageIdentity::generate().unwrap();
+        let bob_id = IdsMessageIdentity::generate().unwrap();
+        let alice_ngm = NgmIdentity::generate().unwrap();
+        let bob_ngm = NgmIdentity::generate().unwrap();
+        let alice_pub = alice_ngm.device_public_compact();
+        let bob_pub = bob_ngm.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob_ngm, &bob_pub).unwrap();
+        let alice_bundle = crate::tetra::bundle_for(&alice_ngm, &alice_pub).unwrap();
+        let alice_tok = vec![0xA1; 32];
+        let bob_tok = vec![0xB2; 32];
+
+        let ids = TetraConversationIds {
+            sender_uri: b"mailto:alice@example.com".to_vec(),
+            sender_push_token: alice_tok.clone(),
+            sender_id_pub: alice_pub.to_vec(),
+            receiver_uri: b"mailto:bob@example.com".to_vec(),
+            receiver_push_token: bob_tok.clone(),
+            receiver_id_pub: bob_pub.to_vec(),
+        };
+        let mk_inner = |guid: &str, text: &str| {
+            write_bplist(&BValue::Dict(vec![
+                ("t".into(), BValue::str(text)),
+                ("r".into(), BValue::str(guid)),
+                ("p".into(), BValue::Array(vec![
+                    BValue::str("mailto:bob@example.com"),
+                    BValue::str("mailto:alice@example.com"),
+                ])),
+                ("v".into(), BValue::str("1")),
+            ]))
+        };
+        let mk_notif = |guid: &str, p: &[u8]| ApnsNotification {
+            topic_hash: topic_sha1(TOPIC_MADRID),
+            payload: write_bplist(&BValue::Dict(vec![
+                ("c".into(), BValue::UInt(100)),
+                ("E".into(), BValue::str("pair-tetra")),
+                ("P".into(), BValue::data(p)),
+                ("U".into(), BValue::data(&parse_uuid_bytes(guid).unwrap())),
+                ("sP".into(), BValue::str("mailto:alice@example.com")),
+                ("tP".into(), BValue::str("mailto:bob@example.com")),
+                ("t".into(), BValue::data(&alice_tok)),
+            ])),
+            message_id: vec![0, 0, 0, 1],
+            token: vec![],
+        };
+        let mut known = HashMap::new();
+        known.insert(
+            alice_tok.clone(),
+            DeviceTarget {
+                participant: "mailto:alice@example.com".into(),
+                push_token: alice_tok.clone(),
+                session_token: vec![0x44; 16],
+                identity: alice_id.public_identity(),
+                ngm: None,
+                tetra: Some(alice_bundle),
+                capabilities: PeerCapabilities::default(),
+                linked_uris: vec![],
+            },
+        );
+
+        let mut bob_messenger = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(bob_tok),
+            bob_id,
+            "mailto:bob@example.com".into(),
+        );
+        bob_messenger.set_ngm(bob_ngm.clone());
+
+        // Establish S1, then re-initiate S2 so `store.others` is non-empty!
+        let mut s1 = TetraSessionState::from_sender(&alice_ngm, &bob_bundle, &ids).unwrap();
+        let g1 = "11111111-1111-4111-8111-111111111111";
+        let s1_m1 = s1
+            .seal_message_with_aad(&alice_ngm, &mk_inner(g1, "s1 init"), TOPIC_MADRID.as_bytes())
+            .unwrap()
+            .encode_outer();
+        bob_messenger.pending_notifications.push_back(mk_notif(g1, &s1_m1));
+        assert_eq!(bob_messenger.poll_messages_with_signer(Duration::ZERO, &known, None).unwrap().len(), 1);
+
+        let mut s2 = TetraSessionState::from_sender(&alice_ngm, &bob_bundle, &ids).unwrap();
+        let g2 = "22222222-2222-4222-8222-222222222222";
+        let s2_m1 = s2
+            .seal_message_with_aad(&alice_ngm, &mk_inner(g2, "s2 init"), TOPIC_MADRID.as_bytes())
+            .unwrap()
+            .encode_outer();
+        bob_messenger.pending_notifications.push_back(mk_notif(g2, &s2_m1));
+        assert_eq!(bob_messenger.poll_messages_with_signer(Duration::ZERO, &known, None).unwrap().len(), 1);
+        assert!(
+            !bob_messenger.tetra_sessions[&alice_tok].other_sessions().is_empty(),
+            "store.others must be non-empty"
+        );
+
+        // Bob replies on S2 so Alice sends a non-initiation continuation (prekey_hash = None).
+        let bob_reply = bob_messenger
+            .tetra_sessions
+            .get_mut(&alice_tok)
+            .unwrap()
+            .default_session_mut()
+            .state
+            .seal_message_with_aad(&bob_ngm, b"ack s2", TOPIC_MADRID.as_bytes())
+            .unwrap();
+        assert_eq!(s2.open_message_with_aad(&bob_reply, TOPIC_MADRID.as_bytes()).unwrap(), b"ack s2");
+
+        let g3 = "33333333-3333-4333-8333-333333333333";
+        let s2_cont = s2
+            .seal_message_with_aad(&alice_ngm, &mk_inner(g3, "s2 cont 1"), TOPIC_MADRID.as_bytes())
+            .unwrap();
+        assert!(s2_cont.wire().used_registered_keys.is_none());
+        let s2_cont_bytes = s2_cont.encode_outer();
+
+        // First delivery decrypts cleanly.
+        bob_messenger.pending_notifications.push_back(mk_notif(g3, &s2_cont_bytes));
+        let evs = bob_messenger.poll_messages_with_signer(Duration::ZERO, &known, None).unwrap();
+        assert!(matches!(&evs[0], ReceivedEvent::Message { msg, .. } if msg.text == "s2 cont 1"));
+
+        // Redelivering the same continuation while `others` is non-empty MUST return
+        // duplicate error, keep S2 intact, and emit ZERO c=120 NACKs.
+        bob_messenger.pending_notifications.push_back(mk_notif(g3, &s2_cont_bytes));
+        let dup = bob_messenger.poll_messages_with_signer(Duration::ZERO, &known, None).unwrap();
+        assert!(matches!(&dup[0], ReceivedEvent::DecodeError { error, .. } if error.contains("duplicate Tetra message")));
+        assert!(bob_messenger.tetra_sessions.contains_key(&alice_tok));
+        assert!(bob_messenger.courier.take_captured_messages().is_empty());
+
+        // Next continuation on S2 STILL decrypts cleanly!
+        let g4 = "44444444-4444-4444-8444-444444444444";
+        let s2_cont2 = s2
+            .seal_message_with_aad(&alice_ngm, &mk_inner(g4, "s2 cont 2"), TOPIC_MADRID.as_bytes())
+            .unwrap()
+            .encode_outer();
+        bob_messenger.pending_notifications.push_back(mk_notif(g4, &s2_cont2));
+        let evs4 = bob_messenger.poll_messages_with_signer(Duration::ZERO, &known, None).unwrap();
+        assert!(matches!(&evs4[0], ReceivedEvent::Message { msg, .. } if msg.text == "s2 cont 2"));
+    }
+
+    #[test]
+    fn late_stale_session_packet_during_cooldown_does_not_evict_fresh_session() {
+        let alice_id = IdsMessageIdentity::generate().unwrap();
+        let bob_id = IdsMessageIdentity::generate().unwrap();
+        let alice_ngm = NgmIdentity::generate().unwrap();
+        let bob_ngm = NgmIdentity::generate().unwrap();
+        let alice_pub = alice_ngm.device_public_compact();
+        let bob_pub = bob_ngm.device_public_compact();
+        let bob_bundle = crate::tetra::bundle_for(&bob_ngm, &bob_pub).unwrap();
+        let alice_bundle = crate::tetra::bundle_for(&alice_ngm, &alice_pub).unwrap();
+        let alice_tok = vec![0xA1; 32];
+        let bob_tok = vec![0xB2; 32];
+
+        let ids = TetraConversationIds {
+            sender_uri: b"mailto:alice@example.com".to_vec(),
+            sender_push_token: alice_tok.clone(),
+            sender_id_pub: alice_pub.to_vec(),
+            receiver_uri: b"tel:+14155550199".to_vec(),
+            receiver_push_token: bob_tok.clone(),
+            receiver_id_pub: bob_pub.to_vec(),
+        };
+        let mk_inner = |guid: &str, text: &str| {
+            write_bplist(&BValue::Dict(vec![
+                ("t".into(), BValue::str(text)),
+                ("r".into(), BValue::str(guid)),
+                ("p".into(), BValue::Array(vec![
+                    BValue::str("tel:+14155550199"),
+                    BValue::str("mailto:alice@example.com"),
+                ])),
+                ("v".into(), BValue::str("1")),
+            ]))
+        };
+        let mk_notif = |guid: &str, p: &[u8]| ApnsNotification {
+            topic_hash: topic_sha1(TOPIC_MADRID),
+            payload: write_bplist(&BValue::Dict(vec![
+                ("c".into(), BValue::UInt(100)),
+                ("E".into(), BValue::str("pair-tetra")),
+                ("P".into(), BValue::data(p)),
+                ("U".into(), BValue::data(&parse_uuid_bytes(guid).unwrap())),
+                ("sP".into(), BValue::str("mailto:alice@example.com")),
+                ("tP".into(), BValue::str("tel:+14155550199")),
+                ("t".into(), BValue::data(&alice_tok)),
+            ])),
+            message_id: vec![0, 0, 0, 1],
+            token: vec![],
+        };
+        let mut known = HashMap::new();
+        known.insert(
+            alice_tok.clone(),
+            DeviceTarget {
+                participant: "mailto:alice@example.com".into(),
+                push_token: alice_tok.clone(),
+                session_token: vec![0x44; 16],
+                identity: alice_id.public_identity(),
+                ngm: None,
+                tetra: Some(alice_bundle),
+                capabilities: PeerCapabilities::default(),
+                linked_uris: vec![],
+            },
+        );
+
+        // Produce two non-initiation S1 packets on a session Bob no longer has.
+        let mut s1 = TetraSessionState::from_sender(&alice_ngm, &bob_bundle, &ids).unwrap();
+        let s1_init = s1.seal_message_with_aad(&alice_ngm, b"s1-0", TOPIC_MADRID.as_bytes()).unwrap();
+        let mut tmp_bob = TetraSessionState::from_receiver_wire(&bob_ngm, s1_init.wire(), &ids, &alice_pub).unwrap();
+        let _ = tmp_bob.open_message_with_aad(&s1_init, TOPIC_MADRID.as_bytes()).unwrap();
+        let tmp_reply = tmp_bob.seal_message_with_aad(&bob_ngm, b"r", TOPIC_MADRID.as_bytes()).unwrap();
+        let _ = s1.open_message_with_aad(&tmp_reply, TOPIC_MADRID.as_bytes()).unwrap();
+        let g_s1_a = "11111111-1111-4111-8111-111111111111";
+        let g_s1_b = "22222222-2222-4222-8222-222222222222";
+        let s1_a = s1.seal_message_with_aad(&alice_ngm, &mk_inner(g_s1_a, "old a"), TOPIC_MADRID.as_bytes()).unwrap().encode_outer();
+        let s1_b = s1.seal_message_with_aad(&alice_ngm, &mk_inner(g_s1_b, "old b"), TOPIC_MADRID.as_bytes()).unwrap().encode_outer();
+
+        // Bob's primary handle is mailto:, but Alice addressed his tel: alias!
+        let mut bob_messenger = Messenger::new_for_test(
+            Courier::dummy_capturing_for_test(bob_tok),
+            bob_id,
+            "mailto:bob@example.com".into(),
+        );
+        bob_messenger.set_ngm(bob_ngm.clone());
+
+        // 1. First old S1 packet triggers c=120 NACK with sP = incoming tP alias (`tel:+14155550199`).
+        bob_messenger.pending_notifications.push_back(mk_notif(g_s1_a, &s1_a));
+        let _ = bob_messenger.poll_messages_with_signer(Duration::ZERO, &known, None).unwrap();
+        let nacks = bob_messenger.courier.take_captured_messages();
+        assert_eq!(nacks.len(), 1);
+        let nack_dict = plist::from_bytes::<plist::Value>(&nacks[0].1).unwrap();
+        assert_eq!(
+            nack_dict.as_dictionary().unwrap().get("sP").and_then(plist::Value::as_string),
+            Some("tel:+14155550199"),
+            "c=120 NACK must echo the addressed local alias (tP) as sP"
+        );
+
+        // 2. Peer re-initiates S2 -> Bob establishes S2 and replies so S2 enters continuation mode.
+        let mut s2 = TetraSessionState::from_sender(&alice_ngm, &bob_bundle, &ids).unwrap();
+        let g_s2_init = "33333333-3333-4333-8333-333333333333";
+        let s2_init = s2.seal_message_with_aad(&alice_ngm, &mk_inner(g_s2_init, "fresh s2"), TOPIC_MADRID.as_bytes()).unwrap().encode_outer();
+        bob_messenger.pending_notifications.push_back(mk_notif(g_s2_init, &s2_init));
+        let ev_init = bob_messenger.poll_messages_with_signer(Duration::ZERO, &known, None).unwrap();
+        assert!(matches!(&ev_init[0], ReceivedEvent::Message { msg, .. } if msg.text == "fresh s2"));
+
+        let bob_s2_reply = bob_messenger
+            .tetra_sessions
+            .get_mut(&alice_tok)
+            .unwrap()
+            .default_session_mut()
+            .state
+            .seal_message_with_aad(&bob_ngm, b"s2 reply", TOPIC_MADRID.as_bytes())
+            .unwrap();
+        assert_eq!(s2.open_message_with_aad(&bob_s2_reply, TOPIC_MADRID.as_bytes()).unwrap(), b"s2 reply");
+
+        // 3. Delayed old S1 packet arrives within 30s cooldown -> NACK suppressed AND S2 MUST survive!
+        bob_messenger.pending_notifications.push_back(mk_notif(g_s1_b, &s1_b));
+        let ev_late = bob_messenger.poll_messages_with_signer(Duration::ZERO, &known, None).unwrap();
+        assert!(matches!(&ev_late[0], ReceivedEvent::DecodeError { .. }));
+        assert!(bob_messenger.courier.take_captured_messages().is_empty());
+        assert!(bob_messenger.tetra_sessions.contains_key(&alice_tok), "late S1 packet during cooldown must not evict S2");
+
+        // 4. Subsequent S2 continuation MUST still decrypt cleanly!
+        let g_s2_cont = "44444444-4444-4444-8444-444444444444";
+        let s2_cont = s2.seal_message_with_aad(&alice_ngm, &mk_inner(g_s2_cont, "s2 alive"), TOPIC_MADRID.as_bytes()).unwrap().encode_outer();
+        bob_messenger.pending_notifications.push_back(mk_notif(g_s2_cont, &s2_cont));
+        let ev_cont = bob_messenger.poll_messages_with_signer(Duration::ZERO, &known, None).unwrap();
+        assert!(matches!(&ev_cont[0], ReceivedEvent::Message { msg, .. } if msg.text == "s2 alive"));
+
+        // 5. Verify Debug on TetraRatchetDesync redacts peer URI and push token.
+        let err = IMessageError::TetraRatchetDesync {
+            reason: "test".into(),
+            peer_token: vec![0xDE; 32],
+            peer_uri: Some("mailto:secret@example.com".into()),
+            session_token: vec![0xAD; 16],
+        };
+        let dbg = format!("{err:?}");
+        assert!(!dbg.contains("secret@example.com"));
+        assert!(!dbg.contains("222"));
     }
 }

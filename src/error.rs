@@ -9,7 +9,7 @@ use thiserror::Error;
 
 /// The single error type for all modules. String payloads carry the
 /// failing operation or the server's error detail.
-#[derive(Error, Debug)]
+#[derive(Error)]
 pub enum IMessageError {
     /// SRP-6a computation failed (`src/srp.rs`).
     #[error("SRP error: {0}")]
@@ -70,6 +70,25 @@ pub enum IMessageError {
     #[error("Tetra error: {0}")]
     Tetra(String),
 
+    /// Incoming Tetra / PQ3 packet matched a live session ratchet generation,
+    /// but its symmetric message key was already consumed (duplicate APNs delivery).
+    #[error("Tetra message key already consumed")]
+    TetraKeyConsumed,
+
+    /// Incoming Tetra / PQ3 packet could not be decrypted by any active session
+    /// and does not carry a valid 1568-byte ML-KEM-1024 initiation (ratchet desync
+    /// or missing persisted session).
+    ///
+    /// Both `Display` and `Debug` intentionally redact peer URIs and push tokens
+    /// so logs and `ReceivedEvent::DecodeError` never leak PII.
+    #[error("Tetra ratchet desync: {reason}")]
+    TetraRatchetDesync {
+        reason: String,
+        peer_token: Vec<u8>,
+        peer_uri: Option<String>,
+        session_token: Vec<u8>,
+    },
+
     /// Local persistent store read/write error.
     #[error("Storage error: {0}")]
     Storage(String),
@@ -77,6 +96,43 @@ pub enum IMessageError {
     /// Wire protocol violation or downgrade rejection.
     #[error("Protocol error: {0}")]
     Protocol(String),
+}
+
+impl std::fmt::Debug for IMessageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Srp(s) => f.debug_tuple("Srp").field(s).finish(),
+            Self::Network(s) => f.debug_tuple("Network").field(s).finish(),
+            Self::Io(e) => f.debug_tuple("Io").field(e).finish(),
+            Self::Plist(s) => f.debug_tuple("Plist").field(s).finish(),
+            Self::Crypto(s) => f.debug_tuple("Crypto").field(s).finish(),
+            Self::Anisette(s) => f.debug_tuple("Anisette").field(s).finish(),
+            Self::Auth(s) => f.debug_tuple("Auth").field(s).finish(),
+            Self::TwoFactorRequired => f.write_str("TwoFactorRequired"),
+            Self::TwoFactorRejected(s) => f.debug_tuple("TwoFactorRejected").field(s).finish(),
+            Self::CloudKit(s) => f.debug_tuple("CloudKit").field(s).finish(),
+            Self::Ids(s) => f.debug_tuple("Ids").field(s).finish(),
+            Self::Nac(s) => f.debug_tuple("Nac").field(s).finish(),
+            Self::Apns(s) => f.debug_tuple("Apns").field(s).finish(),
+            Self::Escrow(s) => f.debug_tuple("Escrow").field(s).finish(),
+            Self::Tetra(s) => f.debug_tuple("Tetra").field(s).finish(),
+            Self::TetraKeyConsumed => f.write_str("TetraKeyConsumed"),
+            Self::TetraRatchetDesync {
+                reason,
+                peer_token,
+                peer_uri,
+                session_token,
+            } => f
+                .debug_struct("TetraRatchetDesync")
+                .field("reason", reason)
+                .field("peer_token_len", &peer_token.len())
+                .field("has_peer_uri", &peer_uri.is_some())
+                .field("session_token_len", &session_token.len())
+                .finish(),
+            Self::Storage(s) => f.debug_tuple("Storage").field(s).finish(),
+            Self::Protocol(s) => f.debug_tuple("Protocol").field(s).finish(),
+        }
+    }
 }
 
 /// Crate-local result alias.
